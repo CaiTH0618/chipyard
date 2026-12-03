@@ -2,6 +2,7 @@
 from array import array
 import json
 from pathlib import Path
+from itertools import product
 import struct
 import tempfile
 import unittest
@@ -50,12 +51,14 @@ def run_reference(program, memory):
                     continue
             elif op == 0x18:
                 counters[i][p] += 1
-            elif op in (0x20, 0x21):
+            elif 0x20 <= op <= 0x24:
                 token, local, size = struct.unpack_from("<QII", image, p)
                 region, bus = token >> 56, token & ((1 << 56) - 1)
-                copies, local_step, bus_step = (1, 0, 0) if op == 0x20 else struct.unpack_from("<HHI", image, p + 16)
-                for index in range(copies):
-                    l, b = local + index * local_step * 16, bus + index * bus_step * 16
+                dims = [struct.unpack_from("<HHI", image, p + 16 + 8 * j)
+                        for j in range(op - 0x20)]
+                for indices in product(*(range(dim[0]) for dim in reversed(dims))):
+                    l = local + sum(j * ss * 16 for j, (_, ss, _) in zip(reversed(indices), dims))
+                    b = bus + sum(j * bs * 16 for j, (_, _, bs) in zip(reversed(indices), dims))
                     assert l + size <= len(spad) and b + size <= len(memory[region])
                     if i == 0:
                         spad[l:l + size] = memory[region][b:b + size]
@@ -64,22 +67,29 @@ def run_reference(program, memory):
             elif op == 0x41:
                 cfg[p & 255] = p >> 8
             elif op == 0x30:
-                c = [read(p & 0xfffff, 4) for _ in range(4)]
+                c = [read((p & 0xfffff) + (0 if (p >> 20) == 1 else row * 8), 4)
+                     for row in range(4)]
             elif op == 0x40:
                 a, b, k = p & 0xfffff, (p >> 20) & 0xfffff, p >> 40
-                assert cfg[0] == 1
                 for row in range(4):
                     for col in range(4):
                         for start in range(0, k, 4):
-                            values = [fp32(read(a + row * cfg[1] + j * cfg[2], 1)[0] *
-                                           read(b + col * cfg[3] + j * cfg[4], 1)[0])
+                            if cfg[0] == 1:
+                                av = [read(a + row * cfg[1] + j * cfg[2], 1)[0]
                                       for j in range(start, min(k, start + 4))]
+                                bv = [read(b + col * cfg[3] + j * cfg[4], 1)[0]
+                                      for j in range(start, min(k, start + 4))]
+                            else:
+                                valid = min(4, k - start)
+                                av = read(a + start * 8 + row * 8, valid)
+                                bv = read(b + start * 8 + col * 8, valid)
+                            values = [fp32(x * y) for x, y in zip(av, bv, strict=True)]
                             left = fp32(sum(values[:2]))
                             right = fp32(sum(values[2:]))
                             c[row][col] = fp32(c[row][col] + fp32(left + right))
             elif op == 0x50:
                 for row in range(4):
-                    write((p & 0xfffff) + row * (p >> 22), c[row])
+                    write((p & 0xfffff) + row * ((p >> 22) if (p >> 20) & 1 else 8), c[row])
             elif op in (0x60, 0x68):
                 reg, vl, base = p >> 36, (p >> 20) & 0xffff, p & 0xfffff
                 if op == 0x60:
@@ -88,8 +98,9 @@ def run_reference(program, memory):
                     write(base, registers[reg][:vl])
             else:
                 dst, a, b, vl = p & 255, (p >> 8) & 255, (p >> 16) & 255, p >> 24
-                if op in (0x70, 0x71):
-                    registers[dst] = [x + y if op == 0x70 else max(x, y)
+                if op in (0x70, 0x71, 0x76):
+                    combine = {0x70: lambda x, y: x + y, 0x71: max, 0x76: min}[op]
+                    registers[dst] = [combine(x, y)
                                       for x, y in zip(registers[a][:vl], registers[b][:vl])]
                 elif op == 0x80:
                     registers[dst] = [max(0, x) for x in registers[a][:vl]]

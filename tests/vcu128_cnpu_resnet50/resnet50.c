@@ -30,6 +30,10 @@ _Alignas(64) static uint8_t images[CORE_COUNT][PROGRAM_BYTES];
 _Alignas(64) static uint8_t workspace[CORE_COUNT][WORK_BYTES];
 static uintptr_t cnpu_base;
 
+#ifndef REPORT_MAGIC
+#define REPORT_MAGIC "CNPUR501"
+#endif
+
 static uint64_t cycle(void)
 {
     uint64_t value;
@@ -182,7 +186,7 @@ int cfos_entry(const struct cfos_args *args)
         return INVALID_ARGS;
     struct report *report = args->output;
     *report = (struct report){
-        .magic = {'C', 'N', 'P', 'U', 'R', '5', '0', '1'}, .run_id = args->run_id,
+        .magic = REPORT_MAGIC, .run_id = args->run_id,
         .failed_sample = UINT32_MAX, .failed_operation = UINT32_MAX,
     };
 
@@ -235,8 +239,13 @@ int cfos_entry(const struct cfos_args *args)
             uint8_t *out = logits + (size_t)(sample + core) * LOGITS_BYTES;
             for (size_t col = 0; col < LOGITS_BYTES / 2; ++col)
                 ((uint16_t *)out)[col] = 0x7e00;
+#ifdef EXTERNAL_OP_COUNT
+            for (unsigned i = 0; i < EXTERNAL_OP_COUNT; ++i)
+                relocate(core, &operations[external_operations[i]], true, input, out);
+#else
             relocate(core, &operations[0], true, input, out);
             relocate(core, &operations[OP_COUNT - 1], true, input, out);
+#endif
         }
         for (unsigned i = 0; i < OP_COUNT; ++i) {
             const struct operation *op = &operations[i];

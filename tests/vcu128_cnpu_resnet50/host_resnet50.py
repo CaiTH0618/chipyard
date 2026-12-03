@@ -17,7 +17,12 @@ from build_assets import align, pack_input
 HERE = Path(__file__).resolve().parent
 CFOS = HERE.parents[1] / "software" / "cfos"
 REPORT = struct.Struct("<8s3Q12I")
-LOGITS = struct.Struct("<1000e")
+def logits_format(model):
+    return struct.Struct(f"<{model.get('logits_bytes', 2000) // 2}e")
+
+
+def elf_path(bundle, model):
+    return bundle / model.get("elf", "resnet50.elf")
 REQUEST = struct.Struct("<8sII")
 
 
@@ -36,11 +41,26 @@ def input_file(path, model, ids, debug, dataset=None):
         stream.write(REQUEST.pack(b"CNPUIN01", len(ids), debug))
         for index in ids:
             source.seek(index * native_bytes)
-            stream.write(pack_input(source.read(native_bytes), pixels))
+            raw = source.read(native_bytes)
+            if model.get("packed_points"):
+                from build_assets import halfwords, little_endian
+                from array import array
+                values = halfwords(raw)
+                if len(values) != 3 * pixels:
+                    raise ValueError("truncated point cloud")
+                packed = array("H", [0]) * (pixels * 8)
+                for i in range(pixels):
+                    base = (i // 4) * 32 + (i % 4) * 4
+                    for c in range(3):
+                        packed[base + c] = values[c * pixels + i]
+                stream.write(little_endian(packed))
+            else:
+                stream.write(pack_input(raw, pixels))
 
 
 def output_size(model, count, debug):
-    return header_size(model) + count * LOGITS.size + (model["debug_bytes"] if debug else 0)
+    logits = logits_format(model)
+    return header_size(model) + count * logits.size + (model["debug_bytes"] if debug else 0)
 
 
 def location(bundle, op, subprogram, pc):
@@ -54,13 +74,14 @@ def location(bundle, op, subprogram, pc):
 
 
 def checked_result(bundle, model, plan, path):
+    logits = logits_format(model)
     ids, debug = plan["ids"], plan["debug"]
     data = path.read_bytes()
     if len(data) != output_size(model, len(ids), debug):
         raise ValueError(f"{path}: invalid result size")
     (magic, run_id, wait, elapsed, samples, complete, groups, error, status,
      cause, member, subprogram, pc, failed_sample, failed_op, reported_debug) = REPORT.unpack_from(data)
-    if (magic, samples, reported_debug) != (b"CNPUR501", len(ids), debug) or not run_id:
+    if (magic, samples, reported_debug) != (model.get("report_magic", "CNPUR501").encode(), len(ids), debug) or not run_id:
         raise ValueError(f"{path}: invalid result header")
     if error:
         sample = ids[failed_sample] if failed_sample < len(ids) else "unknown"
@@ -81,17 +102,17 @@ def checked_result(bundle, model, plan, path):
     print(f"{path.parent.name}: run={run_id} samples={complete} groups={groups} "
           f"cnpu_wait_cycles={wait} elapsed_rocket_cycles={elapsed}")
     if debug:
-        offset = header_size(model) + LOGITS.size
+        offset = header_size(model) + logits.size
         for stage in model["checkpoints"]:
             if stage["name"] == "fc":
                 continue
             end = offset + stage["bytes"]
             (path.parent / f'{stage["name"]}.f16.bin').write_bytes(data[offset:end])
             offset = end
-    logits = memoryview(data)[header_size(model):header_size(model) + samples * LOGITS.size]
+    scores = memoryview(data)[header_size(model):header_size(model) + samples * logits.size]
     if debug:
-        (path.parent / "fc.f16.bin").write_bytes(logits)
-    return run_id, cycles, LOGITS.iter_unpack(logits)
+        (path.parent / "fc.f16.bin").write_bytes(scores)
+    return run_id, cycles, logits.iter_unpack(scores)
 
 
 def top5(scores):
@@ -99,6 +120,8 @@ def top5(scores):
 
 
 def check(bundle, model, result_dirs, dataset, expected_ids=None):
+    logits = logits_format(model)
+    classes = logits.size // 2
     seen = set()
     actual_top1 = actual_top5 = ref_top1 = ref_top5 = first_agree = set_agree = 0
     worst = abs_sum = square_sum = 0.0
@@ -118,11 +141,11 @@ def check(bundle, model, result_dirs, dataset, expected_ids=None):
             _, cycles, rows = checked_result(bundle, model, plan, directory / "result.bin")
             totals = [a + b for a, b in zip(totals, cycles)]
             for index, actual in zip(ids, rows, strict=True):
-                refs.seek(index * LOGITS.size)
-                ref = LOGITS.unpack(refs.read(LOGITS.size))
+                refs.seek(index * logits.size)
+                ref = logits.unpack(refs.read(logits.size))
                 labels.seek(index * 4)
                 label, = struct.unpack("<i", labels.read(4))
-                if not 0 <= label < 1000:
+                if not 0 <= label < classes:
                     raise ValueError(f"sample {index}: invalid label")
                 if not all(map(math.isfinite, actual)) or not all(map(math.isfinite, ref)):
                     raise ValueError(f"sample {index}: nonfinite logit")
@@ -146,7 +169,7 @@ def check(bundle, model, result_dirs, dataset, expected_ids=None):
     print(f"{n} samples | CNPU top-1/top-5 {actual_top1/n:.2%}/{actual_top5/n:.2%} | "
           f"reference {ref_top1/n:.2%}/{ref_top5/n:.2%}")
     print(f"top-1 agreement {first_agree/n:.2%} | top-5 set agreement {set_agree/n:.2%} | "
-          f"logit MAE {abs_sum/(n*1000):.6g} RMSE {math.sqrt(square_sum/(n*1000)):.6g} "
+          f"logit MAE {abs_sum/(n*classes):.6g} RMSE {math.sqrt(square_sum/(n*classes)):.6g} "
           f"max {worst:.6g} at {worst_location}")
     for i in sorted(range(len(totals)), key=totals.__getitem__, reverse=True)[:5]:
         print(f'{model["operations"][i]["name"]}: {totals[i]} accumulated wait cycles')
@@ -162,7 +185,7 @@ def run(args, model):
         raise ValueError("batch must be positive and checkpoint mode requires one sample")
     base = args.output or args.bundle / "results"
     command_base = [args.cfos_python, "-B", str(CFOS / "cfos.py"), "--device", args.device,
-                    "--timeout", str(args.timeout), "run", str(args.bundle / "resnet50.elf"), "--harts", "1"]
+                    "--timeout", str(args.timeout), "run", str(elf_path(args.bundle, model)), "--harts", "1"]
     results = []
     for first in range(0, len(ids), args.batch):
         selected = ids[first:first + args.batch]
@@ -231,7 +254,7 @@ def main():
     args = parser.parse_args()
     try:
         model = json.loads((args.bundle / "model.json").read_text())
-        with (args.bundle / "resnet50.elf").open("rb") as elf:
+        with elf_path(args.bundle, model).open("rb") as elf:
             digest = hashlib.sha256()
             for block in iter(lambda: elf.read(1 << 20), b""):
                 digest.update(block)
