@@ -1,0 +1,10 @@
+{
+  "resident_base": "0x08000000",
+  "resident_size": "0x00020000",
+  "memory_base": "0x80000000",
+  "memory_size": "0x10000000",
+  "dtb_base": "0x10000",
+  "dtb_size": "0x10000",
+  "mailbox_offset": "0x8000",
+  "hart_limit": 16
+}

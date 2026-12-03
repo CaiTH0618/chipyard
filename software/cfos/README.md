@@ -119,7 +119,7 @@ old descriptor. A Host timeout leaves the request intact.
 
 ## VCU128 memory layout
 
-`profiles/vcu128.json` is the default for the SRAM bitstream.
+`profiles/vcu128.json` is the default for the 8 GiB HBM window with SRAM-resident CFOS.
 
 | Range (end exclusive) | Purpose |
 |---|---|
@@ -127,7 +127,12 @@ old descriptor. A Host timeout leaves the request intact.
 | `0x08008000..0x0800a000` | Host mailbox and hart status |
 | `0x0800a000..0x0801a000` | Sixteen 4 KiB resident stacks |
 | `0x0801a000..0x08020000` | SRAM headroom |
-| `0x80000000..0x90000000` | Full HBM experiment window |
+| `0x200000000..0x400000000` | Full 8 GiB HBM experiment window |
+
+For the previous SRAM-resident bitstream with a 256 MiB HBM window, build with
+`make PROFILE=profiles/vcu128-bram-256m.json BUILD=build/bram-256m all examples`.
+Pass `--profile profiles/vcu128-bram-256m.json` before each Host subcommand and
+pass `build/bram-256m/cfos.elf` explicitly to `boot`.
 
 For the earlier HBM-resident bitstream, build with
 `make PROFILE=profiles/vcu128-hbm.json BUILD=build/hbm all examples`.

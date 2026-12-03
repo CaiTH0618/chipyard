@@ -94,7 +94,7 @@ CFOS（Chipyard FPGA OS）是 Rocket 上的驻留运行时。它从 BootROM DTB 
 | 内存区间（上界不包含） | 用途 |
 | --- | --- |
 | `0x08000000–0x08020000` | 128 KiB BRAM。板级 START 的入口是 `0x08000000`，CFOS 固件、mailbox 和常驻栈都放在这里。 |
-| `0x80000000–0x90000000` | 256 MiB HBM。实验的代码、数据、栈和输入输出共享这片窗口。 |
+| `0x2_0000_0000–0x4_0000_0000` | 8 GiB HBM，最后一个可用字节为 `0x3_FFFF_FFFF`。实验的代码、数据、栈和输入输出共享这片窗口。 |
 
 新烧写后执行一次 `boot`，确认 `status` 为 `READY` 且在线 hart 数与 Config 一致。下面的 A → B → A 示例适用于当前双 Rocket 工程。
 
@@ -183,7 +183,7 @@ CIFAR-10 全量实测约 **11 分钟**，另有 Host 传输和校验时间。结
 
 ## 实板验收记录
 
-2026-12-02 在 VCU128 SharedSPM 版上验证了 BRAM 启动、双 hart 的 A → B → A 换码，以及同一 CFOS 会话中的两个全量 MLP 实验。MLP 由一个 Rocket hart 协调两个 CNPU 核，每个模型都完成 **10,000 个样本、1,250 个任务组**。
+2026-12-02 在原 256 MiB HBM 窗口的 VCU128 SharedSPM 版上验证了 BRAM 启动、双 hart 的 A → B → A 换码，以及同一 CFOS 会话中的两个全量 MLP 实验。MLP 由一个 Rocket hart 协调两个 CNPU 核，每个模型都完成 **10,000 个样本、1,250 个任务组**。
 
 | 模型 | 分类准确率 | 与参考 top-1 一致 | 逐 logit 校验 |
 | --- | --- | --- | --- |

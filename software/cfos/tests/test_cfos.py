@@ -46,7 +46,7 @@ class LoaderTest(unittest.TestCase):
                              resident_size=512 * 1024)
             profile.write_text(json.dumps(vars(layout)))
             self.assertEqual(Layout.read(profile).app_base, layout.memory_base)
-            profile.write_text(json.dumps(vars(replace(layout, resident_base=0x80100000))))
+            profile.write_text(json.dumps(vars(replace(layout, resident_base=layout.memory_base + 0x100000))))
             with self.assertRaises(ValueError):
                 Layout.read(profile)
 
