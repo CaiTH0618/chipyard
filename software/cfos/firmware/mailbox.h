@@ -1,0 +1,49 @@
+#ifndef CFOS_MAILBOX_H
+#define CFOS_MAILBOX_H
+
+#include "cfos.h"
+#include "platform.h"
+#include <stddef.h>
+
+#define CFOS_MAGIC UINT64_C(0x31534f4643594843)
+
+enum { BOOTING, READY, BOOT_ERROR };
+enum { BOOT_ABI = 1, BOOT_DTB, BOOT_HARTS };
+enum { COMPLETED = 1, REJECTED };
+enum { TRAP = 1, DIRTY };
+
+struct boot_config {
+    uint64_t magic, abi, layout, session, reserved[4];
+};
+struct boot_status {
+    uint64_t session, online_mask, dtb, dtb_size, state, error, reserved[2];
+};
+struct command {
+    uint64_t entry, stacks, stack_size, input, input_size, output, output_size, harts;
+};
+struct host_control {
+    uint64_t staging, submitted, reserved[6];
+};
+struct runtime_control {
+    uint64_t launch, done, outcome, reserved[5];
+};
+struct hart_status {
+    uint64_t online, done, fault;
+    int64_t exit_code;
+    uint64_t mcause, mepc, mtval, reserved;
+};
+
+struct mailbox {
+    struct boot_config config;
+    struct boot_status boot;
+    struct command command;
+    struct host_control host;
+    struct runtime_control runtime;
+    struct hart_status hart[CFOS_HART_LIMIT];
+};
+
+_Static_assert(offsetof(struct mailbox, hart) == 320, "mailbox header ABI");
+_Static_assert(sizeof(struct hart_status) == 64, "hart ABI");
+_Static_assert(sizeof(struct mailbox) <= CFOS_STACK_BASE - CFOS_MAILBOX_ADDR, "mailbox space");
+
+#endif
