@@ -1,0 +1,221 @@
+"""Offline tests for the packer and compiled instruction streams."""
+from array import array
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+
+from build_assets import pack_input, packed_parameters
+from compile_model import INPUT, OUTPUT, SPAD, WEIGHTS, WORK, ZERO, Program, Tensor, avgpool, conv, elementwise, maxpool
+from reference import fp32, mxu_dot
+
+HALF = struct.Struct("<e")
+QWORD = struct.Struct("<Q")
+
+
+def entries(image):
+    magic, version, count, directory, reserved = struct.unpack_from("<4sHHII", image)
+    assert (magic, version, count, directory, reserved) == (b"CNPU", 1, 4, 16, 0)
+    return [struct.unpack_from("<HHIII", image, directory + i * 16) for i in range(count)]
+
+
+def run_reference(program, memory):
+    """Execute generated words serially within each stream, respecting WAIT/POST."""
+    image, _, _ = program.seal()
+    offsets = [[start, start + size] for _, _, start, size, _ in entries(image)]
+    counters = [[0] * 8 for _ in offsets]
+    spad = bytearray(SPAD)
+    cfg = [0] * 5
+    registers = {}
+    c = [[0] * 4 for _ in range(4)]
+    acc = []
+
+    def read(base, count):
+        return [x[0] for x in HALF.iter_unpack(spad[base:base + count * 2])]
+
+    def write(base, values):
+        for i, value in enumerate(values):
+            HALF.pack_into(spad, base + i * 2, value)
+
+    while any(pc < end for pc, end in offsets):
+        made_progress = False
+        for i, (pc, end) in enumerate(offsets):
+            if pc == end:
+                continue
+            instruction, = QWORD.unpack_from(image, pc)
+            op, p = instruction & 255, instruction >> 8
+            if op == 0x10:
+                if counters[p & 0xffff][(p >> 16) & 255] < p >> 24:
+                    continue
+            elif op == 0x18:
+                counters[i][p] += 1
+            elif op in (0x20, 0x21):
+                token, local, size = struct.unpack_from("<QII", image, p)
+                region, bus = token >> 56, token & ((1 << 56) - 1)
+                copies, local_step, bus_step = (1, 0, 0) if op == 0x20 else struct.unpack_from("<HHI", image, p + 16)
+                for index in range(copies):
+                    l, b = local + index * local_step * 16, bus + index * bus_step * 16
+                    assert l + size <= len(spad) and b + size <= len(memory[region])
+                    if i == 0:
+                        spad[l:l + size] = memory[region][b:b + size]
+                    else:
+                        memory[region][b:b + size] = spad[l:l + size]
+            elif op == 0x41:
+                cfg[p & 255] = p >> 8
+            elif op == 0x30:
+                c = [read(p & 0xfffff, 4) for _ in range(4)]
+            elif op == 0x40:
+                a, b, k = p & 0xfffff, (p >> 20) & 0xfffff, p >> 40
+                assert cfg[0] == 1
+                for row in range(4):
+                    for col in range(4):
+                        for start in range(0, k, 4):
+                            values = [fp32(read(a + row * cfg[1] + j * cfg[2], 1)[0] *
+                                           read(b + col * cfg[3] + j * cfg[4], 1)[0])
+                                      for j in range(start, min(k, start + 4))]
+                            left = fp32(sum(values[:2]))
+                            right = fp32(sum(values[2:]))
+                            c[row][col] = fp32(c[row][col] + fp32(left + right))
+            elif op == 0x50:
+                for row in range(4):
+                    write((p & 0xfffff) + row * (p >> 22), c[row])
+            elif op in (0x60, 0x68):
+                reg, vl, base = p >> 36, (p >> 20) & 0xffff, p & 0xfffff
+                if op == 0x60:
+                    registers[reg] = read(base, vl)
+                else:
+                    write(base, registers[reg][:vl])
+            else:
+                dst, a, b, vl = p & 255, (p >> 8) & 255, (p >> 16) & 255, p >> 24
+                if op in (0x70, 0x71):
+                    registers[dst] = [x + y if op == 0x70 else max(x, y)
+                                      for x, y in zip(registers[a][:vl], registers[b][:vl])]
+                elif op == 0x80:
+                    registers[dst] = [max(0, x) for x in registers[a][:vl]]
+                elif op == 0x72:
+                    acc = [0.0] * vl
+                elif op == 0x73:
+                    acc = [fp32(x + y) for x, y in zip(acc, registers[a][:vl], strict=True)]
+                elif op == 0x74:
+                    scale, = struct.unpack("<f", struct.pack("<I", p & 0xffffffff))
+                    acc = [fp32(x * scale) for x in acc]
+                elif op == 0x75:
+                    registers[dst] = acc[:vl]
+                else:
+                    raise AssertionError(f"unexpected opcode {op:#x}")
+            offsets[i][0] += 8
+            made_progress = True
+        assert made_progress, "WAIT cycle"
+    return memory[OUTPUT]
+
+
+def flat_half(values):
+    return b"".join(HALF.pack(x) for x in values)
+
+
+class CompilerTests(unittest.TestCase):
+    def test_stem_input_layout(self):
+        source = struct.pack("<6H", 1, 2, 3, 4, 5, 0x8000)
+        expected = (1, 3, 5, 0, 0, 0, 0, 0, 2, 4, 0x8000, 0, 0, 0, 0, 0)
+        self.assertEqual(struct.unpack("<16H", pack_input(source, 2)), expected)
+
+    def test_conv_stride2_padding_and_tail(self):
+        src, dst = Tensor(3, 9, 3, INPUT), Tensor(2, 5, 16, OUTPUT)
+        layer = {"name": "mock", "type": "conv2d", "parameters": {
+            "weight": {"file": "w", "shape": [16, 3, 3, 3], "dtype": "float16"},
+            "bias": {"file": "b", "shape": [16], "dtype": "float16"}}}
+        weight = lambda n, c, y, x: (n + c + y + x) % 5 - 2
+        activation = lambda y, x, c: (y + x * 2 + c) % 5 - 2 if 0 <= y < 3 and 0 <= x < 9 else 0
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            (directory / "w").write_bytes(flat_half(weight(n, c, y, x) for n in range(16)
+                                                     for c in range(3) for y in range(3) for x in range(3)))
+            (directory / "b").write_bytes(flat_half(range(16)))
+            packed = bytearray()
+            offsets = []
+            for b, bias in packed_parameters(directory, layer, 3, 3, 3, 16):
+                offsets.append((len(packed), len(packed) + len(b)))
+                packed.extend(b + bias[:8] + bytes(8) + bias[8:] + bytes(8))
+        p = Program()
+        conv(p, src, dst, (3, 3), (2, 2), (1, 1), offsets)
+        x = flat_half(activation(y, x, c) if c < 3 else 0
+                      for y in range(src.h) for x in range(src.w) for c in range(8))
+        target = bytearray(b"\xaa" * (dst.size + 16))
+        actual = run_reference(p, {WEIGHTS: packed, ZERO: bytes(SPAD), INPUT: x, OUTPUT: target})
+        expected = [n + sum(activation(y*2 + r - 1, x*2 + s - 1, c) * weight(n, c, r, s)
+                            for r in range(3) for s in range(3) for c in range(3))
+                    for y in range(dst.h) for x in range(dst.w) for n in range(16)]
+        self.assertEqual(actual, flat_half(expected) + b"\xaa" * 16)
+
+    def test_max_padding_and_fp32_average(self):
+        src, dst = Tensor(3, 5, 8, INPUT), Tensor(2, 3, 8, OUTPUT)
+        p = Program()
+        maxpool(p, src, dst, (3, 3), (2, 2), (1, 1))
+        x = flat_half(-pixel - c - 1 for pixel in range(15) for c in range(8))
+        output = run_reference(p, {INPUT: x, OUTPUT: bytearray(dst.size)})
+        self.assertEqual(output, flat_half(-max(0, 2*y-1)*5 - max(0, 2*x-1)-c-1
+                                           for y in range(2) for x in range(3) for c in range(8)))
+        src, dst = Tensor(7, 7, 40, INPUT), Tensor(1, 1, 40, OUTPUT)
+        p = Program()
+        avgpool(p, src, dst)
+        output = run_reference(p, {INPUT: flat_half([2000] * (src.size // 2)), OUTPUT: bytearray(dst.size)})
+        self.assertEqual(output, flat_half([2000] * 40))
+
+    def test_elementwise_chunk_and_tail(self):
+        a = Tensor(1, 521, 8, INPUT)
+        b = Tensor(1, 521, 8, INPUT, a.size)
+        c = Tensor(1, 521, 8, WORK)
+        out = Tensor(1, 521, 8, OUTPUT)
+        values = [-3.0, 1.0] * (a.size // 4)
+        memory = {INPUT: flat_half(values + [2.0] * len(values)),
+                  WORK: bytearray(c.size), OUTPUT: bytearray(out.size)}
+        for src, dst, op in (([a, b], c, 0x70), ([c], out, 0x80)):
+            p = Program()
+            elementwise(p, src, dst, op)
+            run_reference(p, memory)
+        self.assertEqual(memory[OUTPUT], flat_half([0, 3] * (a.size // 4)))
+
+    def test_reference_accumulates_in_fp32(self):
+        self.assertEqual(mxu_dot(0, [[2000] * 49], [[1 / 64] * 49]), 1531.0)
+
+    def test_full_bundle_descriptors(self):
+        bundle = Path(__file__).resolve().parent / "build"
+        if not (bundle / "model.json").exists():
+            self.skipTest("build the exported model to audit generated descriptors")
+        model = json.loads((bundle / "model.json").read_text())
+        weights = (bundle / "weights.bin").stat().st_size
+        relocs = array("I")
+        with (bundle / "relocations.bin").open("rb") as offsets:
+            relocs.frombytes(offsets.read())
+        with (bundle / "programs.bin").open("rb") as programs:
+            for op in model["operations"]:
+                programs.seek(op["offset"])
+                image = programs.read(op["bytes"])
+                directory = entries(image)
+                descriptor_start = max(start + size for _, _, start, size, _ in directory)
+                found = set()
+                for stream, (_, _, start, size, _) in enumerate(directory):
+                    for (instruction,) in QWORD.iter_unpack(image[start:start + size]):
+                        opcode, offset = instruction & 255, instruction >> 8
+                        if opcode not in (0x20, 0x21):
+                            continue
+                        found.add(offset)
+                        self.assertGreaterEqual(offset, descriptor_start)
+                        token, local, length = struct.unpack_from("<QII", image, offset)
+                        region, bus = token >> 56, token & ((1 << 56) - 1)
+                        count, ss, bs = (1, 0, 0)
+                        if opcode == 0x21:
+                            count, ss, bs = struct.unpack_from("<HHI", image, offset + 16)
+                        self.assertEqual((bus | local | length) % 16, 0)
+                        self.assertLessEqual(local + length + (count - 1) * ss * 16, SPAD)
+                        self.assertLessEqual(bus + length + (count - 1) * bs * 16,
+                                             [weights, SPAD, model["input_bytes"], 2000, model["work_bytes"]][region])
+                        if stream == 3:
+                            self.assertIn(region, (WORK, OUTPUT))
+                first = op["relocation"]
+                self.assertEqual(found, set(relocs[first:first + op["relocations"]]), op["name"])
+
+
+if __name__ == "__main__":
+    unittest.main()
