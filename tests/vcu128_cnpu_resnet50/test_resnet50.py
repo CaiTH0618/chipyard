@@ -1,6 +1,7 @@
 """Offline tests for the packer and compiled instruction streams."""
 from array import array
 import json
+import math
 from pathlib import Path
 from itertools import product
 import os
@@ -42,6 +43,7 @@ def run_reference(program, memory):
     spad = bytearray(SPAD)
     cfg = [0] * 5
     registers = {}
+    tables = {}
     c = [[0] * 4 for _ in range(4)]
     acc = []
 
@@ -103,14 +105,30 @@ def run_reference(program, memory):
             elif op == 0x50:
                 for row in range(4):
                     write((p & 0xfffff) + row * ((p >> 22) if (p >> 20) & 1 else 8), c[row])
+            elif op == 0x78:
+                base = p >> 24
+                tables[p & 1] = spad[base:base + 1040]
+            elif op == 0x80:
+                x, y, gamma, beta, cols, rows, stride, eps, flags, _ = struct.unpack_from(
+                    "<IIIIHHIfHH", spad, p >> 24)
+                assert flags == 3
+                for row in range(rows):
+                    values = read(x + row * stride, cols)
+                    mean = fp32(sum(values) / cols)
+                    centered = [fp32(value - mean) for value in values]
+                    variance = fp32(sum(fp32(value * value) for value in centered) / cols)
+                    inv = fp32(1 / fp32(math.sqrt(fp32(variance + eps))))
+                    write(y + row * stride, [fp32(fp32(fp32(value * inv) * g) + b)
+                                             for value, g, b in zip(centered, read(gamma, cols),
+                                                                    read(beta, cols), strict=True)])
             else:
                 dst, vl, wide = p & 63, (p >> 6) & 0xffff, (p >> 22) & 1
                 upper = p >> 24
                 a, b, rhs_mode = upper & 63, (upper >> 6) & 63, (upper >> 14) & 3
                 if op == 0x60:
-                    registers[dst] = read(upper, vl)
+                    registers[dst] = list(struct.unpack_from(f"<{vl}{'f' if wide else 'e'}", spad, upper))
                 elif op == 0x61:
-                    write(upper, registers[dst][:vl])
+                    struct.pack_into(f"<{vl}{'f' if wide else 'e'}", spad, upper, *registers[dst][:vl])
                 elif op == 0x62:
                     value, = struct.unpack("<f" if wide else "<e",
                                            struct.pack("<I" if wide else "<H", upper))
@@ -118,6 +136,27 @@ def run_reference(program, memory):
                 elif op == 0x63:
                     registers[dst] = [fp32(x) if wide else struct.unpack("<e", struct.pack("<e", x))[0]
                                       for x in registers[a][:vl]]
+                elif op == 0x79:
+                    table = tables[(upper >> 6) & 1]
+                    lo, step, flags, below, above = struct.unpack_from("<hbBHH", table)
+                    values = []
+                    for value in registers[a][:vl]:
+                        q = math.ldexp(value, -step)
+                        segment = math.floor(q) - lo
+                        if value == 0 and flags & 32:
+                            result = value
+                        elif segment < 0:
+                            result = value if flags & 2 else HALF.unpack(struct.pack("<H", below))[0]
+                        elif segment >= 256:
+                            result = value if flags & 8 else HALF.unpack(struct.pack("<H", above))[0]
+                        else:
+                            left, right = struct.unpack_from("<ee", table, 16 + 4 * segment)
+                            frac = math.floor((q - math.floor(q)) * 2**24) / 2**24
+                            result = left if flags & 1 else fp32(left + frac * (right - left))
+                        values.append(HALF.unpack(HALF.pack(result))[0])
+                    registers[dst] = values
+                elif op == 0x7a:
+                    registers[dst] = [fp32(1 / fp32(math.sqrt(value))) for value in registers[a][:vl]]
                 elif op in (0x68, 0x69, 0x6a, 0x6b, 0x6c):
                     combine = {0x68: lambda x,y: x+y, 0x69: lambda x,y: x-y,
                                0x6a: lambda x,y: x*y, 0x6b: min, 0x6c: max}[op]

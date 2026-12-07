@@ -70,13 +70,14 @@ def epilogue(p, base, rows, width, activation, residual=None, six=None):
 
 
 def pointwise(p, params, src, dst, weights, biases, *, relu=False,
-              clamp=False, pool=False, residual=None, transform=None):
+              clamp=False, pool=False, residual=None, transform=None,
+              panel_limit=32, row_tile=32):
     """Retain a weight panel in SPM and reuse each activation tile across it."""
     k = src.channels
     oc = dst.channels
     # C tile, A tile, B panel, bias, and optional residual share the local SPM.
-    width = min(32, align(oc, 8))
-    rows = 32 if src.rows > 1 else 4
+    width = min(panel_limit, align(oc, 8))
+    rows = row_tile if src.rows > 1 else 4
     a_bytes = rows * src.pitch
     weight_pitch = align(k, 8) * 2
     b_local = a_bytes

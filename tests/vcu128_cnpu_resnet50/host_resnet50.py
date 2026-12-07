@@ -34,15 +34,17 @@ def dataset_file(model, name, dataset=None):
     return (dataset or Path(model["dataset"])) / model["files"][name]["file"]
 
 
-def input_file(path, model, ids, debug, dataset=None):
+def input_file(path, model, ids, debug, dataset=None, pack_sample=None):
     pixels = model["input_bytes"] // 16
-    native_bytes = pixels * 6
+    native_bytes = model["input_bytes"] if pack_sample else pixels * 6
     with path.open("wb") as stream, dataset_file(model, "inputs", dataset).open("rb") as source:
         stream.write(REQUEST.pack(b"CNPUIN01", len(ids), debug))
         for index in ids:
             source.seek(index * native_bytes)
             raw = source.read(native_bytes)
-            if model.get("packed_points"):
+            if pack_sample:
+                stream.write(pack_sample(raw))
+            elif model.get("packed_points"):
                 from build_assets import halfwords, little_endian
                 from array import array
                 values = halfwords(raw)
@@ -175,7 +177,7 @@ def check(bundle, model, result_dirs, dataset, expected_ids=None):
         print(f'{model["operations"][i]["name"]}: {totals[i]} accumulated wait cycles')
 
 
-def run(args, model):
+def run(args, model, pack_sample=None):
     ids = args.ids if args.ids is not None else list(range(args.start, model["dataset_samples"]
                                                            if args.samples == "all"
                                                            else args.start + int(args.samples)))
@@ -193,7 +195,7 @@ def run(args, model):
         if args.dry_run:
             with tempfile.TemporaryDirectory() as temp:
                 inputs = Path(temp) / "input.bin"
-                input_file(inputs, model, selected, args.checkpoints, args.data_dir)
+                input_file(inputs, model, selected, args.checkpoints, args.data_dir, pack_sample)
                 subprocess.run(command_base + ["--input", str(inputs), "--output-bytes", output_bytes,
                                                "--dry-run"], check=True)
             continue
@@ -215,7 +217,7 @@ def run(args, model):
         pending = directory / "pending.bin"
         if pending.exists() or (directory / "submitted").exists():
             raise ValueError(f"{directory}: inspect or collect the previous run before retrying")
-        input_file(inputs, model, selected, args.checkpoints, args.data_dir)
+        input_file(inputs, model, selected, args.checkpoints, args.data_dir, pack_sample)
         marker = directory / "submitted"
         marker.touch(exist_ok=False)
         completed = subprocess.run(command_base + ["--input", str(inputs), "--output-bytes", output_bytes,
@@ -230,7 +232,7 @@ def run(args, model):
         check(args.bundle, model, results, args.data_dir, ids)
 
 
-def main():
+def main(pack_sample=None):
     parser = ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
     launch = sub.add_parser("run")
@@ -260,7 +262,7 @@ def main():
                 digest.update(block)
         model["bundle_sha256"] = digest.hexdigest()
         if args.mode == "run":
-            run(args, model)
+            run(args, model, pack_sample)
         else:
             expected = range(model["dataset_samples"]) if args.all else None
             check(args.bundle, model, args.results, args.data_dir, expected)

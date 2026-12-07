@@ -9,11 +9,12 @@ from kernels import Buffer, INPUT, OUTPUT, Program, WORK, align
 
 
 class Bundle:
-    def __init__(self, directory, output, name, architecture, input_shape, classes):
+    def __init__(self, directory, output, name, architecture, input_shape, classes, *, input_geometry=None):
         self.directory = directory
         self.output = output
         self.name = name
-        self.magic = {"pointnet": "CNPUPN01", "mobilenet_v2": "CNPUMV21"}[name]
+        self.magic = {"pointnet": "CNPUPN01", "mobilenet_v2": "CNPUMV21",
+                      "vit_b_16": "CNPUVT01"}[name]
         self.model = model = json.loads((directory / "manifest.json").read_text())
         self.layers = model["layers"]
         if (sys.byteorder != "little" or model["format_version"] != 2 or
@@ -30,7 +31,8 @@ class Bundle:
             if (width * prod(r["shape"]) != r["bytes"] or
                     (directory / r["file"]).stat().st_size != r["bytes"]):
                 raise ValueError(f"invalid size: {r['file']}")
-        self.input = Buffer(prod(input_shape[1:]), 3, INPUT, packed=name == "pointnet")
+        rows, channels = input_geometry or (prod(input_shape[1:]), 3)
+        self.input = Buffer(rows, channels, INPUT, packed=name == "pointnet")
         self.logits = Buffer(1, classes, OUTPUT)
         self.work_bytes = 0
         self.operations = []
