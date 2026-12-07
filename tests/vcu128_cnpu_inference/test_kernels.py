@@ -8,7 +8,7 @@ import unittest
 
 from kernels import (Buffer, INPUT, OUTPUT, SPAD, WEIGHTS, WORK, ZERO,
                      Program, halfwords, pointwise, spatial_conv)
-from test_resnet50 import entries, flat_half, run_reference
+from test_resnet50 import bundle_dir, has_v2_bundle, entries, flat_half, run_reference
 
 
 def half(data):
@@ -101,10 +101,9 @@ class InferenceKernels(unittest.TestCase):
 
 class BundleChecks(unittest.TestCase):
     def test_dma_spans_and_relocations(self):
-        tests = Path(__file__).resolve().parents[1]
         for model in ("pointnet", "mobilenet_v2"):
-            bundle = tests / f"vcu128_cnpu_{model}" / "build"
-            if not (bundle / "model.json").is_file():
+            bundle = bundle_dir(model)
+            if not has_v2_bundle(bundle):
                 continue
             metadata = json.loads((bundle / "model.json").read_text())
             limits = [(bundle / "weights.bin").stat().st_size, SPAD, metadata["input_bytes"],

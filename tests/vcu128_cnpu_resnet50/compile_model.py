@@ -21,14 +21,23 @@ def word(opcode, payload=0):
     return opcode | (payload << 8)
 
 
-def vector(op, vd, vs1, vs2, vl):
-    return word(op, vd | (vs1 << 8) | (vs2 << 16) | (vl << 24))
+VLD, VST, VFILL, VCVT = range(0x60, 0x64)
+VADD, VSUB, VMUL, VMIN, VMAX = range(0x68, 0x6d)
+
+
+def vpu_word(op, reg, vl, upper, wide=False):
+    return word(op, reg | (vl << 6) | (int(wide) << 22) | (upper << 24))
+
+
+def vector(op, vd, vs1, vs2, vl, *, wide=False, widen_rhs=False, rhs_mode=0):
+    operands = vs1 | (vs2 << 6) | (int(widen_rhs) << 13) | (rhs_mode << 14)
+    return vpu_word(op, vd, vl, operands, wide)
 
 
 def transfer(op, reg, vl, offset):
-    if offset % BEAT or offset + vl * 2 > SPAD or not 0 < vl <= 32:
-        raise ValueError("invalid vector transfer")
-    return word(op, offset | (vl << 20) | (reg << 36))
+    if offset % BEAT or offset + vl * 2 > SPAD or not 0 < vl <= 64:
+        raise ValueError("invalid FP16 vector transfer")
+    return vpu_word(op, reg, vl, offset)
 
 
 @dataclass(frozen=True)
@@ -111,7 +120,7 @@ class Program:
         starts = [80]
         for stream in self.code:
             starts.append(starts[-1] + len(stream) * 8)
-        image = bytearray(struct.pack("<4sHHII", b"CNPU", 1, 4, 16, 0))
+        image = bytearray(struct.pack("<4sHHII", b"CNPU", 2, 4, 16, 0))
         for kind, (start, end) in enumerate(zip(starts, starts[1:]), 1):
             image.extend(struct.pack("<HHIII", kind, 0, start, end - start, 0))
         for stream in self.code:
@@ -193,11 +202,11 @@ def elementwise(program, inputs, dst, op):
         stream = program.compute(VPU)
         for offset in range(0, size, 64):
             vl = min(32, (size - offset) // 2)
-            stream.append(transfer(0x60, 0, vl, offset))
-            if op == 0x70:
-                stream.append(transfer(0x60, 1, vl, offset + chunk))
-            stream.append(vector(op, 0, 0, int(op == 0x70), vl))
-            stream.append(transfer(0x68, 0, vl, offset))
+            stream.append(transfer(VLD, 0, vl, offset))
+            if op == VADD:
+                stream.append(transfer(VLD, 1, vl, offset + chunk))
+            stream.append(vector(op, 0, 0, int(op == VADD), vl, rhs_mode=2 if op == VMAX else 0))
+            stream.append(transfer(VST, 0, vl, offset))
         program.store(VPU)
         program.dma(ST, dst.region, dst.offset + base, 0, size)
         program.end()
@@ -222,11 +231,11 @@ def maxpool(program, src, dst, kernel, stride, padding):
             size = rows * cols * src.pixel
             for channel in range(0, src.pixel, 64):
                 vl = min(32, (src.pixel - channel) // 2)
-                stream.append(transfer(0x60, 0, vl, channel))
+                stream.append(transfer(VLD, 0, vl, channel))
                 for pixel in range(src.pixel, size, src.pixel):
-                    stream.append(transfer(0x60, 1, vl, pixel + channel))
-                    stream.append(vector(0x71, 0, 0, 1, vl))
-                stream.append(transfer(0x68, 0, vl, size + channel))
+                    stream.append(transfer(VLD, 1, vl, pixel + channel))
+                    stream.append(vector(VMAX, 0, 0, 1, vl))
+                stream.append(transfer(VST, 0, vl, size + channel))
             program.store(VPU)
             program.dma(ST, dst.region, dst.at(y, x), size, dst.pixel)
             program.end()
@@ -241,13 +250,14 @@ def avgpool(program, src, dst):
         program.begin()
         program.dma(LD, src.region, src.offset + channel, 0, size, ((count, size, src.pixel),))
         stream = program.compute(VPU)
-        stream.append(vector(0x72, 0, 0, 0, vl))
+        stream.append(vpu_word(VFILL, 1, vl, 0, wide=True))
         for pos in range(count):
-            stream.append(transfer(0x60, 0, vl, pos * size))
-            stream.append(vector(0x73, 0, 0, 0, vl))
-        stream.append(word(0x74, scale | (vl << 32)))
-        stream.append(vector(0x75, 0, 0, 0, vl))
-        stream.append(transfer(0x68, 0, vl, 0))
+            stream.append(transfer(VLD, 0, vl, pos * size))
+            stream.append(vector(VADD, 1, 1, 0, vl, wide=True, widen_rhs=True))
+        stream.append(vpu_word(VFILL, 2, 1, scale, wide=True))
+        stream.append(vector(VMUL, 1, 1, 2, vl, wide=True, rhs_mode=1))
+        stream.append(vpu_word(VCVT, 0, vl, 1 | (1 << 6)))
+        stream.append(transfer(VST, 0, vl, 0))
         program.store(VPU)
         program.dma(ST, dst.region, dst.offset + channel, 0, size)
         program.end()
@@ -336,7 +346,7 @@ def compile_model(directory, output):
             else:
                 if any((a.h, a.w, a.c) != (h, w, c) for a in args):
                     raise ValueError("unsupported add broadcasting")
-                elementwise(program, args, dst, 0x70 if kind == "add" else 0x80)
+                elementwise(program, args, dst, VADD if kind == "add" else VMAX)
             image, relocs, pc_map = program.seal()
             info = {"name": name, "kind": kind, "offset": programs.tell(), "bytes": len(image),
                     "relocation": relocations.tell() // 4, "relocations": len(relocs),

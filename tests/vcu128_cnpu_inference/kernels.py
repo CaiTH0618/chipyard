@@ -8,7 +8,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "vcu128_cnpu_resnet50"))
 from build_assets import align, halfwords, little_endian
 from compile_model import (INPUT, LD, MXU, OUTPUT, SPAD, ST, VPU, WEIGHTS,
-                           ZERO, WORK, Program, transfer, vector, word)
+                           ZERO, WORK, VLD, VST, VADD, VMIN, VMAX, Program, transfer, vector, word)
 
 
 @dataclass(frozen=True)
@@ -58,14 +58,14 @@ def epilogue(p, base, rows, width, activation, residual=None, six=None):
     for i in range(0, rows * width, 32):
         vl = min(32, rows * width - i)
         addr = base + i * 2
-        ops.append(transfer(0x60, 0, vl, addr))
+        ops.append(transfer(VLD, 0, vl, addr))
         if residual is not None:
-            ops.extend((transfer(0x60, 1, vl, residual + 2 * i), vector(0x70, 0, 0, 1, vl)))
+            ops.extend((transfer(VLD, 1, vl, residual + 2 * i), vector(VADD, 0, 0, 1, vl)))
         if activation:
-            ops.append(vector(0x80, 0, 0, 0, vl))
+            ops.append(vector(VMAX, 0, 0, 0, vl, rhs_mode=2))
         if six is not None:
-            ops.append(vector(0x76, 0, 0, 2, vl))
-        ops.append(transfer(0x68, 0, vl, addr))
+            ops.append(vector(VMIN, 0, 0, 2, vl))
+        ops.append(transfer(VST, 0, vl, addr))
     p.store(VPU)
 
 
@@ -147,18 +147,18 @@ def pointwise(p, params, src, dst, weights, biases, *, relu=False,
 
             if clamp and col == 0 and first == 0:
                 p.wait(VPU, LD, 1)
-                p.code[VPU].append(transfer(0x60, 2, 32, const))
+                p.code[VPU].append(transfer(VLD, 2, 32, const))
             if pool:
                 p.post(MXU)
                 p.wait(VPU, MXU, p.tiles + 1)
                 vpu = p.code[VPU]
                 for row in range(count):
                     reg = 0 if first == row == 0 else 1
-                    vpu.append(transfer(0x60, reg, panel, c_local + row * panel_bytes))
+                    vpu.append(transfer(VLD, reg, panel, c_local + row * panel_bytes))
                     if reg:
-                        vpu.append(vector(0x71, 0, 0, 1, panel))
+                        vpu.append(vector(VMAX, 0, 0, 1, panel))
                 if first + count == src.rows:
-                    vpu.extend((vector(0x80, 0, 0, 0, panel), transfer(0x68, 0, panel, c_local)))
+                    vpu.extend((vector(VMAX, 0, 0, 0, panel, rhs_mode=2), transfer(VST, 0, panel, c_local)))
                 p.store(VPU)
                 if first + count == src.rows:
                     p.dma(ST, dst.region, dst.offset + col * 2, c_local, panel_bytes)
@@ -239,7 +239,7 @@ def spatial_conv(p, params, src, dst, hw, out_hw, stride, weights, biases, depth
                         ops.append(store(c_local + px * 16 + lane * 2, 16))
                 if col == x == y == 0:
                     p.wait(VPU, LD, 1)
-                    p.code[VPU].append(transfer(0x60, 2, 32, const))
+                    p.code[VPU].append(transfer(VLD, 2, 32, const))
                 epilogue(p, c_local, count, 8, True, six=const)
                 p.dma(ST, dst.region, dst.offset + (y * out_width + x) * dst.pitch + col * 2,
                       c_local, 16, ((count, 16, dst.pitch),))

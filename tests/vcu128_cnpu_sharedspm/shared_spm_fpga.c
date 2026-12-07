@@ -14,7 +14,7 @@
 #define WAIT_LOCAL(id, target) (((uint64_t)(target) << 32) | OP(0x10, id))
 #define POST_LOCAL OP(0x18, 0)
 #define IMAGE_HEADER(type, count) \
-    { UINT64_C(0x0000000155504e43) | ((uint64_t)(count) << 48), offsetof(type, directory) }
+    { UINT64_C(0x0000000255504e43) | ((uint64_t)(count) << 48), offsetof(type, directory) }
 #define ENTRY(type, kind, index, code) \
     { ((uint64_t)offsetof(type, code) << 32) | ((uint64_t)(index) << 16) | (kind), \
       sizeof(((type *)0)->code) }

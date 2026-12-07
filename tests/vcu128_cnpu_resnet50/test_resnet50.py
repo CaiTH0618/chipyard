@@ -3,6 +3,7 @@ from array import array
 import json
 from pathlib import Path
 from itertools import product
+import os
 import struct
 import tempfile
 import unittest
@@ -15,9 +16,21 @@ HALF = struct.Struct("<e")
 QWORD = struct.Struct("<Q")
 
 
+def bundle_dir(model):
+    root = os.environ.get("CNPU_TEST_BUNDLES")
+    return Path(root) / model if root else Path(__file__).resolve().parents[1] / f"vcu128_cnpu_{model}" / "build"
+
+
+def has_v2_bundle(bundle):
+    if not (bundle / "model.json").is_file():
+        return False
+    with (bundle / "programs.bin").open("rb") as stream:
+        return stream.read(6) == b"CNPU\x02\x00"
+
+
 def entries(image):
     magic, version, count, directory, reserved = struct.unpack_from("<4sHHII", image)
-    assert (magic, version, count, directory, reserved) == (b"CNPU", 1, 4, 16, 0)
+    assert (magic, version, count, directory, reserved) == (b"CNPU", 2, 4, 16, 0)
     return [struct.unpack_from("<HHIII", image, directory + i * 16) for i in range(count)]
 
 
@@ -90,29 +103,28 @@ def run_reference(program, memory):
             elif op == 0x50:
                 for row in range(4):
                     write((p & 0xfffff) + row * ((p >> 22) if (p >> 20) & 1 else 8), c[row])
-            elif op in (0x60, 0x68):
-                reg, vl, base = p >> 36, (p >> 20) & 0xffff, p & 0xfffff
-                if op == 0x60:
-                    registers[reg] = read(base, vl)
-                else:
-                    write(base, registers[reg][:vl])
             else:
-                dst, a, b, vl = p & 255, (p >> 8) & 255, (p >> 16) & 255, p >> 24
-                if op in (0x70, 0x71, 0x76):
-                    combine = {0x70: lambda x, y: x + y, 0x71: max, 0x76: min}[op]
-                    registers[dst] = [combine(x, y)
-                                      for x, y in zip(registers[a][:vl], registers[b][:vl])]
-                elif op == 0x80:
-                    registers[dst] = [max(0, x) for x in registers[a][:vl]]
-                elif op == 0x72:
-                    acc = [0.0] * vl
-                elif op == 0x73:
-                    acc = [fp32(x + y) for x, y in zip(acc, registers[a][:vl], strict=True)]
-                elif op == 0x74:
-                    scale, = struct.unpack("<f", struct.pack("<I", p & 0xffffffff))
-                    acc = [fp32(x * scale) for x in acc]
-                elif op == 0x75:
-                    registers[dst] = acc[:vl]
+                dst, vl, wide = p & 63, (p >> 6) & 0xffff, (p >> 22) & 1
+                upper = p >> 24
+                a, b, rhs_mode = upper & 63, (upper >> 6) & 63, (upper >> 14) & 3
+                if op == 0x60:
+                    registers[dst] = read(upper, vl)
+                elif op == 0x61:
+                    write(upper, registers[dst][:vl])
+                elif op == 0x62:
+                    value, = struct.unpack("<f" if wide else "<e",
+                                           struct.pack("<I" if wide else "<H", upper))
+                    registers[dst] = [value] * vl
+                elif op == 0x63:
+                    registers[dst] = [fp32(x) if wide else struct.unpack("<e", struct.pack("<e", x))[0]
+                                      for x in registers[a][:vl]]
+                elif op in (0x68, 0x69, 0x6a, 0x6b, 0x6c):
+                    combine = {0x68: lambda x,y: x+y, 0x69: lambda x,y: x-y,
+                               0x6a: lambda x,y: x*y, 0x6b: min, 0x6c: max}[op]
+                    rhs = ([0.0]*vl if rhs_mode == 2 else
+                           registers[b]*vl if rhs_mode == 1 else registers[b][:vl])
+                    registers[dst] = [fp32(combine(x,y)) if wide else combine(x,y)
+                                      for x,y in zip(registers[a][:vl], rhs, strict=True)]
                 else:
                     raise AssertionError(f"unexpected opcode {op:#x}")
             offsets[i][0] += 8
@@ -181,7 +193,7 @@ class CompilerTests(unittest.TestCase):
         values = [-3.0, 1.0] * (a.size // 4)
         memory = {INPUT: flat_half(values + [2.0] * len(values)),
                   WORK: bytearray(c.size), OUTPUT: bytearray(out.size)}
-        for src, dst, op in (([a, b], c, 0x70), ([c], out, 0x80)):
+        for src, dst, op in (([a, b], c, 0x68), ([c], out, 0x6c)):
             p = Program()
             elementwise(p, src, dst, op)
             run_reference(p, memory)
@@ -191,9 +203,9 @@ class CompilerTests(unittest.TestCase):
         self.assertEqual(mxu_dot(0, [[2000] * 49], [[1 / 64] * 49]), 1531.0)
 
     def test_full_bundle_descriptors(self):
-        bundle = Path(__file__).resolve().parent / "build"
-        if not (bundle / "model.json").exists():
-            self.skipTest("build the exported model to audit generated descriptors")
+        bundle = bundle_dir("resnet50")
+        if not has_v2_bundle(bundle):
+            self.skipTest("build the exported model with program format 2 to audit generated descriptors")
         model = json.loads((bundle / "model.json").read_text())
         weights = (bundle / "weights.bin").stat().st_size
         relocs = array("I")
