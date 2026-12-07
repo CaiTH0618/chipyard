@@ -75,3 +75,29 @@ class VCU128DualRocketCNPUSharedSPMConfig extends Config(
   new freechips.rocketchip.subsystem.WithDefaultSlavePort ++
   new WithCNPU(CNPUConfigParams.vcu128SharedSPM) ++
   new DualRocketConfig)
+
+/** Four CNPU cores with a 256-bit memory path and four SharedSPM slices. */
+class VCU128QuadCNPUSharedSPMConfig extends Config(
+  new chipyard.harness.WithSimAXIMem ++
+  new Config((site, here, up) => {
+    case freechips.rocketchip.subsystem.MemoryBusKey =>
+      up(freechips.rocketchip.subsystem.MemoryBusKey, site).copy(beatBytes = 32)
+    case ExtMem => up(ExtMem, site).map(port =>
+      port.copy(master = port.master.copy(beatBytes = 32)))
+  }) ++
+  new chipyard.config.WithSystemBusWidth(256) ++
+  new WithCNPU(CNPUConfigParams.vcu128SharedSPM.copy(
+    nCores = 4,
+    mmioBytes = 0x8000,
+    spad = cnpu.ScratchpadParams(capacityBytes = 256 * 1024, nBanks = 16, bankWordBytes = 16),
+    mxu = cnpu.MXUConfig(m = 4, n = 8, k = 4,
+      aReadBeatBytes = Some(32), bReadBeatBytes = Some(64),
+      cReadBeatBytes = Some(16), cWriteBeatBytes = Some(16)),
+    vpu = cnpu.VPUConfig(readBeatBytes = Some(32), writeBeatBytes = Some(32), regBeatBytes = 32,
+      fp16AddLanes = 16, fp32AddLanes = 8, wideningAddLanes = 8,
+      fp16MulLanes = 16, fp32MulLanes = 8, fp16CompareLanes = 16, fp32CompareLanes = 8,
+      convertLanes = 8, lutLanes = 16, rowBufferBytes = 4096),
+    dma = cnpu.DMAConfig(spadBeatBytes = Some(32)),
+    sharedSPM = CNPUConfigParams.vcu128SharedSPM.sharedSPM.map(_.copy(
+      capacityBytes = 1024 * 1024, nSlices = 4, beatBytes = 32)))) ++
+  new VCU128DualRocketCNPUSharedSPMConfig)
