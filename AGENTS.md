@@ -1,3 +1,6 @@
+General Rules:
+- Use clear, natural language in all user-facing communication. Avoid unnecessary acronyms, jargon, and overly compressed phrasing. Explain unfamiliar technical terms when necessary. Preserve full technical precision, reasoning depth, and implementation rigor. Simplify communication, not reasoning.
+
 Project Introduction
 - This is a customized Chipyard project.
 - Customized modules are at local branch `npu/*` and remote branch `origin/npu/*`.
