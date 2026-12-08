@@ -48,14 +48,14 @@ make -C "$cfos" all examples
 
 ## 改了硬件时
 
-当前两个 VCU128 Config 都有两个 Rocket hart、两个 CNPU 核并关闭 TileLink monitors。普通版是 `VCU128DualRocketCNPUConfig`。SharedSPM 版是 `VCU128DualRocketCNPUSharedSPMConfig`，用于下面的 MLP 实验。新 Config 可以沿用同一板级工程，只要与板级 wrapper 的 `ChipTop` 接口兼容，并保留 FBus、CFOS 启动和内存布局约定。板级综合顶层固定为 `xdma_chipyard_hbm_top`。
+当前板级 wrapper 对应 `VCU128QuadCNPUSharedSPMConfig`，有两个 Rocket hart、四个 CNPU 核和 256-bit ChipTop 内存 AXI。下文的双核 MLP 实验使用此前的 `VCU128DualRocketCNPUSharedSPMConfig`。新 Config 可以沿用同一板级工程，只要与板级 wrapper 的 `ChipTop` 接口兼容，并保留 FBus、CFOS 启动和内存布局约定。板级综合顶层固定为 `xdma_chipyard_hbm_top`。
 
 ### 生成并导入 RTL
 
 等 Vivado 构建结束，关闭平台工程。运行以下命令生成 RTL、检查 `ChipTop` 端口和内存区间、整批替换工程的 `chipyard_rtl/`，并按新清单更新 `sources_1`。导入成功后，脚本会打印实际导入的源文件数和要打开的 `.xpr`。工程顶层文件由板级工程维护，生成的 `ChipTop.sv` 随每轮 RTL 一起更新。
 
 ```bash
-config=VCU128DualRocketCNPUSharedSPMConfig
+config=VCU128QuadCNPUSharedSPMConfig
 "$platform/scripts/import_chipyard_rtl.sh" --chipyard-root "$chipyard" \
   --config "$config"
 ```
@@ -73,8 +73,8 @@ make -C "$chipyard/sims/verilator" verilog CONFIG="$config" &&
 
 ### 在 Vivado 构建并热烧录
 
-1. 用 Vivado 2025.2 重新打开 `vcu128_chipyard_platform.xpr`。首次使用新 Config 时先做 **Open Elaborated Design**，确认顶层、`ChipTop` 和目标加速器层级。然后在 GUI 完成综合、实现和 **Generate Bitstream**，检查 timing、DRC 和 CDC。
-2. 停止使用 FPGA 的 Host 程序，等 DMA 完成。在 pve 上按下面的顺序热烧录。默认 `impl_1` 的产物位于工程的 `vcu128_chipyard_platform.runs/impl_1/xdma_chipyard_hbm_top.bit`。两条 sudo 命令之间需要在 GUI 里操作。
+1. 用 Vivado 2025.2 重新打开 `vcu128_chipyard_platform.xpr`。首次使用新 Config 时先做 **Open Elaborated Design**，确认顶层、`ChipTop` 和目标加速器层级。然后用现有 `synth_1`、`impl_1` 完成综合、实现和 **Generate Bitstream**。`impl_1` 已配置 **Post-Route Phys Opt Design**，directive 为 **Explore**。检查最终时序、DRC 和 CDC。
+2. 停止使用 FPGA 的 Host 程序，等 DMA 完成。在 pve 上按下面的顺序热烧录。固定使用本轮在 `vcu128_chipyard_platform.runs/impl_1/xdma_chipyard_hbm_top.bit` 生成的文件。两条 sudo 命令之间需要在 GUI 里操作。
 
    ```bash
    sudo "$pcie" pre-program

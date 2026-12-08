@@ -76,7 +76,7 @@ class VCU128DualRocketCNPUSharedSPMConfig extends Config(
   new WithCNPU(CNPUConfigParams.vcu128SharedSPM) ++
   new DualRocketConfig)
 
-/** Four CNPU cores with a 256-bit memory path and four SharedSPM slices. */
+/** Four CNPU cores with a 256-bit memory path and eight SharedSPM slices. */
 class VCU128QuadCNPUSharedSPMConfig extends Config(
   new chipyard.harness.WithSimAXIMem ++
   new Config((site, here, up) => {
@@ -89,7 +89,7 @@ class VCU128QuadCNPUSharedSPMConfig extends Config(
   new WithCNPU(CNPUConfigParams.vcu128SharedSPM.copy(
     nCores = 4,
     mmioBytes = 0x8000,
-    spad = cnpu.ScratchpadParams(capacityBytes = 256 * 1024, nBanks = 16, bankWordBytes = 16),
+    spad = cnpu.ScratchpadParams(capacityBytes = 512 * 1024, nBanks = 16, bankWordBytes = 16),
     mxu = cnpu.MXUConfig(m = 4, n = 8, k = 4,
       aReadBeatBytes = Some(32), bReadBeatBytes = Some(64),
       cReadBeatBytes = Some(16), cWriteBeatBytes = Some(16)),
@@ -99,5 +99,5 @@ class VCU128QuadCNPUSharedSPMConfig extends Config(
       convertLanes = 8, lutLanes = 16, rowBufferBytes = 4096),
     dma = cnpu.DMAConfig(spadBeatBytes = Some(32)),
     sharedSPM = CNPUConfigParams.vcu128SharedSPM.sharedSPM.map(_.copy(
-      capacityBytes = 1024 * 1024, nSlices = 4, beatBytes = 32)))) ++
+      capacityBytes = 4 * 1024 * 1024, nSlices = 8, beatBytes = 32)))) ++
   new VCU128DualRocketCNPUSharedSPMConfig)
