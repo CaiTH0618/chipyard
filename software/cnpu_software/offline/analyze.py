@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .backend.binder import Lease
 from .backend.program import LD, MXU, SHARED_BUS, ST, VPU, WEIGHTS
+from .backend.resources import Limits, MIB, mib_bytes
 from .backend.target import Target
 from .check import bind_variant, choose_variant, load_bindings
 from .sim.interpreter import Interpreter
@@ -83,7 +84,7 @@ COLUMNS = ("hbm_read", "hbm_write", "shared_read", "shared_write", "dma_descript
 
 def analyze(package, configs, names, spatial):
     bundle = json.loads((package / "bundle.json").read_text())
-    target = Target.from_record(bundle["target"])
+    target = Limits.from_bundle(bundle).effective_target(Target.from_record(bundle["target"]))
     tensors = bundle["tensors"]
 
     def size(name):
@@ -95,11 +96,11 @@ def analyze(package, configs, names, spatial):
                                    bytearray(bundle["work_bytes"]), bytearray(size("output"))))
     bindings = load_bindings(machine, (package / "programs.bin").read_bytes(),
                              (package / "relocations.bin").read_bytes(), bundle["images"], bundle["bindings"])
-    for cores, mib in configs:
+    for cores, capacity in configs:
         total = Counter()
         for segment in bundle["segments"]:
-            variant = choose_variant(segment, cores, mib, spatial)
-            lease = Lease(target.shared_spm_base, mib << 20) if mib else None
+            variant = choose_variant(segment, cores, capacity, spatial)
+            lease = Lease(target.shared_spm_base, capacity) if capacity else None
             programs, shared = bind_variant(machine, bindings, variant, range(cores), lease)
             indexes = [role["binding"] for role in variant["roles"]]
             if shared is not None:
@@ -111,21 +112,23 @@ def analyze(package, configs, names, spatial):
                 raise ValueError(f"{segment['name']}: {error}") from error
             total.update(stats)
             if segment["name"] in names:
-                yield cores, mib, segment["name"], stats
-        yield cores, mib, "model", total
+                yield cores, capacity / MIB, segment["name"], stats
+        yield cores, capacity / MIB, "model", total
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
-    parser.add_argument("--resources", nargs="+", default=["1:0", "4:0", "4:2"])
+    parser.add_argument("--resources", nargs="+", default=None)
     parser.add_argument("--segments", nargs="*", default=[])
     parser.add_argument("--spatial-reduction", action="store_true")
     args = parser.parse_args()
-    configs = [tuple(map(int, case.split(":"))) for case in args.resources]
+    limits = Limits.from_bundle(json.loads((args.package / "bundle.json").read_text()))
+    configs = ([(int(core), mib_bytes(size)) for core, size in (case.split(":") for case in args.resources)]
+               if args.resources else [(1, 0), (4, 0), (4, max(limits.shared_spm_lease_sizes_bytes))])
     print("cores\tMiB\tsegment\t" + "\t".join(COLUMNS), flush=True)
     for cores, mib, segment, counts in analyze(args.package, configs, args.segments, args.spatial_reduction):
-        print(cores, mib, segment, *(counts[name] for name in COLUMNS), sep="\t", flush=True)
+        print(cores, f"{mib:g}", segment, *(counts[name] for name in COLUMNS), sep="\t", flush=True)
 
 
 if __name__ == "__main__":

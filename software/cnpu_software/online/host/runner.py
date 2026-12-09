@@ -1,4 +1,4 @@
-"""Build and run the steady-state CFOS experiment with compiled v3 model bundles."""
+"""Build and run the steady-state MMIO v4 CFOS experiment."""
 import argparse
 
 import hashlib
@@ -11,6 +11,8 @@ import subprocess
 from time import monotonic
 from uuid import uuid4
 
+from offline.backend.audit import private_end
+from offline.backend.resources import Limits, MIB
 from offline.backend.binder import ImageBinder, Lease, RELOCATION, physical_cores
 from offline.backend.program import DMA_BASE, DMA_DIM, ENTRY, EVENT, HEADER, SHARED_BUS, SHARED_LOCAL
 from offline.backend.target import Target, align
@@ -21,41 +23,42 @@ ROOT = Path(__file__).resolve().parents[4]
 CFOS = ROOT / "software/cfos"
 DEFAULT_BUILD = ROOT / "build/cnpu_software"
 NAMES = ("pointnet", "mobilenet_v2")
-MIB = 1 << 20
 NONE = (1 << 32) - 1
-MAGIC = 0x32454E494C4E4F43
+MAGIC = 0x34454E494C4E4F43
 REPORT = struct.Struct("<4Q10I")
 WINDOW = struct.Struct("<18Q")
 SWITCH = struct.Struct("<6Q")
 CASE_BYTES = 3 * WINDOW.size + SWITCH.size
-METRICS = ("window_cycles", "device_cycles", "bind_cycles", "merge_cycles", "submit_cycles",
-           "ack_cycles", "window_groups", "patch_writes")
+METRICS = ("window_cycles", "device_cycles", "bind_cycles", "lease_cycles", "submit_cycles",
+           "ack_cycles", "window_segments", "patch_writes")
 STREAM_METRICS = ("completed_iters", "completed_segs", "first_done_cycle", "last_done_cycle", "hash_mismatches")
-SWITCH_METRICS = ("bind_cycles", "merge_cycles", "submit_cycles", "ack_cycles", "patch_writes", "group")
+SWITCH_METRICS = ("bind_cycles", "lease_cycles", "submit_cycles", "ack_cycles", "patch_writes", "old_segments")
 
 
-def default_cases():
-    # Resource tuples contain the physical mask, lease offset, lease MiB and event base.
-    def resources(mask, mib=0, offset=0, event=0):
-        return mask, offset, mib, event
-
+def default_cases(limits=Limits()):
+    sizes = limits.shared_spm_lease_sizes_bytes
+    pool = limits.shared_spm_pool_bytes
+    maximum = max(sizes)
+    half = max(size for size in sizes if 2 * size <= pool)
     cases = {}
     for model in NAMES:
-        for count, size in ((1, 0), (4, 0), (4, 2)):
-            cases[f"{model}_{count}_{size}"] = [{model: resources((1 << count) - 1, size)}]
-    cases["pointnet_2_2"] = [{NAMES[0]: resources(5, 2)}]
-    cases["mobilenet_v2_2_2"] = [{NAMES[1]: resources(10, 2, 2 * MIB, 16)}]
-    cases.update(
-        pair_2_2=[dict(zip(NAMES, (resources(5, 2), resources(10, 2, 2 * MIB, 16))))],
-        pair_1_3=[dict(zip(NAMES, (resources(5, 1), resources(10, 3, MIB, 16))))],
-        pair_3_1=[dict(zip(NAMES, (resources(5, 3), resources(10, 1, 3 * MIB, 16))))],
-        pair_hbm=[dict(zip(NAMES, (resources(5), resources(10))))],
-        pair_mixed=[dict(zip(NAMES, (resources(5, 2), resources(10))))],
-        pair_switch=[
-            dict(zip(NAMES, (resources(5, 1), resources(10, 3, MIB, 16)))),
-            dict(zip(NAMES, (resources(11, 2, 2 * MIB, 8), resources(4, 1, 0, 20)))),
-        ],
-    )
+        for count, size in dict.fromkeys(((1, 0), (4, 0), (4, maximum), (2, half))):
+            cases[f"{model}_{count}_{size / MIB:g}"] = [{model: ((1 << count) - 1, 0, size, 0)}]
+
+    def pair(a, b, *, masks=(5, 10)):
+        return dict(zip(NAMES, ((masks[0], 0, a, 0), (masks[1], a if b else 0, b, 16))))
+
+    cases["pair_hbm"] = [pair(0, 0)]
+    cases["pair_mixed"] = [pair(maximum, 0)]
+    cases["pair_2_2"] = [pair(half, half)]
+    asymmetric = [(a, b) for a in sizes for b in sizes if 0 < a < b and a + b <= pool]
+    if asymmetric:
+        small, large = max(asymmetric, key=lambda pair: (sum(pair), pair[1]))
+        cases["pair_1_3"] = [pair(small, large)]
+        cases["pair_3_1"] = [pair(large, small)]
+    else:
+        small = large = half
+    cases["pair_switch"] = [pair(small, large), pair(large, small, masks=(11, 4))]
     # Compare each pair member against a solo with the same physical mask, lease and events.
     solo = {(model, resource) for phases in cases.values() if len(phases[0]) == 1
             for model, resource in phases[0].items()}
@@ -65,7 +68,7 @@ def default_cases():
                 if (model, resource) in solo:
                     continue
                 mask, offset, size, event = resource
-                label = f"{model}_{mask.bit_count()}_{size}_m{mask:x}_o{offset // MIB}_e{event}"
+                label = f"{model}_{mask.bit_count()}_{size / MIB:g}_m{mask:x}_o{offset}_e{event}"
                 cases[label] = [{model: resource}]
                 solo.add((model, resource))
     cases = dict(sorted(cases.items(), key=lambda item: len(item[1][0])))
@@ -75,7 +78,7 @@ def default_cases():
 def read_bundle(path, name, source):
     manifest = (path / "bundle.json").read_bytes()
     bundle = json.loads(manifest)
-    if (bundle["model"] != name or bundle["format_version"] != 3 or bundle["program_format_version"] != 2
+    if (bundle["model"] != name or bundle["format_version"] not in (3, 4, 5) or bundle["program_format_version"] != 2
             or bundle["source_manifest_sha256"] != hashlib.sha256((source / "manifest.json").read_bytes()).hexdigest()):
         raise ValueError(f"{name}: incompatible model or source export")
     payloads = {}
@@ -94,12 +97,10 @@ def append_aligned(blob, data=b""):
     return offset
 
 
-def dynamic_limits(image, binder, beat):
+def dynamic_limits(image, binder, beat, *, shared=False):
     """Derive the largest byte and event touched under independently bound bases."""
     dynamic = {kind: dict(binder.groups[kind][0]) for kind in (SHARED_BUS, SHARED_LOCAL, EVENT)
                if kind in binder.groups}
-    if not dynamic:
-        return 0, 0
     _, _, count, directory, _ = HEADER.unpack_from(image)
     sites, event_sites = set(), set()
     shared_end = 0
@@ -112,6 +113,10 @@ def dynamic_limits(image, binder, beat):
                 event_sites.add(pc + 1)
             if not 0x20 <= op <= 0x24:
                 continue
+            if shared != (offset + 8 in dynamic.get(SHARED_LOCAL, {})):
+                raise ValueError("DMA descriptor has an inconsistent SharedSPM local relocation")
+            if shared and offset in dynamic.get(SHARED_BUS, {}):
+                raise ValueError("SharedSPM DMA bus endpoint must be in HBM")
             for kind, field in ((SHARED_BUS, offset), (SHARED_LOCAL, offset + 8)):
                 group = dynamic.get(kind, {})
                 if field not in group:
@@ -135,12 +140,14 @@ def dynamic_limits(image, binder, beat):
     return shared_end, max(events.values(), default=-1) + 1
 
 
-def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_iters=1, min_iters=10):
+def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_iters=1, min_iters=10, limits=None):
     if not 0 <= warmup_iters <= NONE or not 1 <= min_iters <= NONE:
         raise ValueError("invalid warmup or minimum iteration count")
     directory = build / "online"
     directory.mkdir(parents=True, exist_ok=True)
-    cases = default_cases()
+    profile = build / "resources.json"
+    limits = Limits.load(limits or (profile if profile.is_file() else None))
+    cases = default_cases(limits)
     if case_names:
         selected = {name: cases[name] for name in case_names}
         required = {(name, resource) for phases in selected.values() if len(phases[0]) == 2
@@ -159,6 +166,9 @@ def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_i
         source = data_root / name
         bundle, payloads, digest = read_bundle(model_root / name, name, source)
         actual = Target.from_record(bundle["target"])
+        if Limits.from_bundle(bundle) != limits:
+            raise ValueError(f"{name}: bundle SRAM limits differ from the selected profile")
+        effective = limits.effective_target(actual)
         if target is not None and target != actual:
             raise ValueError("model targets differ")
         target = actual
@@ -177,10 +187,9 @@ def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_i
         model_data[name] = bundle, payloads
 
     cached = {}
-    shared_sizes = dict.fromkeys(NAMES, 0)
 
-    def register(name, index):
-        key = name, index
+    def register(name, index, *, shared=False):
+        key = name, index, shared
         if key in cached:
             return cached[key]
         bundle, payloads = model_data[name]
@@ -192,7 +201,10 @@ def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_i
         relocation = payloads["relocations.bin"]
         # Keep the checked Python ABI as the materializer's input contract.
         binder = ImageBinder(bytearray(source_image), relocation, binding["relocations"])
-        shared_end, event_need = dynamic_limits(source_image, binder, target.shared_spm_beat)
+        shared_end, event_need = dynamic_limits(source_image, binder, target.shared_spm_beat, shared=shared)
+        private = private_end(source_image, effective, shared=shared)
+        if "private_spad_end" in binding and binding["private_spad_end"] != private:
+            raise ValueError("private Scratchpad footprint mismatch")
         start = len(patch_groups)
         for group in binding["relocations"]:
             offset = group["offset"]
@@ -202,18 +214,18 @@ def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_i
             relocs.extend(raw)
         cached[key] = len(bindings)
         bindings.append((append_aligned(programs, source_image), len(source_image), start,
-                         len(patch_groups) - start, NAMES.index(name), shared_end, event_need))
+                         len(patch_groups) - start, NAMES.index(name), shared_end, event_need, private))
         return cached[key]
 
-    def configuration(name, count, mib):
-        key = name, count, mib
+    def configuration(name, count, lease_bytes):
+        key = name, count, lease_bytes
         if key in configs:
             return configs[key]
         bundle, _ = model_data[name]
         start = len(segment_rows)
-        lease_bytes, reserved_events = mib * MIB, 0
+        reserved_events = 0
         for segment in bundle["segments"]:
-            variant = choose_variant(segment, count, mib)
+            variant = choose_variant(segment, count, lease_bytes)
             roles = [register(name, role["binding"]) for role in variant["roles"]]
             if not 0 < len(roles) <= count:
                 raise ValueError("invalid core roles")
@@ -222,12 +234,11 @@ def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_i
             if variant["dma_required"]:
                 if variant["dma_required"] != 1 or not lease_bytes or variant["shared_spm_bytes"] > lease_bytes:
                     raise ValueError("unsupported SharedSPM variant")
-                shared = register(name, variant["shared_binding"])
-                shared_sizes[name] = max(shared_sizes[name], bindings[shared][1])
-            elif event_count or variant["shared_spm_bytes"] or "shared_binding" in variant:
-                raise ValueError("HBM-only task has SharedSPM resources")
+                shared = register(name, variant["shared_binding"], shared=True)
+            elif variant["shared_spm_bytes"] > lease_bytes or "shared_binding" in variant:
+                raise ValueError("invalid Core-only variant")
             for identifier in roles + ([shared] if shared != NONE else []):
-                end, need = bindings[identifier][-2:]
+                end, need = bindings[identifier][5:7]
                 if end > variant["shared_spm_bytes"] or need > event_count:
                     raise ValueError(f"{segment['name']}: bound image exceeds its allocation")
             reserved_events = max(reserved_events, event_count)
@@ -249,23 +260,27 @@ def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_i
                 if name not in requested:
                     row.extend((NONE, 0, 0, 0))
                     continue
-                mask, offset, mib, event = requested[name]
+                mask, offset, size, event = requested[name]
                 count = len(physical_cores(mask, target.cores))
                 if mask & cores_in_use:
                     raise ValueError("overlapping physical core masks")
                 cores_in_use |= mask
-                config = configuration(name, count, mib)
+                config = configuration(name, count, size)
                 _, _, segments, _, lease_bytes, event_count = config_rows[config]
                 if lease_bytes:
-                    Lease(target.shared_spm_base + offset, lease_bytes).values(target, event, event_count)
+                    Lease(target.shared_spm_base + offset, lease_bytes).values(effective, event, event_count)
                     leases.append((offset, offset + lease_bytes))
-                    if event_count:
-                        events.append((event, event + event_count))
-                elif offset or event:
-                    raise ValueError("HBM-only stream has SharedSPM resources")
+                elif offset:
+                    raise ValueError("empty SharedSPM lease has a base")
+                if event_count:
+                    if name == NAMES[1] and not event:
+                        event = target.global_events // 2
+                    if not 0 <= event <= event + event_count <= target.global_events:
+                        raise ValueError("invalid event allocation")
+                    events.append((event, event + event_count))
                 row.extend((config, mask, offset, event))
                 streams[name] = {"config_id": config, "segments": segments, "mask": mask,
-                                 "lease_offset": offset, "lease_mib": mib, "event_base": event}
+                                 "lease_offset": offset, "lease_mib": size / MIB, "lease_bytes": size, "event_base": event}
             for ranges in (leases, events):
                 ranges.sort()
                 if len(ranges) == 2 and ranges[0][1] > ranges[1][0]:
@@ -295,7 +310,7 @@ def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_i
         "programs": (programs, True),
         "relocations": (relocs, False),
         "patch_groups": (b"".join(struct.pack("<4IQ", *row) for row in patch_groups), False),
-        "bindings": (b"".join(struct.pack("<7I", *row) for row in bindings), False),
+        "bindings": (b"".join(struct.pack("<8I", *row) for row in bindings), False),
         "models": (b"".join(struct.pack("<5I", *row) for row in model_rows), False),
         "segments": (b"".join(struct.pack("<5I", *row) for row in segment_rows), False),
         "configurations": (b"".join(struct.pack("<6I", *row) for row in config_rows), False),
@@ -309,16 +324,18 @@ def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_i
         lines.append(f".section {section},@progbits\n.balign 64\n.global {symbol}\n{symbol}:\n"
                      f".incbin {json.dumps(str(filename.resolve()))}\n")
     (directory / "assets.S").write_text("".join(lines))
-    defines = {"WORK_BYTES": work_bytes, "MERGE_BYTES": max(64, sum(shared_sizes.values())),
+    defines = {"WORK_BYTES": work_bytes,
                "LOGITS_STRIDE": align(max(row[3] for row in model_rows), 64),
                "CONFIG_COUNT": len(config_rows), "SEGMENT_COUNT": len(segment_rows),
                "BINDING_COUNT": len(bindings), "MODEL_COUNT": len(NAMES), "SCENARIO_COUNT": len(scenarios),
                "INPUT_BYTES": len(input_data), "OUTPUT_BYTES": output_bytes, "RELOCATION_BYTES": len(relocs),
-               "SHARED_BYTES": target.shared_spm_bytes, "GLOBAL_EVENTS": target.global_events,
+               "SHARED_BYTES": target.shared_spm_bytes,
+               "SHARED_POOL_BYTES": limits.shared_spm_pool_bytes,
+               "PRIVATE_SPM_BYTES": limits.private_spad_bytes_per_core, "GLOBAL_EVENTS": target.global_events,
                "SHARED_BASE": target.shared_spm_base}
     (directory / "assets.h").write_text("".join(f"#define {key} {value}u\n" for key, value in defines.items()))
     (directory / "input.bin").write_bytes(input_data)
-    metadata = {"models": model_info, "scenarios": scenarios, "output_bytes": output_bytes,
+    metadata = {"resources": limits.record(), "resources_sha256": limits.digest(), "models": model_info, "scenarios": scenarios, "output_bytes": output_bytes,
                 "packed_bytes": {key: len(data) for key, (data, _) in payloads.items()}}
     (directory / "plan.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
@@ -335,14 +352,16 @@ def read_window(result, offset, streams):
             continue
         flow = dict(zip(STREAM_METRICS, fields, strict=True))
         count, first, last = flow["completed_iters"], flow["first_done_cycle"], flow["last_done_cycle"]
-        if (flow["hash_mismatches"] or flow["completed_segs"] != metrics["window_groups"]
+        if (flow["hash_mismatches"] or flow["completed_segs"] > metrics["window_segments"]
                 or not 0 <= first <= last <= metrics["window_cycles"]
                 or (count >= 2 and last == first)):
             raise ValueError(f"{name}: inconsistent window report {flow}")
         flow["avg_iter_cycles"] = (last - first) / (count - 1) if count >= 2 else None
         metrics["streams"][name] = flow
+    if sum(flow["completed_segs"] for flow in metrics["streams"].values()) != metrics["window_segments"]:
+        raise ValueError("inconsistent window report segment total")
     window = metrics["window_cycles"]
-    for key in ("device", "bind", "merge", "submit", "ack"):
+    for key in ("device", "bind", "lease", "submit", "ack"):
         metrics[f"{key}_pct"] = 100 * metrics[f"{key}_cycles"] / window if window else None
     return metrics
 
@@ -363,7 +382,7 @@ def compare_solo(window, streams, solos):
     window["weighted_speedup"] = sum(ratios) if all(ratio is not None for ratio in ratios) else None
 
 
-def read_report(meta, result):
+def read_report(meta, result, *, report_only_accuracy=False):
     if len(result) != meta["output_bytes"]:
         raise ValueError("incorrect CFOS report size")
     keys = ("magic", "run_id", "load_cycles", "total_cycles", "load_writes", "done", "error",
@@ -396,24 +415,27 @@ def read_report(meta, result):
             if any(sum(phase[key] for phase in phases) != window[key] for key in METRICS):
                 raise ValueError(f"{case['name']}: inconsistent phase totals")
             switch = dict(zip(SWITCH_METRICS, SWITCH.unpack_from(result, offset + 3 * WINDOW.size), strict=True))
-            if switch["group"] != phases[0]["window_groups"]:
+            if switch["old_segments"] != phases[0]["window_segments"]:
                 raise ValueError(f"{case['name']}: invalid switch boundary")
         scores, signatures = {}, {}
         for name, offset in case["outputs"].items():
             model = references[name]
             raw = result[offset:offset + 2 * model["output_cols"]]
             actual, expected = export.reference(raw), export.reference(bytes.fromhex(model["reference_hex"]))
-            if not all(map(math.isfinite, actual)):
+            finite = all(map(math.isfinite, actual))
+            if not finite and not report_only_accuracy:
                 raise ValueError(f"{case['name']}/{name}: non-finite logits")
-            differences = [abs(a - b) for a, b in zip(actual, expected, strict=True)]
-            top1 = max(range(len(actual)), key=actual.__getitem__)
+            differences = [abs(a - b) for a, b in zip(actual, expected, strict=True)] if finite else []
+            top1 = max(range(len(actual)), key=actual.__getitem__) if finite else None
             reference = max(range(len(expected)), key=expected.__getitem__)
-            mae, maximum = sum(differences) / len(actual), max(differences)
-            if top1 != reference or mae > 0.01 or maximum > 0.05:
+            mae, maximum = (sum(differences) / len(actual), max(differences)) if finite else (None, None)
+            if not report_only_accuracy and (top1 != reference or mae > 0.01 or maximum > 0.05):
                 raise ValueError(f"{case['name']}/{name}: Top-1 {top1}/{reference}, MAE {mae}, max {maximum}")
-            scores[name] = {"top1": top1, "reference_top1": reference, "mae": mae, "max_error": maximum}
+            solo_match = raw == baseline[name] if name in baseline else None
+            scores[name] = {"top1": top1, "reference_top1": reference, "mae": mae, "max_error": maximum,
+                            "finite": finite, "solo_bytes_match": solo_match}
             signatures[name] = hashlib.sha256(raw).hexdigest()
-            if name in baseline and raw != baseline[name]:
+            if not report_only_accuracy and solo_match is False:
                 raise ValueError(f"{case['name']}/{name}: logits differ from the solo baseline")
         cases.append({"name": case["name"], **window, "resources": resources,
                       "phases": phases if switch is not None else [], "switch_costs": switch,
@@ -434,10 +456,17 @@ def read_report(meta, result):
     return report, cases
 
 
-def run(build, timeout, dry_run=False, session=None):
+def run(build, timeout, dry_run=False, session=None, report_only_accuracy=False):
     assets = build / "online"
-    meta = json.loads((assets / "plan.json").read_text())
+    plan = assets / "plan.json"
+    meta = json.loads(plan.read_text())
+    limits = Limits.from_bundle(meta)
+    profile = build / "resources.json"
+    if profile.is_file() and Limits.load(profile) != limits:
+        raise ValueError("packed app SRAM limits differ from the build profile")
     app = assets / "app.elf"
+    if not app.is_file() or app.stat().st_mtime_ns < plan.stat().st_mtime_ns:
+        raise ValueError("CFOS ELF is missing or predates the packed SRAM profile; rebuild with make online-app")
     run_dir = build / "runs" / uuid4().hex[:12]
     cfos = [str(CFOS / ".venv/bin/python"), str(CFOS / "cfos.py")]
     command = [*cfos, "--timeout", str(timeout),
@@ -460,16 +489,18 @@ def run(build, timeout, dry_run=False, session=None):
     start = monotonic()
     with (run_dir / "cfos.log").open("w") as log:
         completed = subprocess.run([*command, "--output", str(result)], cwd=CFOS, stdout=log, stderr=subprocess.STDOUT)
-    record = {"board_session": session, "elf_sha256": hashlib.sha256(app.read_bytes()).hexdigest(),
-              "host_seconds": monotonic() - start, "cfos_exit": completed.returncode}
+    record = {"resources": meta["resources"], "resources_sha256": meta["resources_sha256"],
+              "board_session": session, "elf_sha256": hashlib.sha256(app.read_bytes()).hexdigest(),
+              "host_seconds": monotonic() - start, "cfos_exit": completed.returncode,
+              "report_only_accuracy": report_only_accuracy}
     try:
         if completed.returncode:
             raise ValueError((run_dir / "cfos.log").read_text().strip())
-        report, cases = read_report(meta, result.read_bytes())
+        report, cases = read_report(meta, result.read_bytes(), report_only_accuracy=report_only_accuracy)
         record.update({"clock": "Rocket rdcycle", "report": report, "cases": cases})
         for case in cases:
-            print(f"{case['name']} · {case['window_cycles']} cycles, {case['window_groups']} groups, "
-                  f"{case['device_pct']:.2f}% device, {case['bind_pct']:.2f}% bind, {case['merge_pct']:.2f}% merge")
+            print(f"{case['name']} · {case['window_cycles']} cycles, {case['window_segments']} segments, "
+                  f"{case['device_pct']:.2f}% summed device time, {case['bind_pct']:.2f}% bind, {case['lease_pct']:.2f}% lease")
             for name, flow in case["streams"].items():
                 avg = flow["avg_iter_cycles"]
                 solo = flow.get("solo_iter_cycles")
@@ -501,20 +532,23 @@ def main():
     make.add_argument("--models", type=Path)
     make.add_argument("--data", type=Path, default=Path.home() / "proj/SimpleNNs/for_npu")
     make.add_argument("--samples", type=int, nargs=2, default=[0, 0])
-    make.add_argument("--cases", nargs="+", choices=default_cases())
+    make.add_argument("--cases", nargs="+")
+    make.add_argument("--limits", type=Path)
     make.add_argument("--warmup-iters", type=int, default=1)
     make.add_argument("--min-iters", type=int, default=10)
     board = sub.add_parser("run")
     board.add_argument("--timeout", type=int, default=3600)
     board.add_argument("--session")
     board.add_argument("--dry-run", action="store_true")
+    board.add_argument("--report-only-accuracy", action="store_true",
+                       help="record reference errors and solo agreement without failing on them")
     args = parser.parse_args()
     build = args.build.resolve()
     if args.command == "pack":
         pack_assets(build, args.models or build / "models", args.data, args.samples, args.cases,
-                    args.warmup_iters, args.min_iters)
+                    args.warmup_iters, args.min_iters, args.limits)
     else:
-        run(build, args.timeout, args.dry_run, args.session)
+        run(build, args.timeout, args.dry_run, args.session, args.report_only_accuracy)
 
 
 if __name__ == "__main__":

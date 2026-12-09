@@ -11,25 +11,28 @@ def emit(program, weights, src, dst, *, hw, stride, expand, depthwise, tile):
     beat = target.dma_beat
     channels = beat // 2
     out_w = (width + stride - 1) // stride
-    h_band = 8
-    halo_rows = (h_band - 1) * stride + 3
     src_pitch = src.pitch(target)
     a_pitch = align(width, m) * src_pitch
     x_width = max(2 + align(width, m), (align(out_w, m) - 1) * stride + 3)
     x_pitch = align(x_width, m) * beat
     out_pitch = align(out_w, m) * beat
-    a_slot = halo_rows * a_pitch
-    x_base = 2 * a_slot
-    zero_row = x_base + halo_rows * x_pitch
-    out_base = zero_row + x_pitch
-    output_slot = h_band * out_pitch
-    b = align(out_base + 2 * output_slot, target.mxu_beats[1])
     k_padded = align(src.cols, k_block)
     expand_bytes = channels * k_padded * 2
-    depthwise_at = b + expand_bytes + beat
     depthwise_bytes = 9 * channels * n * 2
-    if depthwise_at + depthwise_bytes + beat > target.spad_bytes:
-        raise ValueError("expanded halo exceeds private Scratchpad")
+    for h_band in range(8, 0, -1):
+        halo_rows = (h_band - 1) * stride + 3
+        a_slot = halo_rows * a_pitch
+        x_base = 2 * a_slot
+        zero_row = x_base + halo_rows * x_pitch
+        out_base = zero_row + x_pitch
+        output_slot = h_band * out_pitch
+        b = align(out_base + 2 * output_slot, target.mxu_beats[1])
+        depthwise_at = b + expand_bytes + beat
+        required = depthwise_at + depthwise_bytes + beat
+        if required <= target.spad_bytes:
+            break
+    else:
+        raise ValueError(f"expanded halo needs at least {required} private Scratchpad bytes")
     if tile.row_start % out_w or tile.row_stop % out_w:
         raise ValueError("fused spatial tile must contain whole output rows")
     y_start, y_stop = tile.row_start // out_w, tile.row_stop // out_w

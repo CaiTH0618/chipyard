@@ -3,7 +3,7 @@
 
 #include "runtime.h"
 
-#define REPORT_MAGIC UINT64_C(0x32454e494c4e4f43)
+#define REPORT_MAGIC UINT64_C(0x34454e494c4e4f43)
 
 struct model {
     uint32_t weight, work, input, output_bytes, logits_bytes;
@@ -31,8 +31,8 @@ struct report {
     uint32_t load_writes, done, error, failed_case, status, cause, member, subprogram, pc, failed_phase;
 };
 
-struct group_timing {
-    uint64_t bind_cycles, merge_cycles, submit_cycles, device_cycles, ack_cycles, patch_writes;
+struct segment_timing {
+    uint64_t bind_cycles, lease_cycles, submit_cycles, device_cycles, ack_cycles, patch_writes;
     uint32_t mask;
 };
 
@@ -41,15 +41,15 @@ struct stream_report {
 };
 
 struct window_report {
-    uint64_t window_cycles, device_cycles, bind_cycles, merge_cycles, submit_cycles, ack_cycles;
-    uint64_t window_groups, patch_writes;
+    uint64_t window_cycles, device_cycles, bind_cycles, lease_cycles, submit_cycles, ack_cycles;
+    uint64_t window_segments, patch_writes;
     struct stream_report stream[2];
 };
 
 struct scenario_report {
     struct window_report window, phase[2];
-    uint64_t switch_bind_cycles, switch_merge_cycles, switch_submit_cycles, switch_ack_cycles;
-    uint64_t switch_patch_writes, switch_group;
+    uint64_t switch_bind_cycles, switch_lease_cycles, switch_submit_cycles, switch_ack_cycles;
+    uint64_t switch_patch_writes, switch_old_segments;
 };
 
 struct cursor {
@@ -79,7 +79,7 @@ static inline void complete(struct stream_report *out, int *whole, uint64_t now)
 }
 
 _Static_assert(sizeof(struct model) == 20 && sizeof(struct patch_group) == 24
-               && sizeof(struct binding) == 28, "asset ABI");
+               && sizeof(struct binding) == 32, "asset ABI");
 _Static_assert(sizeof(struct segment) == 20 && sizeof(struct configuration) == 24
                && sizeof(struct scenario) == 84, "scenario ABI");
 _Static_assert(sizeof(struct report) == 72 && sizeof(struct window_report) == 144

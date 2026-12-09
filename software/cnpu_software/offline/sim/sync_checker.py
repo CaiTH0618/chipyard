@@ -4,13 +4,14 @@ SHARED_MEMBER = "shared"
 
 
 class GroupSync:
-    def __init__(self, flows, event_count):
+    def __init__(self, flows, event_count, beat):
         self.flows = {flow: index for index, flow in enumerate(flows)}
         self.clocks = {flow: [0] * len(flows) for flow in flows}
         self.events = [[] for _ in range(event_count)]
         self.local = {}
-        self.writers = []
-        self.readers = []
+        self.beat = beat
+        self.writers = {}
+        self.readers = {}
 
     def tick(self, flow):
         index = self.flows[flow]
@@ -29,37 +30,20 @@ class GroupSync:
 
     def access(self, flow, pc, write, start, stop):
         """Check actual overlap and ordering, including races hidden by traversal order."""
+        if start % self.beat or stop % self.beat:
+            raise ValueError(f"unaligned SharedSPM access at PC {pc:#x}")
         clock = self.clocks[flow]
         own = self.tick(flow)
-        covered = 0
-        for lo, hi, (index, step) in self.writers:
-            intersection = min(hi, stop) - max(lo, start)
-            if intersection > 0:
-                covered += intersection
-                if clock[index] < step:
-                    raise ValueError(f"SharedSPM live-slot race at PC {pc:#x}: unordered write")
-        if not write:
-            if covered != stop - start:
-                raise ValueError(f"SharedSPM read of unpublished bytes at PC {pc:#x}")
-            self.readers.append((start, stop, own))
-            return
-
-        for lo, hi, (index, step) in self.readers:
-            if lo < stop and start < hi and clock[index] < step:
-                raise ValueError(f"SharedSPM live-slot overwrite at PC {pc:#x}: reader still owns bytes")
-
-        def subtract(ranges):
-            result = []
-            for lo, hi, owner in ranges:
-                if hi <= start or lo >= stop:
-                    result.append((lo, hi, owner))
-                else:
-                    if lo < start:
-                        result.append((lo, start, owner))
-                    if hi > stop:
-                        result.append((stop, hi, owner))
-            return result
-
-        self.writers = subtract(self.writers)
-        self.writers.append((start, stop, own))
-        self.readers = subtract(self.readers)
+        for block in range(start // self.beat, stop // self.beat):
+            writer = self.writers.get(block)
+            if writer is not None and clock[writer[0]] < writer[1]:
+                raise ValueError(f"SharedSPM live-slot race at PC {pc:#x}: unordered write")
+            if write:
+                readers = self.readers.pop(block, None)
+                if readers and any(clock[index] < step for index, step in readers.items()):
+                    raise ValueError(f"SharedSPM live-slot overwrite at PC {pc:#x}: reader still owns bytes")
+                self.writers[block] = own
+            else:
+                if writer is None:
+                    raise ValueError(f"SharedSPM read of unpublished bytes at PC {pc:#x}")
+                self.readers.setdefault(block, {})[own[0]] = own[1]

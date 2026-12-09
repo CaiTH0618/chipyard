@@ -48,8 +48,9 @@ def emit(program, weights, src, dst, *, hw, stride, depthwise, weight, bias, pos
     b = align(zero_row + halo_pitch, max(target.mxu_beats))
     bias_at = b + b_size
     c = align(bias_at + beat, max(target.mxu_beats))
-    if c + 2 * positions * beat > target.spad_bytes:
-        raise ValueError("convolution scratchpad allocation exceeds capacity")
+    required = c + 2 * positions * beat
+    if required > target.spad_bytes:
+        raise ValueError(f"full-row convolution needs at least {required} private Scratchpad bytes")
 
     # DMA touches only the middle width pixels. The border remains zero for
     # the lifetime of each physical row, even when the ring wraps.

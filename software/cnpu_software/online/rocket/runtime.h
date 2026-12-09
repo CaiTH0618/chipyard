@@ -14,7 +14,7 @@ struct patch_group {
 };
 
 struct binding {
-    uint32_t offset, bytes, group, groups, model, shared_end, event_need;
+    uint32_t offset, bytes, group, groups, model, shared_end, event_need, private_end;
 };
 
 struct patch_state {
@@ -30,6 +30,5 @@ struct image {
 int patch_image(struct image image, const struct patch_group *groups, unsigned count,
                 const uint8_t *relocations, size_t relocation_bytes,
                 struct patch_state *state, const uint64_t values[SYMBOLS], unsigned phases);
-uint32_t merge_shared(uint8_t *out, size_t capacity, const struct image *images, unsigned count);
 
 #endif

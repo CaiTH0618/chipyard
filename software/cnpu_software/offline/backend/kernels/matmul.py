@@ -44,7 +44,6 @@ def emit(program, weights, src, dst, *, postprocess=None, weight=None, bias=None
     beat = target.dma_beat
     local_alignment = max(*target.mxu_beats, beat)
     k = src.cols
-    row_tile = ROW_TILE
     tile = tile or Tile(0, dst.rows, 0, dst.pitch(target) // 2)
     wide_partial = postprocess == "relu_avg_partial"
     reduce = postprocess in ("relu_max", "relu_avg", "relu_avg_partial")
@@ -54,16 +53,23 @@ def emit(program, weights, src, dst, *, postprocess=None, weight=None, bias=None
     a_pitch = src.pitch(target)
     k_padded = align(k, k_block)
     b_pitch = k_padded * 2 if transform is None else k * 2
-    a_size = row_tile * a_pitch
-    a_slot = align(a_size, local_alignment)
-    b = a_slot * 2
-    b_size = align(panel * b_pitch, local_alignment)
-    bias_at = b + b_size
-    c = align(bias_at + panel * 2, local_alignment)
-    c_size = row_tile * panel * 2
-    residual_at = c + 2 * c_size
-    if residual_at + (2 * c_size if residual is not None else 0) > target.spad_bytes:
-        raise ValueError("matmul scratchpad allocation exceeds capacity")
+    candidates = []
+    for rows in (ROW_TILE, 16, 8, m):
+        for cols in range(panel, 0, -(beat // 2)):
+            a_size = rows * a_pitch
+            a_slot = align(a_size, local_alignment)
+            b = 2 * a_slot
+            b_size = align(cols * b_pitch, local_alignment)
+            bias_at = b + b_size
+            c = align(bias_at + cols * 2, local_alignment)
+            c_size = rows * cols * 2
+            residual_at = c + 2 * c_size
+            end = residual_at + (2 * c_size if residual is not None else 0)
+            candidates.append((rows * cols, cols, rows, end, a_size, a_slot, b, b_size, bias_at, c, c_size, residual_at))
+    fitting = [candidate for candidate in candidates if candidate[3] <= target.spad_bytes]
+    if not fitting:
+        raise ValueError(f"matmul needs at least {min(candidate[3] for candidate in candidates)} private Scratchpad bytes")
+    _, panel, row_tile, _, a_size, a_slot, b, b_size, bias_at, c, c_size, residual_at = max(fitting)
     zero = weights(bytes(max(a_size, b_size, panel * 2)))
 
     b_n, b_k = (2, n * 2) if transform is None else (b_pitch, 2)

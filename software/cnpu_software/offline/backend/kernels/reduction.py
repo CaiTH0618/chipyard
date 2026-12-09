@@ -23,7 +23,10 @@ def merge(cores, destination, rows, reduction):
     # Only the lead core accesses this reserved private Scratchpad span.
     lead = cores[0]
     output_bytes = destination.pitch(target)
-    local = target.spad_bytes - align(total + output_bytes, 64)
+    required = align(total + output_bytes, 64)
+    if required > target.spad_bytes:
+        raise ValueError(f"reduction merge needs at least {required} private Scratchpad bytes")
+    local = target.spad_bytes - required
     for role in range(len(cores)):
         lead.shared_event(LD, event + role, target=1)
     lead.dma(LD, SHARED_BUS, 0, local, total)

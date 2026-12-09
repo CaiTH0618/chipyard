@@ -9,7 +9,8 @@ import struct
 import numpy as np
 
 from .backend.binder import ImageBinder, Lease, RELOCATION, physical_cores
-from .backend.program import WEIGHTS, WORK
+from .backend.program import EVENT, WEIGHTS, WORK
+from .backend.resources import Limits, MIB, mib_bytes
 from .backend.target import Target
 from .models import MODELS, export
 from .sim.interpreter import Interpreter
@@ -46,9 +47,16 @@ def load_bindings(machine, programs, relocations, image_records, binding_records
     return bindings
 
 
-def choose_variant(segment, cores, mib, spatial_reduction=False):
+def choose_variant(segment, cores, capacity, spatial_reduction=False):
+    def sizes(variant):
+        if "shared_spm_lease_bytes" in variant:
+            return variant["shared_spm_lease_bytes"]
+        return (mib * MIB for mib in variant["shared_spm_mib"])
+
     matching = [variant for variant in segment["variants"]
-                if variant["core_count"] == cores and mib in variant["shared_spm_mib"]]
+                if variant["core_count"] == cores and capacity in sizes(variant)]
+    if not matching:
+        raise ValueError(f"no variant for {cores} cores and {capacity} SharedSPM bytes")
     spatial = [variant for variant in matching if variant.get("reduction") == "spatial"]
     variant, = spatial if spatial_reduction and spatial else [
         entry for entry in matching if entry.get("reduction") != "spatial"]
@@ -60,12 +68,17 @@ def bind_variant(machine, bindings, variant, selected, lease, event_base=0):
         if not 0 <= binding_id < len(bindings):
             raise ValueError("invalid binding index")
         binder = bindings[binding_id]
-        if variant["dma_required"]:
-            if lease is None:
+        event_count = variant.get("event_count", 0)
+        needs_spm = variant["shared_spm_bytes"] != 0
+        if needs_spm:
+            if lease is None or lease.size < variant["shared_spm_bytes"]:
                 raise ValueError("SharedSPM program requires a lease")
-            binder.bind_lease(machine.target, lease, event_base, variant["event_count"])
-        return machine.decode(binder.image, binder.hbm_sites, lease=lease if variant["dma_required"] else None,
-                              shared=shared, local_sites=binder.local_sites, event_sites=binder.event_sites)
+            binder.bind_lease(machine.target, lease, event_base, event_count)
+        else:
+            binder.bind({EVENT: event_base})
+        return machine.decode(binder.image, binder.hbm_sites, lease=lease if needs_spm else None,
+                              shared=shared, local_sites=binder.local_sites, event_sites=binder.event_sites,
+                              event_range=(event_base, event_count))
 
     group = {core: decode(role["binding"]) for core, role in zip(selected, variant["roles"])}
     shared = decode(variant["shared_binding"], shared=True) if variant["dma_required"] else None
@@ -73,15 +86,18 @@ def bind_variant(machine, bindings, variant, selected, lease, event_base=0):
 
 
 def check_bundle(model_name, source, package, samples, *, counts=None, masks=None,
-                 capacities=None, shared_base=None, resources=None, seed=0, spatial_reduction=False):
+                 capacities=None, shared_base=None, resources=None, seed=0, spatial_reduction=False, limits=None):
     adapter = MODELS[model_name]
     checkpoint_limits = getattr(adapter, "CHECKPOINT_MAX_ERRORS", {})
     manifest = adapter.read_manifest(source)
     bundle = json.loads((package / "bundle.json").read_text())
-    if (bundle["model"] != model_name or bundle["format_version"] != 3
+    if (bundle["model"] != model_name or bundle["format_version"] not in (3, 4, 5)
             or bundle["source_manifest_sha256"] != hashlib.sha256((source / "manifest.json").read_bytes()).hexdigest()):
         raise ValueError("model bundle and source export do not match")
-    target = Target.from_record(bundle["target"])
+    compiled_limits = Limits.from_bundle(bundle)
+    if limits is not None and limits != compiled_limits:
+        raise ValueError("bundle SRAM limits differ from the selected profile")
+    target = compiled_limits.effective_target(Target.from_record(bundle["target"]))
     weights = (package / "weights.bin").read_bytes()
     programs = (package / "programs.bin").read_bytes()
     relocations = (package / "relocations.bin").read_bytes()
@@ -107,41 +123,51 @@ def check_bundle(model_name, source, package, samples, *, counts=None, masks=Non
         active_masks = set()
         for index, segment in enumerate(bundle["segments"]):
             name = segment["name"]
-            mask, mib, base, event_base = schedule[index % len(schedule)]
+            mask, capacity, base, event_base = schedule[index % len(schedule)]
             selected = physical_cores(mask, target.cores)
             try:
-                variant = choose_variant(segment, len(selected), mib, spatial_reduction)
+                variant = choose_variant(segment, len(selected), capacity, spatial_reduction)
                 dma_required = variant["dma_required"]
                 if (dma_required not in (0, 1) or not 0 < len(variant["roles"]) <= len(selected)
-                        or not 0 <= variant["shared_spm_bytes"] <= mib << 20):
+                        or not 0 <= variant["shared_spm_bytes"] <= capacity):
                     raise ValueError("invalid resource variant")
-                lease = Lease(base, mib << 20) if mib else None
+                lease = Lease(base, capacity) if capacity else None
+                if lease is not None:
+                    lease.values(target, event_base, variant.get("event_count", 0))
                 events = variant.get("event_count", 0)
                 expected_events = len(variant["roles"]) * (2 if variant.get("reduction") == "spatial" else 1) + 1
                 if variant.get("resident_bytes", 0):
                     expected_events += 1
-                if dma_required:
+                if not 0 <= events <= target.global_events:
+                    raise ValueError("invalid event requirement")
+                if bundle["format_version"] == 3 and dma_required:
                     if not variant["shared_spm_bytes"] or events != expected_events:
                         raise ValueError("invalid SharedSPM resources")
-                elif events or variant["shared_spm_bytes"] or "shared_binding" in variant:
+                elif bundle["format_version"] == 3 and (events or variant["shared_spm_bytes"] or "shared_binding" in variant):
                     raise ValueError("direct task has SharedSPM resources")
 
                 group, shared = bind_variant(machine, bindings, variant, selected, lease, event_base)
                 tensor = tensors[segment["output"]]
                 inputs = [(WEIGHTS, 0, len(weights))]
-                for input_name in segment["inputs"]:
-                    source_tensor = tensors[input_name]
-                    offset = source_tensor["offset"]
-                    inputs.append((source_tensor["region"], offset,
-                                   offset + source_tensor["rows"] * source_tensor["pitch"]))
+                resident = set(variant.get("resident_tensors", ()))
+                names = [name for name in segment.get("stage_outputs", (segment["output"],)) if name not in resident]
+
+                def extent(name):
+                    t = tensors[name]
+                    return t["region"], t["offset"], t["offset"] + t["rows"] * t["pitch"]
+
+                extra = [extent(name) for name in names if name != segment["output"]]
+                inputs.extend(map(extent, segment["inputs"]))
+                inputs.extend(extra)
                 machine.audit_group(group, tensor["region"], tensor["offset"],
-                                    tensor["rows"] * tensor["pitch"], inputs=inputs, shared=shared)
-                stages.append((name, segment["output"], group, shared))
+                                    tensor["rows"] * tensor["pitch"], inputs=inputs, shared=shared,
+                                    extra_outputs=extra)
+                stages.append((name, names, group, shared))
                 active_masks.add(sum(1 << core for core in group))
             except (ValueError, KeyError, IndexError, struct.error) as error:
                 raise ValueError(f"{name}: {error}") from error
-        requested = ",".join(f"{mask:#x}:{mib}MiB@{base:#x}/event{event}"
-                             for mask, mib, base, event in schedule)
+        requested = ",".join(f"{mask:#x}:{capacity / MIB:g}MiB@{base:#x}/event{event}"
+                             for mask, capacity, base, event in schedule)
         active = ",".join(hex(mask) for mask in sorted(active_masks))
         print(f"{model_name} masks {requested}: audited {len(stages)} segments (active: {active})", flush=True)
         run_samples(machine, adapter, source, manifest, tensors, src, dst, stages, samples,
@@ -156,28 +182,29 @@ def run_samples(machine, adapter, source, manifest, tensors, src, dst, stages, s
         checkpoints = adapter.reference_checkpoints(source, manifest, raw)
         work[:] = b"\x00\x7e" * (len(work) // 2)
         output[:] = b"\x00\x7e" * (len(output) // 2)
-        for index, (name, output_name, group, shared) in enumerate(stages):
+        for index, (name, outputs, group, shared) in enumerate(stages):
             try:
                 machine.execute_group(group, shared=shared, seed=seed + index)
             except (ValueError, KeyError) as error:
                 raise ValueError(f"{name}: {error}") from error
-            tensor = tensors[output_name]
-            data = work if tensor["region"] == WORK else output
-            for row in range(tensor["rows"]):
-                base = tensor["offset"] + row * tensor["pitch"]
-                values = struct.unpack_from(f"<{tensor['cols']}e", data, base)
-                if not all(map(math.isfinite, values)):
-                    raise ValueError(f"{name}: non-finite or unwritten output in row {row}")
-            if name in checkpoints:
-                actual = np.ndarray((tensor["rows"], tensor["cols"]), dtype="<f2",
-                                    buffer=data, offset=tensor["offset"], strides=(tensor["pitch"], 2))
-                expected = checkpoints.pop(name)
-                if actual.shape != expected.shape:
-                    raise ValueError(f"{name}: checkpoint shape mismatch")
-                error = np.abs(actual.astype(np.float32) - expected.astype(np.float32))
-                print(f"sample {sample} {name}: MAE {error.mean():.6g}, max {error.max():.6g}", flush=True)
-                if error.mean() > 0.01 or error.max() > checkpoint_limits.get(name, 0.05):
-                    raise ValueError(f"{name}: checkpoint comparison failed")
+            for output_name in outputs:
+                tensor = tensors[output_name]
+                data = work if tensor["region"] == WORK else output
+                for row in range(tensor["rows"]):
+                    base = tensor["offset"] + row * tensor["pitch"]
+                    values = struct.unpack_from(f"<{tensor['cols']}e", data, base)
+                    if not all(map(math.isfinite, values)):
+                        raise ValueError(f"{output_name}: non-finite or unwritten output in row {row}")
+                if output_name in checkpoints:
+                    actual = np.ndarray((tensor["rows"], tensor["cols"]), dtype="<f2",
+                                        buffer=data, offset=tensor["offset"], strides=(tensor["pitch"], 2))
+                    expected = checkpoints.pop(output_name)
+                    if actual.shape != expected.shape:
+                        raise ValueError(f"{output_name}: checkpoint shape mismatch")
+                    error = np.abs(actual.astype(np.float32) - expected.astype(np.float32))
+                    print(f"sample {sample} {output_name}: MAE {error.mean():.6g}, max {error.max():.6g}", flush=True)
+                    if error.mean() > 0.01 or error.max() > checkpoint_limits.get(output_name, 0.05):
+                        raise ValueError(f"{output_name}: checkpoint comparison failed")
         if checkpoints:
             raise ValueError(f"missing checkpoints: {', '.join(checkpoints)}")
         logits = struct.unpack_from(f"<{dst['cols']}e", output)
@@ -193,10 +220,11 @@ def run_samples(machine, adapter, source, manifest, tensors, src, dst, stages, s
 
 def parse_resources(value):
     try:
-        fields = tuple(int(field, 0) for field in value.split(":"))
-        if len(fields) not in (3, 4) or fields[1] not in range(5):
+        fields = value.split(":")
+        if len(fields) not in (3, 4):
             raise ValueError
-        return fields if len(fields) == 4 else (*fields, 0)
+        mask, capacity, base, *event = fields
+        return int(mask, 0), mib_bytes(capacity), int(base, 0), int(event[0], 0) if event else 0
     except ValueError as error:
         raise argparse.ArgumentTypeError("expected MASK:MIB:BASE[:EVENT_BASE]") from error
 
@@ -211,15 +239,18 @@ def main():
     resources.add_argument("--core-counts", type=int, choices=(1, 2, 3, 4), nargs="+")
     resources.add_argument("--core-masks", type=lambda value: int(value, 0), nargs="+")
     resources.add_argument("--resources", type=parse_resources, nargs="+")
-    parser.add_argument("--shared-spm-mib", type=int, choices=range(5), nargs="+")
+    parser.add_argument("--shared-spm-mib", type=mib_bytes, nargs="+")
     parser.add_argument("--shared-spm-base", type=lambda value: int(value, 0))
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--spatial-reduction", action="store_true")
+    parser.add_argument("--limits", type=Path)
     args = parser.parse_args()
+    profile = args.bundle.parent.parent / "resources.json"
+    limits = args.limits or (profile if profile.is_file() else None)
     check_bundle(args.model, args.data, args.bundle, args.samples,
                  counts=args.core_counts, masks=args.core_masks, capacities=args.shared_spm_mib,
                  shared_base=args.shared_spm_base, resources=args.resources, seed=args.seed,
-                 spatial_reduction=args.spatial_reduction)
+                 spatial_reduction=args.spatial_reduction, limits=Limits.load(limits) if limits else None)
 
 
 if __name__ == "__main__":

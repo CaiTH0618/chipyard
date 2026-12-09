@@ -5,6 +5,7 @@ import struct
 
 import numpy as np
 
+from ..backend.audit import private_end
 from ..backend.program import SHARED_BUS
 from .sync_checker import GroupSync, SHARED_MEMBER
 
@@ -19,11 +20,13 @@ class Decoded:
 
 
 class Interpreter:
-    def __init__(self, target, regions):
+    def __init__(self, target, regions, *, shared_spm=None):
         self.target = target
         self.regions = [memoryview(region) for region in regions]
         self.bases = []
-        self.shared_spm = memoryview(bytearray(target.shared_spm_bytes))
+        self.shared_spm = memoryview(bytearray(target.shared_spm_bytes) if shared_spm is None else shared_spm)
+        if len(self.shared_spm) != target.shared_spm_bytes:
+            raise ValueError("incorrect SharedSPM arena size")
         address = target.hbm_base
         for region in self.regions:
             address = (address + 63) // 64 * 64
@@ -32,11 +35,16 @@ class Interpreter:
         if address > target.hbm_base + target.hbm_bytes:
             raise ValueError("simulated regions exceed the HBM window")
 
-    def decode(self, image, address_sites, *, lease=None, shared=False, local_sites=(), event_sites=()):
+    def decode(self, image, address_sites, *, lease=None, shared=False, local_sites=(), event_sites=(), event_range=None):
         magic, version, count, directory, reserved = struct.unpack_from("<4sHHII", image)
         if ((magic, version, directory, reserved) != (b"CNPU", 2, 16, 0)
                 or count not in ((1, 2) if shared else (4,))):
             raise ValueError("invalid CNPU program header")
+        if event_range is None:
+            event_range = (0, self.target.global_events) if lease is not None else (0, 0)
+        event_base, event_count = event_range
+        if not 0 <= event_base <= event_base + event_count <= self.target.global_events:
+            raise ValueError("invalid event range")
         if shared and lease is None:
             raise ValueError("SharedSPM program requires a lease")
         if lease is not None:
@@ -70,7 +78,7 @@ class Interpreter:
                         raise ValueError("invalid POST counter")
                 elif opcode in (0x11, 0x19):
                     event_references.add(offsets[stream] + index * 8 + 1)
-                    if (lease is None or (payload & 0xffff) >= self.target.global_events
+                    if (not event_base <= (payload & 0xffff) < event_base + event_count
                             or (payload >> 16 & 255) or opcode == 0x19 and payload >> 16):
                         raise ValueError("invalid global event")
                 elif opcode not in legal[stream]:
@@ -123,6 +131,7 @@ class Interpreter:
             code_end = end
         if code_end != len(image):
             raise ValueError("unexpected bytes after program")
+        private_end(image, self.target, shared=shared)
         return Decoded(streams, copies, offsets, shared)
 
     def group_members(self, programs, shared):
@@ -134,7 +143,7 @@ class Interpreter:
             members[(SHARED_MEMBER, index)] = program
         return members
 
-    def audit_group(self, programs, output_region, output_offset, output_bytes, *, inputs=None, shared=None):
+    def audit_group(self, programs, output_region, output_offset, output_bytes, *, inputs=None, shared=None, extra_outputs=()):
         if not programs or any(not 0 <= core < self.target.cores for core in programs):
             raise ValueError("invalid group members")
         end = output_offset + output_bytes
@@ -142,7 +151,8 @@ class Interpreter:
         if (output_offset < 0 or output_bytes <= 0 or output_offset % beat or output_bytes % beat
                 or end > len(self.regions[output_region])):
             raise ValueError("invalid group output range")
-        writes = []
+        outputs = [(output_region, output_offset, end), *extra_outputs]
+        writes = [[] for _ in outputs]
         members = self.group_members(programs, shared)
         for core, decoded in members.items():
             streams, copies = decoded.streams, decoded.copies
@@ -153,31 +163,39 @@ class Interpreter:
                     region, bus, _, size, rows, _, pitch = copies[stream, opcode, payload]
                     if region == SHARED_BUS:
                         continue
-                    if stream == 3 and region != output_region:
-                        raise ValueError(f"core {core} writes outside the stage output")
                     if stream == 0 and region != output_region and inputs is None:
                         continue
                     for row in range(rows):
                         start, stop = bus + row * pitch, bus + row * pitch + size
                         if stream == 3:
-                            writes.append((start, stop, core))
+                            for index, (target_region, lo, hi) in enumerate(outputs):
+                                if region == target_region and lo <= start < stop <= hi:
+                                    writes[index].append((start, stop, core))
+                                    break
+                            else:
+                                raise ValueError(f"core {core} writes outside the stage output")
                         else:
-                            if region == output_region and start < end and stop > output_offset:
+                            if not extra_outputs and region == output_region and start < end and stop > output_offset:
                                 raise ValueError(f"core {core} reads the stage output before commit")
                             if inputs is not None and not any(
                                     region == entry and lo <= start <= stop <= hi for entry, lo, hi in inputs):
                                 raise ValueError(f"core {core} reads outside the stage inputs")
-        cursor = output_offset
-        for start, stop, core in sorted(writes):
-            if start < cursor:
-                raise ValueError(f"core {core} has an overlapping or out-of-range DMA write")
-            if start > cursor or stop > end:
-                raise ValueError(f"core {core} has a gap or an out-of-range DMA write")
-            cursor = stop
-        if cursor != end:
-            raise ValueError("incomplete stage output")
+        for (_, cursor, end), entries in zip(outputs, writes, strict=True):
+            for start, stop, core in sorted(entries):
+                if start < cursor:
+                    raise ValueError(f"core {core} has an overlapping or out-of-range DMA write")
+                if start > cursor or stop > end:
+                    raise ValueError(f"core {core} has a gap or an out-of-range DMA write")
+                cursor = stop
+            if cursor != end:
+                raise ValueError("incomplete stage output")
 
     def execute_group(self, programs, *, shared=None, seed=0):
+        for _ in self.iterate_segment(programs, shared=shared, seed=seed):
+            pass
+
+    def iterate_segment(self, programs, *, shared=None, seed=0):
+        """Advance one segment with a fresh local event domain per invocation."""
         members = self.group_members(programs, shared)
         owners, flows = {}, []
         shared_access = shared is not None
@@ -192,7 +210,7 @@ class Interpreter:
                     shared_access |= opcode in (0x11, 0x19)
                     if opcode == 0x19 and owners.setdefault(payload, (member, stream)) != (member, stream):
                         raise ValueError(f"global event {payload} has multiple producers")
-        sync = GroupSync(flows, self.target.global_events) if shared_access else None
+        sync = GroupSync(flows, self.target.global_events, self.target.shared_spm_beat) if shared_access else None
         rng = random.Random(seed)
         order = list(members)
         rng.shuffle(order)
@@ -212,6 +230,7 @@ class Interpreter:
                     raise ValueError(f"member {member}: {error}") from error
             if not progress:
                 raise ValueError(f"WAIT deadlock: {'; '.join(waiting)}")
+            yield True
 
     def execute(self, decoded):
         self.execute_group({0: decoded})

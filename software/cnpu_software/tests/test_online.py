@@ -3,6 +3,7 @@ from io import BytesIO
 import os
 from pathlib import Path
 import subprocess
+import struct
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -10,8 +11,7 @@ from cnpu_fixtures import quad
 from offline.backend.binder import ImageBinder, Lease, RELOCATION, write_relocations
 from offline.backend.program import EVENT, INPUT, LD, OUTPUT, SHARED_BUS, SHARED_LOCAL, ST, WEIGHTS, WORK, Program
 from offline.sim.interpreter import Interpreter
-from online.host.reference import merge_shared
-from online.host.runner import NAMES, WINDOW, compare_solo, default_cases, read_window, solo_key
+from online.host.runner import CASE_BYTES, MAGIC, NAMES, REPORT, WINDOW, compare_solo, default_cases, read_report, read_window, solo_key
 
 
 class Image(C.Structure):
@@ -40,8 +40,6 @@ class OnlineABI(unittest.TestCase):
         cls.lib.patch_image.argtypes = [Image, C.POINTER(PatchGroup), C.c_uint, C.c_char_p, C.c_size_t,
                                         C.POINTER(PatchState), C.POINTER(C.c_uint64), C.c_uint]
         cls.lib.patch_image.restype = C.c_int
-        cls.lib.merge_shared.argtypes = [C.POINTER(C.c_uint8), C.c_size_t, C.POINTER(Image), C.c_uint]
-        cls.lib.merge_shared.restype = C.c_uint32
 
     def comparable(self, program):
         template, records = program.seal()
@@ -86,15 +84,15 @@ class OnlineABI(unittest.TestCase):
         self.assertEqual(patch({SHARED_BUS: 0x30000020, EVENT: 19}), 2)
         self.assertEqual(patch({INPUT: 0x230000000, OUTPUT: 0x260000000}), 1)
 
-    def test_merge_byte_for_byte_and_concurrent_group(self):
+    def test_bind_shared_dma_byte_for_byte_in_independent_contexts(self):
         target = quad()
         source = bytes(range(128))
         output = bytearray(128)
         machine = Interpreter(target, (b"", source, bytearray(), output))
-        native, backing, refs, cores, shared_parts = [], [], [], {}, {}
-        for index, (offset, event) in enumerate(((0, 7), (64, 17))):
+        cores, shared_parts = {}, {}
+        for index, offset in enumerate((0, 64)):
             lease = Lease(target.shared_spm_base + index * (1 << 20) + 32, 128)
-            values = {**dict(enumerate(machine.bases)), **lease.values(target, event, 3)}
+            values = {**dict(enumerate(machine.bases)), **lease.values(target, 0, 3)}
             shared = Program(target, shared=True)
             shared.dma(LD, INPUT, offset, 0, 32, rows=2, local_pitch=32, bus_pitch=32)
             shared.shared_event(LD, 0)
@@ -103,11 +101,8 @@ class OnlineABI(unittest.TestCase):
             shared.shared_event(ST, 1, target=1)
             shared.dma(ST, OUTPUT, offset, 64, 64)
             shared.shared_event(ST, 2)
-            image, data, ref, patch = self.comparable(shared)
+            _, _, ref, patch = self.comparable(shared)
             patch(values)
-            native.append(image)
-            backing.append(data)
-            refs.append(ref.image)
             shared_parts[index] = machine.decode(ref.image, ref.hbm_sites, lease=lease, shared=True,
                                                  local_sites=ref.local_sites, event_sites=ref.event_sites)
             core = Program(target)
@@ -120,15 +115,16 @@ class OnlineABI(unittest.TestCase):
             _, _, ref, patch = self.comparable(core)
             patch(values)
             cores[index * 3] = machine.decode(ref.image, ref.hbm_sites, lease=lease, event_sites=ref.event_sites)
-        for count in (1, 2):
-            combined = (C.c_uint8 * 1024)()
-            images = (Image * count)(*native[:count])
-            size = self.lib.merge_shared(combined, len(combined), images, count)
-            self.assertEqual(bytes(combined[:size]), merge_shared(refs[:count]))
-        machine.audit_group(cores, OUTPUT, 0, len(output), shared=shared_parts)
-        for seed in range(4):
-            machine.execute_group(cores, shared=shared_parts, seed=seed)
+        def run_pair(right, right_dma=None):
+            workers = [
+                machine.iterate_segment({0: cores[0]}, shared=shared_parts[0], seed=7),
+                machine.iterate_segment({3: right}, shared=right_dma, seed=13),
+            ]
+            while workers:
+                workers = [worker for worker in workers if next(worker, False)]
             self.assertEqual(bytes(output), source)
+
+        run_pair(cores[3], shared_parts[1])
 
         # The second request can retain its lease and execute a direct segment.
         direct = Program(target)
@@ -138,15 +134,31 @@ class OnlineABI(unittest.TestCase):
         direct.dma(ST, OUTPUT, 64, 0, 64)
         _, _, ref, patch = self.comparable(direct)
         self.assertEqual(patch(values), 2)
-        mixed = {0: cores[0], 3: machine.decode(ref.image, ref.hbm_sites)}
-        machine.audit_group(mixed, OUTPUT, 0, len(output), shared={0: shared_parts[0]})
-        for seed in range(4):
-            output[:] = bytes(len(output))
-            machine.execute_group(mixed, shared={0: shared_parts[0]}, seed=seed)
-            self.assertEqual(bytes(output), source)
+        output[:] = bytes(len(output))
+        run_pair(machine.decode(ref.image, ref.hbm_sites))
 
 
 class OnlineWindow(unittest.TestCase):
+    def test_accuracy_can_be_reported_without_failing_the_run(self):
+        name = NAMES[0]
+        offset = REPORT.size + CASE_BYTES
+        meta = {"output_bytes": offset + 4,
+                "models": [{"name": name, "output_cols": 2, "reference_hex": struct.pack("<2e", 3, 0).hex()}],
+                "scenarios": [{"name": "solo", "outputs": {name: offset},
+                               "phases": [{name: {"mask": 1, "lease_mib": 0, "lease_offset": 0, "event_base": 0}}],
+                               "min_iters": 1}]}
+        result = bytearray(meta["output_bytes"])
+        REPORT.pack_into(result, 0, MAGIC, 1, 0, 100, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+        counts = (100, 80, 0, 0, 0, 0, 4, 0, 1, 4, 90, 90, 0, 0, 0, 0, 0, 0)
+        WINDOW.pack_into(result, REPORT.size, *counts)
+        WINDOW.pack_into(result, REPORT.size + WINDOW.size, *counts)
+        struct.pack_into("<2e", result, offset, 0, 3)
+        with self.assertRaisesRegex(ValueError, "Top-1"):
+            read_report(meta, result)
+        _, cases = read_report(meta, result, report_only_accuracy=True)
+        score = cases[0]["scores"][name]
+        self.assertEqual((score["top1"], score["reference_top1"], score["mae"], score["max_error"]), (1, 0, 3, 3))
+
     def test_cursors_continue_through_warmup_and_complete_at_different_rates(self):
         source = Path(__file__).resolve().parents[1] / "online/rocket"
         harness = """
@@ -197,7 +209,7 @@ int main(void)
 
     def test_window_report_and_matching_solo_comparison(self):
         pointnet, mobile = NAMES
-        report = [1000, 850, 40, 35, 5, 5, 52, 0, 4, 52, 100, 700, 0, 2, 52, 300, 800, 0]
+        report = [1000, 850, 40, 35, 5, 5, 104, 0, 4, 52, 100, 700, 0, 2, 52, 300, 800, 0]
         resources = {pointnet: {"mask": 5, "lease_mib": 1, "lease_offset": 0, "event_base": 0},
                      mobile: {"mask": 10, "lease_mib": 3, "lease_offset": 1 << 20, "event_base": 16}}
         window = read_window(WINDOW.pack(*report), 0, resources)

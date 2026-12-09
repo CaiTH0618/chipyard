@@ -6,6 +6,9 @@ CNPU_DATA_ROOT ?= $(HOME)/proj/SimpleNNs/for_npu
 BUILD_DIR ?= $(CHIPYARD_ROOT)/build/cnpu_software
 TARGET_JSON ?= $(BUILD_DIR)/target.json
 MODEL ?= pointnet
+SEGMENT_LAYOUT ?= resident
+SRAM_LIMITS ?=
+SRAM_ARGS := $(if $(SRAM_LIMITS),--limits "$(abspath $(SRAM_LIMITS))")
 SAMPLES ?= 0
 MODELS := pointnet resnet50 mobilenet_v2 vit_b_16
 ONLINE := $(abspath $(BUILD_DIR))/online
@@ -27,7 +30,7 @@ help:
 	    'make target      Export the Quad compiler target from Scala' \
 	    'make compile     Compile MODEL (default: pointnet)' \
 	    'make check-model Audit MODEL and interpret SAMPLES (default: 0)' \
-	    'make online-app Build the CFOS online experiment from the v3 bundles' \
+	    'make online-app Build the CFOS online experiment for MMIO v4' \
 	    'make check       Run offline CNPU inference regressions'
 
 prepare: check-data
@@ -53,11 +56,11 @@ target:
 compile:
 	@if [ ! -r "$(TARGET_JSON)" ]; then $(MAKE) target; fi
 	$(PYTHON) -B -m offline.compile --model "$(MODEL)" --data "$(CNPU_DATA_ROOT)/$(MODEL)" \
-	    --target "$(TARGET_JSON)" --output "$(BUILD_DIR)/models/$(MODEL)" $(if $(filter off,$(FUSION)),--no-neighbor-fusion)
+	    $(SRAM_ARGS) --segment-layout "$(SEGMENT_LAYOUT)" --target "$(TARGET_JSON)" --output "$(BUILD_DIR)/models/$(MODEL)" $(if $(filter off,$(FUSION)),--no-neighbor-fusion)
 
 check-model:
 	$(PYTHON) -B -m offline.check --model "$(MODEL)" --data "$(CNPU_DATA_ROOT)/$(MODEL)" \
-	    --bundle "$(BUILD_DIR)/models/$(MODEL)" --samples $(SAMPLES) \
+	    --bundle "$(BUILD_DIR)/models/$(MODEL)" --samples $(SAMPLES) $(SRAM_ARGS) \
 	    $(if $(CORE_COUNTS),--core-counts $(CORE_COUNTS)) $(if $(CORE_MASKS),--core-masks $(CORE_MASKS)) \
 	    $(if $(SHARED_SPM_MIB),--shared-spm-mib $(SHARED_SPM_MIB)) \
 	    $(if $(SHARED_SPM_BASE),--shared-spm-base $(SHARED_SPM_BASE)) \
@@ -65,7 +68,7 @@ check-model:
 
 online-pack:
 	$(PYTHON) -B -m online.host --build "$(BUILD_DIR)" pack --data "$(CNPU_DATA_ROOT)" \
-	    --samples $(ONLINE_SAMPLES) --warmup-iters $(ONLINE_WARMUP_ITERS) --min-iters $(ONLINE_MIN_ITERS) \
+	    $(SRAM_ARGS) --samples $(ONLINE_SAMPLES) --warmup-iters $(ONLINE_WARMUP_ITERS) --min-iters $(ONLINE_MIN_ITERS) \
 	    $(if $(ONLINE_CASES),--cases $(ONLINE_CASES))
 
 online-app: online-pack
