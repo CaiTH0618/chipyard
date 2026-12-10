@@ -17,8 +17,7 @@
 | [VCU128 Vivado 平台](../../xilinx_proj/vcu128_chipyard_platform/README.md) | pve 上的固定工程 `~/xilinx_proj/vcu128_chipyard_platform/vcu128_chipyard_platform.xpr`，包含板级 RTL、XDC、XDMA、HBM、FBus bridge 和导入脚本。 |
 | [PCIe 热烧录](../../xilinx_proj/FPGA_PCIE.md) | pve 上的 `~/xilinx_proj/fpga_pcie.py` 使用说明，覆盖烧写前下线和烧写后恢复 XDMA。 |
 | [CFOS](software/cfos/README.md) | 驻留固件、Host CLI、实验 SDK、板级内存 profile 和双 hart 示例。 |
-| [CNPU MLP 上板实验](tests/vcu128_cnpu_mlp/README.md) | 在 CFOS 上跑双 CNPU 核 SharedSPM 推理。支持 MNIST、CIFAR-10 全量和小样本回归。 |
-| [早期 SharedSPM 上板测试](tests/vcu128_cnpu_sharedspm/) | 使用一次性板级 START 的 bring-up 测试，保留作历史参考。日常实验使用 CFOS ABI。 |
+| [CNPU 软件](software/cnpu_software/README.md) | 当前 Quad 上下文接口、模型编译和 CFOS 实验。 |
 | [Chipyard 自带 FPGA 流程](fpga/) | Chipyard 的 FPGA shell、构建目标和脚本。pve 上的 VCU128 XDMA/HBM 平台入口见下文。 |
 
 ## 首次准备环境
@@ -48,7 +47,7 @@ make -C "$cfos" all examples
 
 ## 改了硬件时
 
-当前板级 wrapper 对应 `VCU128QuadCNPUSharedSPMConfig`，有两个 Rocket hart、四个 CNPU 核和 256-bit ChipTop 内存 AXI。下文的双核 MLP 实验使用此前的 `VCU128DualRocketCNPUSharedSPMConfig`。新 Config 可以沿用同一板级工程，只要与板级 wrapper 的 `ChipTop` 接口兼容，并保留 FBus、CFOS 启动和内存布局约定。板级综合顶层固定为 `xdma_chipyard_hbm_top`。
+当前板级 wrapper 对应 `VCU128QuadCNPUSharedSPMConfig`，有两个 Rocket hart、四个 CNPU 核和 256-bit ChipTop 内存 AXI。新 Config 可以沿用同一板级工程，只要与板级 wrapper 的 `ChipTop` 接口兼容，并保留 FBus、CFOS 启动和内存布局约定。板级综合顶层固定为 `xdma_chipyard_hbm_top`。
 
 ### 生成并导入 RTL
 
@@ -112,7 +111,7 @@ od -An -tx8 -w32 build/a.bin build/b.bin build/a-again.bin
 
 ### 自定义实验程序
 
-实现 [`int cfos_entry(const struct cfos_args *args)`](software/cfos/include/cfos.h)，通过 `args` 访问输入、输出和 hart 信息。多 hart 程序用 `args->rank` 分工，设备配置及同步由实验负责。返回前排空 DMA，将设备恢复到可再次使用的状态。CNPU SharedSPM 实验每组完成后要确认 `ACK → IDLE`。
+实现 [`int cfos_entry(const struct cfos_args *args)`](software/cfos/include/cfos.h)，通过 `args` 访问输入、输出和 hart 信息。多 hart 程序用 `args->rank` 分工，设备配置及同步由实验负责。返回前排空 DMA，将设备恢复到可再次使用的状态。CNPU 实验每个上下文完成后要确认 `ACK → IDLE`。
 
 下面以一个接收输入并返回 64 字节的单 hart 实验为例。把源码和输入路径换成自己的文件，并按实验的输出格式设置 `--output-bytes`。先用同样的参数做 `--dry-run`，检查 ELF 和 HBM 布局，再提交到板上。
 
@@ -127,40 +126,9 @@ make app APP_SRCS=/path/to/experiment.c APP_ELF=build/experiment.elf
 
 省略 `--harts` 时，CFOS 使用所有在线 hart。程序所需栈较大时可设置 `--stack-bytes`。每轮重载 ELF 并清零 BSS、实验栈及输出缓冲，HBM 中其他地址可能保留上一轮的数据。 [实验 ABI 与编译选项](software/cfos/README.md#write-an-experiment)
 
-## 复测 CNPU SharedSPM MLP
+## CNPU 推理实验
 
-使用 SharedSPM Config 和已启动的 CFOS。模型文件来自 `~/proj/SimpleNNs/for_npu`。若放在别处，可用 `DATA_DIR=/path/to/for_npu` 指定。先构建两套小样本和两套全量实验。
-
-```bash
-mlp="$chipyard/tests/vcu128_cnpu_mlp"
-make -C "$mlp" MODEL=mnist SAMPLES=128
-make -C "$mlp" MODEL=cifar10 SAMPLES=4
-make -C "$mlp" MODEL=mnist
-make -C "$mlp" MODEL=cifar10
-```
-
-在同一个 CFOS 会话先跑小样本，再跑全量。重跑 MNIST 小样本可以顺便验证 CIFAR-10 之后仍能更换 ELF 和继续推理。
-
-```bash
-cd "$mlp"
-"$cfos_python" host_mlp.py run build/mnist-128 &&
-"$cfos_python" host_mlp.py run build/cifar10-4 &&
-"$cfos_python" host_mlp.py run build/mnist-128 \
-  --output build/mnist-128/result-again.bin
-```
-
-小样本都通过后，执行全量测试。
-
-```bash
-"$cfos_python" host_mlp.py run build/mnist-all --timeout 600
-"$cfos_python" host_mlp.py run build/cifar10-all --timeout 3600
-```
-
-CIFAR-10 全量实测约 **11 分钟**，另有 Host 传输和校验时间。结果默认写入所选 bundle 下的 `result.bin`，可用下面的命令离线重查。 [MLP 构建、运行与校验](tests/vcu128_cnpu_mlp/README.md)
-
-```bash
-"$cfos_python" host_mlp.py check build/cifar10-all build/cifar10-all/result.bin
-```
+当前 PointNet、MobileNetV2 的构建和提交命令见 [CNPU 软件指南](software/cnpu_software/README.md#quad-实验)。实验 ELF 在提交 CNPU 上下文前读取设备指纹，要求硬件与编译目标相符。历史 MLP 流程及测量结果对应当时的源码，见文末记录。
 
 ## 常见故障怎么处理
 
@@ -170,8 +138,6 @@ CIFAR-10 全量实测约 **11 分钟**，另有 Host 传输和校验时间。结
 | 烧写后 XDMA 节点没有恢复 | 先用 `"$pcie" status` 查看设备和驱动。按 PCIe 手册区分链路、枚举和驱动问题。 |
 | CFOS 提示 `run N still pending` | 用 `status` 查看会话和 run ID，然后用 `collect` 继续等待当前结果。 |
 | CFOS 报告 `START` 已被占用或会话已隔离 | 核对当前 bitstream 和 CFOS 状态。若 START 已由其他程序消耗，或实验留下了不安全的硬件状态，按板级流程恢复后重启 CFOS。 |
-| MLP 报 `CNPU group timeout` | 查看 `cnpu_wait_cycles` 和组故障码。当前 ELF 的组内上限为 MNIST 2,000 万、CIFAR-10 1 亿 Rocket 周期。用 `make GROUP_TIMEOUT_CYCLES=...` 调整后需要重新构建对应 ELF。Host 的 `--timeout` 以秒计，控制 Host 等待结果的时间。 |
-| MLP 样本数已跑满，但报告 `FAIL` | 再看 `logit_failures` 和 `significant_top1_failures`。任务组完成、分类一致和逐 logit 达标是三项独立的验收结果。 |
 
 继续等待某次实验的例子如下。用本次 `status` 输出的 run ID 和 session ID 替换示例值。在回收结果前保持当前会话，并等这次任务结束后再提交新 ELF。
 

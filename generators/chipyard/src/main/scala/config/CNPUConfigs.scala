@@ -32,8 +32,7 @@ private class WithVCU128HBM extends Config((site, here, up) => {
 })
 
 private object CNPUConfigParams {
-  val scaffold = CNPUParams(baseAddress = 0x10060000L, nCores = 2)
-  val sharedSPM = scaffold.copy(sharedSPM = Some(SharedSPMConfig(
+  val sharedSPM = CNPUParams(baseAddress = 0x10060000L, nCores = 2, sharedSPM = Some(SharedSPMConfig(
     baseAddress = 0x30000000L,
     capacityBytes = 16 * 1024,
     externalMemory = Seq(CNPUAddressRange(0x80000000L, 0x10000000L)),
@@ -42,28 +41,11 @@ private object CNPUConfigParams {
     externalMemory = Seq(CNPUAddressRange(VCU128HBM.base.toLong, VCU128HBM.size.toLong)))))
 }
 
-/** One Rocket hart with two CNPU cores for MMIO integration testing. */
-class CNPUScaffoldRocketConfig extends Config(
-  new WithoutTLMonitors ++
-  new WithCNPU(CNPUConfigParams.scaffold) ++
-  new RocketConfig)
-
-/** Two cores, two SharedSPM slices, and two external DMA clients for group testing. */
+/** Two cores and one context for SharedSPM integration testing. */
 class CNPUSharedSPMRocketConfig extends Config(
   new WithoutTLMonitors ++
   new WithCNPU(CNPUConfigParams.sharedSPM) ++
   new RocketConfig)
-
-/** Two Rocket harts and two CNPU cores with a host-facing AXI4 port. */
-class VCU128DualRocketCNPUConfig extends Config(
-  new WithVCU128HBM ++
-  new WithVCU128CFOSMemory ++
-  new WithCustomBootPinAltAddr(VCU128CFOSMemory.base) ++
-  new WithoutTLMonitors ++
-  new chipyard.iobinders.WithL2FBusAXI4Punchthrough ++
-  new freechips.rocketchip.subsystem.WithDefaultSlavePort ++
-  new WithCNPU(CNPUConfigParams.scaffold) ++
-  new DualRocketConfig)
 
 /** Two Rocket harts and two CNPU cores with SharedSPM and a host-facing AXI4 port. */
 class VCU128DualRocketCNPUSharedSPMConfig extends Config(
@@ -91,9 +73,6 @@ class VCU128QuadCNPUSharedSPMConfig extends Config(
     nContexts = 2,
     mmioBytes = 0x8000,
     spad = cnpu.ScratchpadParams(capacityBytes = 512 * 1024, nBanks = 16, bankWordBytes = 16),
-    mxu = cnpu.MXUConfig(m = 4, n = 8, k = 4,
-      aReadBeatBytes = Some(32), bReadBeatBytes = Some(64),
-      cReadBeatBytes = Some(16), cWriteBeatBytes = Some(16)),
     vpu = cnpu.VPUConfig(readBeatBytes = Some(32), writeBeatBytes = Some(32), regBeatBytes = 32,
       fp16AddLanes = 16, fp32AddLanes = 8, wideningAddLanes = 8,
       fp16MulLanes = 16, fp32MulLanes = 8, fp16CompareLanes = 16, fp32CompareLanes = 8,

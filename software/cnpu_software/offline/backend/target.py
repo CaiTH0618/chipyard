@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 import json
 
+from .contract import PROGRAM_TAG, fingerprint
+
 
 def align(size, alignment):
     return (size + alignment - 1) // alignment * alignment
@@ -28,12 +30,23 @@ class Target:
     shared_spm_slices: int
     shared_spm_dmas: int
     global_events: int
+    contract_tag: int
+    program_tag: int
+    mmio_base: int
+    mmio_bytes: int
+    contexts: int
+    vpu_row_buffer_bytes: int
 
     @classmethod
     def from_record(cls, record):
+        if (record.get("program_tag") != PROGRAM_TAG or type(record.get("contract_tag")) is not int
+                or not 0 < record["contract_tag"] < 1 << 64):
+            raise ValueError("incompatible CNPU target description; regenerate it with make target")
         target = cls(**{**record, "mxu_shape": tuple(record["mxu_shape"]),
                         "mxu_beats": tuple(record["mxu_beats"])})
-        if (target.config != "VCU128QuadCNPUSharedSPMConfig" or target.cores != 4
+        if target.contract_tag != target.fingerprint():
+            raise ValueError("CNPU target description does not match its hardware fingerprint")
+        if (target.config != "VCU128QuadCNPUSharedSPMConfig" or target.cores != 4 or target.contexts != 2
                 or target.mxu_shape != (4, 8, 4) or target.dma_beat != 32
                 or target.vpu_read_beat != 32 or target.vpu_write_beat != 32
                 or target.mxu_beats != (32, 64, 16, 16)
@@ -47,9 +60,14 @@ class Target:
             raise ValueError("unsupported Quad compiler geometry")
         return target
 
+    def fingerprint(self):
+        return fingerprint((self.mmio_base, self.mmio_bytes, self.cores, self.contexts, self.spad_bytes, self.dma_beat,
+                            *self.mxu_shape, *self.mxu_beats, self.vpu_read_beat, self.vpu_write_beat,
+                            self.vpu_regs, self.vpu_reg_bytes, self.vpu_row_buffer_bytes, self.shared_spm_base,
+                            self.shared_spm_bytes, self.shared_spm_beat, self.shared_spm_stripe,
+                            self.shared_spm_slices, self.shared_spm_dmas, self.global_events,
+                            self.hbm_base, self.hbm_bytes), size=8)
+
     @classmethod
     def load(cls, path):
-        record = json.loads(path.read_text())
-        if "shared_spm_base" not in record:
-            raise ValueError("refresh the Quad target description with make target")
-        return cls.from_record(record)
+        return cls.from_record(json.loads(path.read_text()))

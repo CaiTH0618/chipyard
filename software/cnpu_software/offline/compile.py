@@ -17,6 +17,7 @@ from .backend.schedule import prefer_shared, stage_inputs
 from .backend.segments import compose, partition_stages, place_activations
 from .backend.target import Target, align
 from .backend.tiling import partition
+from .bundle import BUNDLE_KIND, PAYLOADS
 from .models import MODELS
 
 
@@ -186,23 +187,22 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
                                      "output": stage.name, "variants": variants})
                     tensors[stage.name] = dst
         (staging / "weights.bin").write_bytes(weights_data)
-        payloads = ("weights.bin", "programs.bin", "relocations.bin")
         bundle = {
-            "format_version": 5, "program_format_version": 2, "model": model_name,
+            "kind": BUNDLE_KIND, "model": model_name,
             "source_manifest_sha256": hashlib.sha256((source / "manifest.json").read_bytes()).hexdigest(),
             "checkpoint_sha256": manifest.get("checkpoint_sha256"), "target": asdict(physical), "resources": limits.record(),
             "resources_sha256": limits.digest(),
             "work_bytes": work_bytes, "neighbor_fusion": fuse, "segment_layout": layout,
             "input": input_name, "output": output_name, "layout": "row_major_fp16",
             "sha256": {name: hashlib.sha256((staging / name).read_bytes()).hexdigest()
-                       for name in payloads},
+                        for name in PAYLOADS},
             "tensors": {name: {**asdict(tensor), "pitch": tensor.pitch(target)}
                         for name, tensor in tensors.items()},
             "segments": segments, "images": images, "bindings": bindings,
         }
         (staging / "bundle.json").write_text(json.dumps(bundle, indent=2) + "\n")
         output.mkdir(exist_ok=True)
-        for name in (*payloads, "bundle.json"):
+        for name in (*PAYLOADS, "bundle.json"):
             (staging / name).replace(output / name)
     return bundle
 

@@ -1,6 +1,7 @@
 """Global average pooling with FP32 accumulation in the VPU."""
 import struct
 
+from ..contract import VALUES
 from ..program import LD, ST, VPU
 
 
@@ -21,7 +22,7 @@ def emit(program, src, dst, *, tile=None, partial=False):
         length = size // 2
         slot = (seq - 1) % 2
         out = output_slot + slot * 2 * panel
-        program.vector(0x62, 1, length, 0, wide=True)
+        program.vector(VALUES["VFILL"], 1, length, 0, wide=True)
         for first_row in range(first, last, chunk):
             rows = min(chunk, last - first_row)
             a = (ticket % 2) * chunk * panel
@@ -32,17 +33,17 @@ def emit(program, src, dst, *, tile=None, partial=False):
             ticket += 1
             program.wait(VPU, LD, ticket)
             for row in range(rows):
-                program.vector(0x60, 0, length, a + row * size)
-                program.vector(0x68, 1, length, 1 | (1 << 13), wide=True)
+                program.vector(VALUES["VLD"], 0, length, a + row * size)
+                program.vector(VALUES["VADD"], 1, length, 1 | (1 << 13), wide=True)
             program.post(VPU, counter=3)
         program.wait(VPU, ST, max(0, seq - 2))
         if partial:
-            program.vector(0x61, 1, length, out, wide=True)
+            program.vector(VALUES["VST"], 1, length, out, wide=True)
         else:
-            program.vector(0x62, 2, 1, scale, wide=True)
-            program.vector(0x6A, 1, length, 1 | (2 << 6) | (1 << 14), wide=True)
-            program.vector(0x63, 0, length, 1 | (1 << 6))
-            program.vector(0x61, 0, length, out)
+            program.vector(VALUES["VFILL"], 2, 1, scale, wide=True)
+            program.vector(VALUES["VMUL"], 1, length, 1 | (2 << 6) | (1 << 14), wide=True)
+            program.vector(VALUES["VCVT"], 0, length, 1 | (1 << 6))
+            program.vector(VALUES["VST"], 0, length, out)
         program.post(VPU)
         program.wait(ST, VPU, seq)
         program.dma(ST, dst.region, dst.offset + col * (2 if partial else 1), out, size * (2 if partial else 1))

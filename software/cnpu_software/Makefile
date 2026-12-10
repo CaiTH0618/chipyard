@@ -10,7 +10,10 @@ SEGMENT_LAYOUT ?= resident
 SRAM_LIMITS ?=
 SRAM_ARGS := $(if $(SRAM_LIMITS),--limits "$(abspath $(SRAM_LIMITS))")
 SAMPLES ?= 0
-MODELS := pointnet resnet50 mobilenet_v2 vit_b_16
+MODELS := pointnet mobilenet_v2
+TARGET_INPUTS := $(shell find "$(CHIPYARD_ROOT)/generators/chipyard/src/main/scala" \
+    "$(CHIPYARD_ROOT)/generators/cnpu/src/main" \( -type d -o -name '*.scala' -o -name '*.properties' \)) \
+    $(CHIPYARD_ROOT)/build.sbt $(MAKEFILE_LIST)
 ONLINE := $(abspath $(BUILD_DIR))/online
 ONLINE_ROCKET := $(CHIPYARD_ROOT)/software/cnpu_software/online/rocket
 CFOS := $(CHIPYARD_ROOT)/software/cfos
@@ -26,11 +29,11 @@ ONLINE_MIN_ITERS ?= 10
 help:
 	@printf '%s\n' \
 	    'make prepare     Check model export paths and create local build directories' \
-	    'make check-data  Check source manifests for the four models' \
+	    'make check-data  Check source manifests for supported models' \
 	    'make target      Export the Quad compiler target from Scala' \
 	    'make compile     Compile MODEL (default: pointnet)' \
 	    'make check-model Audit MODEL and interpret SAMPLES (default: 0)' \
-	    'make online-app Build the CFOS online experiment for MMIO v4' \
+	    'make online-app Build the CFOS context experiment' \
 	    'make check       Run offline CNPU inference regressions'
 
 prepare: check-data
@@ -47,37 +50,34 @@ check-data:
 	done; \
 	exit "$$missing"
 
-target:
-	@target="$(TARGET_JSON)"; \
-	case "$$target" in /*) ;; *) target="$(CURDIR)/$$target";; esac; \
-	CNPU_TARGET_OUTPUT="$$target" $(MAKE) -C "$(CHIPYARD_ROOT)/sims/verilator" launch-sbt \
+target: $(TARGET_JSON)
+
+$(TARGET_JSON): $(TARGET_INPUTS)
+	CNPU_TARGET_OUTPUT="$(abspath $@)" $(MAKE) -C "$(CHIPYARD_ROOT)/sims/verilator" launch-sbt \
 	    SBT_COMMAND='chipyard/runMain chipyard.CNPUSoftwareTarget'
 
-compile:
-	@if [ ! -r "$(TARGET_JSON)" ]; then $(MAKE) target; fi
+compile: target
 	$(PYTHON) -B -m offline.compile --model "$(MODEL)" --data "$(CNPU_DATA_ROOT)/$(MODEL)" \
 	    $(SRAM_ARGS) --segment-layout "$(SEGMENT_LAYOUT)" --target "$(TARGET_JSON)" --output "$(BUILD_DIR)/models/$(MODEL)" $(if $(filter off,$(FUSION)),--no-neighbor-fusion)
 
-check-model:
+check-model: target
 	$(PYTHON) -B -m offline.check --model "$(MODEL)" --data "$(CNPU_DATA_ROOT)/$(MODEL)" \
-	    --bundle "$(BUILD_DIR)/models/$(MODEL)" --samples $(SAMPLES) $(SRAM_ARGS) \
+	    --target "$(TARGET_JSON)" --bundle "$(BUILD_DIR)/models/$(MODEL)" --samples $(SAMPLES) $(SRAM_ARGS) \
 	    $(if $(CORE_COUNTS),--core-counts $(CORE_COUNTS)) $(if $(CORE_MASKS),--core-masks $(CORE_MASKS)) \
 	    $(if $(SHARED_SPM_MIB),--shared-spm-mib $(SHARED_SPM_MIB)) \
 	    $(if $(SHARED_SPM_BASE),--shared-spm-base $(SHARED_SPM_BASE)) \
 	    $(if $(RESOURCE_SEQUENCE),--resources $(RESOURCE_SEQUENCE)) $(if $(SEED),--seed $(SEED)) $(if $(filter spatial,$(REDUCTION)),--spatial-reduction)
 
-online-pack:
+online-pack: target
 	$(PYTHON) -B -m online.host --build "$(BUILD_DIR)" pack --data "$(CNPU_DATA_ROOT)" \
-	    $(SRAM_ARGS) --samples $(ONLINE_SAMPLES) --warmup-iters $(ONLINE_WARMUP_ITERS) --min-iters $(ONLINE_MIN_ITERS) \
+	    --target "$(TARGET_JSON)" $(SRAM_ARGS) --samples $(ONLINE_SAMPLES) --warmup-iters $(ONLINE_WARMUP_ITERS) --min-iters $(ONLINE_MIN_ITERS) \
 	    $(if $(ONLINE_CASES),--cases $(ONLINE_CASES))
 
 online-app: online-pack
 	$(MAKE) -C "$(CFOS)" app BUILD="$(ONLINE)/sdk" APP_ELF="$(ONLINE)/app.elf" \
+	    APP_LIBS="-Wl,--undefined=cnpu_plan" \
 	    APP_SRCS="$(ONLINE_ROCKET)/experiment.c $(ONLINE_ROCKET)/runtime.c $(ONLINE)/assets.S firmware/string.c $(addprefix $(FDT)/,fdt.c fdt_ro.c fdt_addresses.c)" \
 	    APP_FLAGS="-I$(ONLINE) -I$(CHIPYARD_ROOT)/generators/cnpu/software/include -Ifirmware -isystem $(FDT) -Wno-sign-compare"
 
 check:
 	$(PYTHON) -B -m unittest discover -s tests
-	$(PYTHON) -B "$(CHIPYARD_ROOT)/tests/vcu128_cnpu_inference/test_kernels.py"
-	$(PYTHON) -B "$(CHIPYARD_ROOT)/tests/vcu128_cnpu_resnet50/test_resnet50.py"
-	$(PYTHON) -B "$(CHIPYARD_ROOT)/tests/vcu128_cnpu_vit_b_16/test_vit_b_16.py"

@@ -96,6 +96,13 @@ static uintptr_t context(unsigned i)
     return context_base + i * context_stride;
 }
 
+static int matches_hardware(uintptr_t base)
+{
+    return base == TARGET_MMIO_BASE
+        && read_reg(CNPU_CONTRACT_LO_OFFSET) == (uint32_t)TARGET_CONTRACT_TAG
+        && read_reg(CNPU_CONTRACT_HI_OFFSET) == (uint32_t)(TARGET_CONTRACT_TAG >> 32);
+}
+
 static int commit(unsigned i, const struct stream *stream)
 {
     uintptr_t ctx = context(i);
@@ -459,18 +466,13 @@ int cfos_entry(const struct cfos_args *args)
     *report = (struct report){.magic = REPORT_MAGIC, .run_id = args->run_id, .failed_case = NONE};
     struct scenario_report *cases = (void *)(report + 1);
     mmio = locate(args->dtb);
-    if (!mmio || read_reg(CNPU_VERSION_OFFSET) != CNPU_MMIO_CONTEXT_VERSION
-            || read_reg(CNPU_CORE_COUNT_OFFSET) != 4 || read_reg(CNPU_SHARED_SPM_BYTES_OFFSET) != SHARED_BYTES
-            || read_reg(CNPU_SHARED_SPM_DMA_COUNT_OFFSET) != 2 || read_reg(CNPU_SHARED_SPM_DMA_BEAT_BYTES_OFFSET) != 32
-            || read_reg(CNPU_SHARED_SPM_SLICE_COUNT_OFFSET) != 8
-            || read_reg(CNPU_SHARED_SPM_SLICE_STRIPE_BYTES_OFFSET) != 64
-            || read_reg(CNPU_GLOBAL_SYNC_EVENT_COUNT_OFFSET) != GLOBAL_EVENTS)
+    if (!matches_hardware(mmio))
         return report->error = BAD_HARDWARE;
     if (read_reg(CNPU_CTX_COUNT_OFFSET) < 2)
         return report->error = BAD_HARDWARE;
     context_base = read_reg(CNPU_CTX_BASE_OFFSET);
     context_stride = read_reg(CNPU_CTX_STRIDE_OFFSET);
-    if (context_base != 0x5000 || context_stride != 0x100)
+    if (context_base != cnpu_core_offset(4) || context_stride != CNPU_CTX_STRIDE)
         return report->error = BAD_HARDWARE;
     for (unsigned i = 0; i < 2; ++i)
         if (read_reg(context(i) + CNPU_CTX_STATUS) != CNPU_JOB_IDLE)

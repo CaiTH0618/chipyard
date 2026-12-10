@@ -190,6 +190,7 @@ lazy val cnpu = (project in file("generators/cnpu"))
   .dependsOn(rocketchip)
   .settings(libraryDependencies ++= rocketLibDeps.value)
   .settings(libraryDependencies += "edu.berkeley.cs" %% "chiseltest" % chiselTestVersion % Test)
+  .settings(Test / parallelExecution := false)
   .settings(scalaTestSettings)
   .settings(commonSettings)
 

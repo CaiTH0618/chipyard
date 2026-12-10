@@ -1,8 +1,9 @@
 package chipyard
 
-import cnpu.CNPUKey
+import cnpu.{CNPUContract, CNPUKey}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
+import java.nio.file.StandardCopyOption.{ATOMIC_MOVE, REPLACE_EXISTING}
 
 object CNPUSoftwareTarget {
   def main(args: Array[String]): Unit = {
@@ -20,7 +21,12 @@ object CNPUSoftwareTarget {
     val json =
       s"""{
          |  "config": "VCU128QuadCNPUSharedSPMConfig",
+         |  "contract_tag": ${CNPUContract.targetTag(p)},
+         |  "program_tag": ${CNPUContract.programTag},
+         |  "mmio_base": ${p.baseAddress},
+         |  "mmio_bytes": ${p.mmioBytes},
          |  "cores": ${p.nCores},
+         |  "contexts": ${p.nContexts},
          |  "spad_bytes": ${p.spad.capacityBytes},
          |  "dma_beat": ${p.dma.spadBeatBytes.getOrElse(bank)},
          |  "mxu_shape": [${mxu.m}, ${mxu.n}, ${mxu.k}],
@@ -30,6 +36,7 @@ object CNPUSoftwareTarget {
          |  "vpu_write_beat": ${vpu.writeBeatBytes.getOrElse(bank)},
          |  "vpu_regs": ${vpu.nRegs},
          |  "vpu_reg_bytes": ${vpu.regBytes},
+         |  "vpu_row_buffer_bytes": ${vpu.rowBufferBytes},
          |  "hbm_base": ${memory.head.base},
          |  "hbm_bytes": ${memory.head.bytes},
          |  "shared_spm_base": ${shared.baseAddress},
@@ -43,6 +50,10 @@ object CNPUSoftwareTarget {
          |""".stripMargin
     val output = Paths.get(outputPath).toAbsolutePath
     Files.createDirectories(output.getParent)
-    Files.write(output, json.getBytes(StandardCharsets.UTF_8))
+    val staged = Files.createTempFile(output.getParent, ".cnpu-target-", ".json")
+    try {
+      Files.write(staged, json.getBytes(StandardCharsets.UTF_8))
+      Files.move(staged, output, ATOMIC_MOVE, REPLACE_EXISTING)
+    } finally Files.deleteIfExists(staged)
   }
 }

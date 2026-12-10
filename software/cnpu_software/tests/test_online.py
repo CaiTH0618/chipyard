@@ -1,5 +1,6 @@
 import ctypes as C
 from io import BytesIO
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -11,7 +12,9 @@ from cnpu_fixtures import quad
 from offline.backend.binder import ImageBinder, Lease, RELOCATION, write_relocations
 from offline.backend.program import EVENT, INPUT, LD, OUTPUT, SHARED_BUS, SHARED_LOCAL, ST, WEIGHTS, WORK, Program
 from offline.sim.interpreter import Interpreter
-from online.host.runner import CASE_BYTES, MAGIC, NAMES, REPORT, WINDOW, compare_solo, default_cases, read_report, read_window, solo_key
+from online.host.runner import CASE_BYTES, MAGIC, NAMES, REPORT, WINDOW, compare_solo, default_cases, read_report, read_window, run, solo_key
+from offline.backend.resources import Limits
+from online.host.wire import write_header
 
 
 class Image(C.Structure):
@@ -34,8 +37,9 @@ class OnlineABI(unittest.TestCase):
         cls.addClassCleanup(tmp.cleanup)
         source = Path(__file__).resolve().parents[1] / "online/rocket/runtime.c"
         library = str(Path(tmp.name) / "runtime.so")
+        write_header(Path(tmp.name) / "cnpu_wire.h")
         subprocess.run([os.environ.get("HOST_CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
-                        "-shared", "-fPIC", "-O2", str(source), "-o", library], check=True)
+                        "-shared", "-fPIC", "-O2", "-I", tmp.name, str(source), "-o", library], check=True)
         cls.lib = C.CDLL(library)
         cls.lib.patch_image.argtypes = [Image, C.POINTER(PatchGroup), C.c_uint, C.c_char_p, C.c_size_t,
                                         C.POINTER(PatchState), C.POINTER(C.c_uint64), C.c_uint]
@@ -139,6 +143,21 @@ class OnlineABI(unittest.TestCase):
 
 
 class OnlineWindow(unittest.TestCase):
+    def test_rejects_a_stale_elf_before_calling_cfos(self):
+        target = quad()
+        limits = Limits()
+        with TemporaryDirectory() as directory:
+            build = Path(directory)
+            online = build / "online"
+            online.mkdir()
+            (online / "plan.json").write_text(json.dumps({
+                "program_tag": target.program_tag, "target_tag": target.contract_tag,
+                "report_magic": MAGIC, "resources": limits.record(), "resources_sha256": limits.digest(),
+            }))
+            (online / "app.elf").write_bytes(b"\x7fELF\x00old app")
+            with self.assertRaisesRegex(ValueError, "does not match the current plan"):
+                run(build, target, timeout=1, dry_run=True)
+
     def test_accuracy_can_be_reported_without_failing_the_run(self):
         name = NAMES[0]
         offset = REPORT.size + CASE_BYTES
@@ -202,8 +221,9 @@ int main(void)
 """
         with TemporaryDirectory() as directory:
             binary = Path(directory) / "cursor_test"
+            write_header(Path(directory) / "cnpu_wire.h")
             subprocess.run([os.environ.get("HOST_CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
-                            "-I", str(source), "-x", "c", "-", "-o", str(binary)], input=harness,
+                            "-I", directory, "-I", str(source), "-x", "c", "-", "-o", str(binary)], input=harness,
                            text=True, check=True)
             subprocess.run([str(binary)], check=True)
 

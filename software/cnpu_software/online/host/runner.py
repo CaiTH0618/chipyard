@@ -1,4 +1,4 @@
-"""Build and run the steady-state MMIO v4 CFOS experiment."""
+"""Build and run the steady-state CNPU context experiment."""
 import argparse
 
 import hashlib
@@ -12,27 +12,29 @@ from time import monotonic
 from uuid import uuid4
 
 from offline.backend.audit import private_end
+from offline.backend.contract import PROGRAM_TAG, VALUES, write_c_header
 from offline.backend.resources import Limits, MIB
 from offline.backend.binder import ImageBinder, Lease, RELOCATION, physical_cores
-from offline.backend.program import DMA_BASE, DMA_DIM, ENTRY, EVENT, HEADER, SHARED_BUS, SHARED_LOCAL
+from offline.backend.program import DMA_BASE, DMA_DIM, ENTRY, EVENT, SHARED_BUS, SHARED_LOCAL, read_header
 from offline.backend.target import Target, align
+from offline.bundle import load_bundle
 from offline.check import choose_variant
 from offline.models import MODELS, export
+from .wire import LAYOUTS, MAGIC, WIRE, write_header
 
 ROOT = Path(__file__).resolve().parents[4]
 CFOS = ROOT / "software/cfos"
 DEFAULT_BUILD = ROOT / "build/cnpu_software"
 NAMES = ("pointnet", "mobilenet_v2")
 NONE = (1 << 32) - 1
-MAGIC = 0x34454E494C4E4F43
-REPORT = struct.Struct("<4Q10I")
-WINDOW = struct.Struct("<18Q")
-SWITCH = struct.Struct("<6Q")
-CASE_BYTES = 3 * WINDOW.size + SWITCH.size
-METRICS = ("window_cycles", "device_cycles", "bind_cycles", "lease_cycles", "submit_cycles",
-           "ack_cycles", "window_segments", "patch_writes")
-STREAM_METRICS = ("completed_iters", "completed_segs", "first_done_cycle", "last_done_cycle", "hash_mismatches")
-SWITCH_METRICS = ("bind_cycles", "lease_cycles", "submit_cycles", "ack_cycles", "patch_writes", "old_segments")
+REPORT = WIRE["report"]
+WINDOW = WIRE["window_report"]
+SWITCH_FIELDS = LAYOUTS["scenario_report"][2:]
+SWITCH = struct.Struct("<" + "".join(kind for kind, _ in SWITCH_FIELDS))
+CASE_BYTES = WIRE["scenario_report"].size
+METRICS = tuple(name for _, name in LAYOUTS["window_report"][:-1])
+STREAM_METRICS = tuple(name for _, name in LAYOUTS["stream_report"])
+SWITCH_METRICS = tuple(name.removeprefix("switch_") for _, name in SWITCH_FIELDS)
 
 
 def default_cases(limits=Limits()):
@@ -75,19 +77,8 @@ def default_cases(limits=Limits()):
     return cases
 
 
-def read_bundle(path, name, source):
-    manifest = (path / "bundle.json").read_bytes()
-    bundle = json.loads(manifest)
-    if (bundle["model"] != name or bundle["format_version"] not in (3, 4, 5) or bundle["program_format_version"] != 2
-            or bundle["source_manifest_sha256"] != hashlib.sha256((source / "manifest.json").read_bytes()).hexdigest()):
-        raise ValueError(f"{name}: incompatible model or source export")
-    payloads = {}
-    for file in ("weights.bin", "programs.bin", "relocations.bin"):
-        data = (path / file).read_bytes()
-        if hashlib.sha256(data).hexdigest() != bundle["sha256"][file]:
-            raise ValueError(f"{name}: bad checksum for {file}")
-        payloads[file] = data
-    return bundle, payloads, hashlib.sha256(manifest).hexdigest()
+def app_marker(plan):
+    return "CNPU-APP:" + hashlib.sha256(plan).hexdigest()
 
 
 def append_aligned(blob, data=b""):
@@ -101,7 +92,7 @@ def dynamic_limits(image, binder, beat, *, shared=False):
     """Derive the largest byte and event touched under independently bound bases."""
     dynamic = {kind: dict(binder.groups[kind][0]) for kind in (SHARED_BUS, SHARED_LOCAL, EVENT)
                if kind in binder.groups}
-    _, _, count, directory, _ = HEADER.unpack_from(image)
+    count, directory = read_header(image)
     sites, event_sites = set(), set()
     shared_end = 0
     for i in range(count):
@@ -109,9 +100,9 @@ def dynamic_limits(image, binder, beat, *, shared=False):
         for pc in range(code, code + length, 8):
             word, = struct.unpack_from("<Q", image, pc)
             op, offset = word & 255, word >> 8
-            if op in (0x11, 0x19):
+            if op in (VALUES["WAIT_SHARED"], VALUES["POST_SHARED"]):
                 event_sites.add(pc + 1)
-            if not 0x20 <= op <= 0x24:
+            if not VALUES["DMA_COPY_FIRST"] <= op <= VALUES["DMA_COPY_LAST"]:
                 continue
             if shared != (offset + 8 in dynamic.get(SHARED_LOCAL, {})):
                 raise ValueError("DMA descriptor has an inconsistent SharedSPM local relocation")
@@ -127,7 +118,7 @@ def dynamic_limits(image, binder, beat, *, shared=False):
                 if addend % beat or not size or size % beat:
                     raise ValueError("unaligned SharedSPM relocation")
                 end = addend + size
-                for dim in range(op - 0x20):
+                for dim in range(op - VALUES["DMA_COPY_FIRST"]):
                     n, local, bus = DMA_DIM.unpack_from(image, offset + DMA_BASE.size + dim * DMA_DIM.size)
                     if not n:
                         raise ValueError("invalid SharedSPM DMA dimension")
@@ -140,7 +131,7 @@ def dynamic_limits(image, binder, beat, *, shared=False):
     return shared_end, max(events.values(), default=-1) + 1
 
 
-def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_iters=1, min_iters=10, limits=None):
+def pack_assets(build, model_root, data_root, samples, target, case_names=None, warmup_iters=1, min_iters=10, limits=None):
     if not 0 <= warmup_iters <= NONE or not 1 <= min_iters <= NONE:
         raise ValueError("invalid warmup or minimum iteration count")
     directory = build / "online"
@@ -161,17 +152,13 @@ def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_i
     bindings, patch_groups, scenario_rows, scenarios = [], [], [], []
     segment_rows, config_rows, configs = [], [], {}
     work_bytes = 0
-    target = None
+    effective = limits.effective_target(target)
     for name, sample in zip(NAMES, samples, strict=True):
         source = data_root / name
-        bundle, payloads, digest = read_bundle(model_root / name, name, source)
-        actual = Target.from_record(bundle["target"])
-        if Limits.from_bundle(bundle) != limits:
+        bundle, payloads, _, compiled_limits, digest = load_bundle(
+            model_root / name, model=name, source=source, expected_target=target)
+        if compiled_limits != limits:
             raise ValueError(f"{name}: bundle SRAM limits differ from the selected profile")
-        effective = limits.effective_target(actual)
-        if target is not None and target != actual:
-            raise ValueError("model targets differ")
-        target = actual
         manifest = MODELS[name].read_manifest(source)
         raw = export.read_sample(source, manifest, "inputs", sample)
         packed = export.pack_sample(raw, bundle["tensors"][bundle["input"]])
@@ -203,7 +190,7 @@ def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_i
         binder = ImageBinder(bytearray(source_image), relocation, binding["relocations"])
         shared_end, event_need = dynamic_limits(source_image, binder, target.shared_spm_beat, shared=shared)
         private = private_end(source_image, effective, shared=shared)
-        if "private_spad_end" in binding and binding["private_spad_end"] != private:
+        if binding["private_spad_end"] != private:
             raise ValueError("private Scratchpad footprint mismatch")
         start = len(patch_groups)
         for group in binding["relocations"]:
@@ -309,13 +296,10 @@ def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_i
         "weights": (weights, False),
         "programs": (programs, True),
         "relocations": (relocs, False),
-        "patch_groups": (b"".join(struct.pack("<4IQ", *row) for row in patch_groups), False),
-        "bindings": (b"".join(struct.pack("<8I", *row) for row in bindings), False),
-        "models": (b"".join(struct.pack("<5I", *row) for row in model_rows), False),
-        "segments": (b"".join(struct.pack("<5I", *row) for row in segment_rows), False),
-        "configurations": (b"".join(struct.pack("<6I", *row) for row in config_rows), False),
-        "scenarios": (b"".join(struct.pack("<21I", *row) for row in scenario_rows), False),
     }
+    for name, rows in (("patch_group", patch_groups), ("binding", bindings), ("model", model_rows),
+                       ("segment", segment_rows), ("configuration", config_rows), ("scenario", scenario_rows)):
+        payloads[name + "s"] = (b"".join(WIRE[name].pack(*row) for row in rows), False)
     lines = []
     for symbol, (payload, mutable) in payloads.items():
         filename = directory / (symbol + ".bin")
@@ -323,21 +307,31 @@ def pack_assets(build, model_root, data_root, samples, case_names=None, warmup_i
         section = '.data.cnpu,"aw"' if mutable else '.rodata.cnpu,"a"'
         lines.append(f".section {section},@progbits\n.balign 64\n.global {symbol}\n{symbol}:\n"
                      f".incbin {json.dumps(str(filename.resolve()))}\n")
-    (directory / "assets.S").write_text("".join(lines))
     defines = {"WORK_BYTES": work_bytes,
                "LOGITS_STRIDE": align(max(row[3] for row in model_rows), 64),
                "CONFIG_COUNT": len(config_rows), "SEGMENT_COUNT": len(segment_rows),
                "BINDING_COUNT": len(bindings), "MODEL_COUNT": len(NAMES), "SCENARIO_COUNT": len(scenarios),
                "INPUT_BYTES": len(input_data), "OUTPUT_BYTES": output_bytes, "RELOCATION_BYTES": len(relocs),
-               "SHARED_BYTES": target.shared_spm_bytes,
                "SHARED_POOL_BYTES": limits.shared_spm_pool_bytes,
                "PRIVATE_SPM_BYTES": limits.private_spad_bytes_per_core, "GLOBAL_EVENTS": target.global_events,
-               "SHARED_BASE": target.shared_spm_base}
-    (directory / "assets.h").write_text("".join(f"#define {key} {value}u\n" for key, value in defines.items()))
+               "SHARED_BASE": target.shared_spm_base, "TARGET_MMIO_BASE": target.mmio_base}
+    (directory / "assets.h").write_text("".join(f"#define {key} {value}u\n" for key, value in defines.items())
+                                         + f"#define TARGET_CONTRACT_TAG UINT64_C({target.contract_tag:#x})\n")
+    write_c_header(directory / "cnpu_contract.h")
+    write_header(directory / "cnpu_wire.h")
     (directory / "input.bin").write_bytes(input_data)
-    metadata = {"resources": limits.record(), "resources_sha256": limits.digest(), "models": model_info, "scenarios": scenarios, "output_bytes": output_bytes,
-                "packed_bytes": {key: len(data) for key, (data, _) in payloads.items()}}
-    (directory / "plan.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    metadata = {
+        "program_tag": PROGRAM_TAG, "target_tag": target.contract_tag, "report_magic": MAGIC,
+        "input_sha256": hashlib.sha256(input_data).hexdigest(),
+        "resources": limits.record(), "resources_sha256": limits.digest(),
+        "models": model_info, "scenarios": scenarios, "output_bytes": output_bytes,
+        "packed_bytes": {key: len(data) for key, (data, _) in payloads.items()},
+        "packed_sha256": {key: hashlib.sha256(data).hexdigest() for key, (data, _) in payloads.items()},
+    }
+    plan = (json.dumps(metadata, indent=2) + "\n").encode()
+    lines.append(f'.section .rodata.cnpu_plan,"a",@progbits\n.global cnpu_plan\ncnpu_plan:\n.ascii "{app_marker(plan)}"\n')
+    (directory / "assets.S").write_text("".join(lines))
+    (directory / "plan.json").write_bytes(plan)
 
 
 def read_window(result, offset, streams):
@@ -385,8 +379,7 @@ def compare_solo(window, streams, solos):
 def read_report(meta, result, *, report_only_accuracy=False):
     if len(result) != meta["output_bytes"]:
         raise ValueError("incorrect CFOS report size")
-    keys = ("magic", "run_id", "load_cycles", "total_cycles", "load_writes", "done", "error",
-            "failed_case", "status", "cause", "member", "subprogram", "pc", "failed_phase")
+    keys = tuple(name for _, name in LAYOUTS["report"])
     report = dict(zip(keys, REPORT.unpack_from(result), strict=True))
     if report["magic"] != MAGIC:
         raise ValueError("invalid CFOS report signature")
@@ -456,17 +449,23 @@ def read_report(meta, result, *, report_only_accuracy=False):
     return report, cases
 
 
-def run(build, timeout, dry_run=False, session=None, report_only_accuracy=False):
+def run(build, target, timeout, dry_run=False, session=None, report_only_accuracy=False):
     assets = build / "online"
     plan = assets / "plan.json"
-    meta = json.loads(plan.read_text())
+    plan_bytes = plan.read_bytes()
+    meta = json.loads(plan_bytes)
+    if (meta.get("program_tag"), meta.get("target_tag"), meta.get("report_magic")) != (
+            PROGRAM_TAG, target.contract_tag, MAGIC):
+        raise ValueError("packed experiment targets a different CNPU contract; rebuild with make online-app")
     limits = Limits.from_bundle(meta)
     profile = build / "resources.json"
     if profile.is_file() and Limits.load(profile) != limits:
         raise ValueError("packed app SRAM limits differ from the build profile")
     app = assets / "app.elf"
-    if not app.is_file() or app.stat().st_mtime_ns < plan.stat().st_mtime_ns:
-        raise ValueError("CFOS ELF is missing or predates the packed SRAM profile; rebuild with make online-app")
+    if not app.is_file() or app_marker(plan_bytes).encode() not in app.read_bytes():
+        raise ValueError("CFOS ELF is missing or does not match the current plan; rebuild with make online-app")
+    if hashlib.sha256((assets / "input.bin").read_bytes()).hexdigest() != meta["input_sha256"]:
+        raise ValueError("experiment input does not match the packed plan")
     run_dir = build / "runs" / uuid4().hex[:12]
     cfos = [str(CFOS / ".venv/bin/python"), str(CFOS / "cfos.py")]
     command = [*cfos, "--timeout", str(timeout),
@@ -529,6 +528,7 @@ def main():
     parser.add_argument("--build", type=Path, default=DEFAULT_BUILD)
     sub = parser.add_subparsers(dest="command", required=True)
     make = sub.add_parser("pack")
+    make.add_argument("--target", type=Path)
     make.add_argument("--models", type=Path)
     make.add_argument("--data", type=Path, default=Path.home() / "proj/SimpleNNs/for_npu")
     make.add_argument("--samples", type=int, nargs=2, default=[0, 0])
@@ -537,6 +537,7 @@ def main():
     make.add_argument("--warmup-iters", type=int, default=1)
     make.add_argument("--min-iters", type=int, default=10)
     board = sub.add_parser("run")
+    board.add_argument("--target", type=Path)
     board.add_argument("--timeout", type=int, default=3600)
     board.add_argument("--session")
     board.add_argument("--dry-run", action="store_true")
@@ -544,11 +545,12 @@ def main():
                        help="record reference errors and solo agreement without failing on them")
     args = parser.parse_args()
     build = args.build.resolve()
+    target = Target.load(args.target or build / "target.json")
     if args.command == "pack":
-        pack_assets(build, args.models or build / "models", args.data, args.samples, args.cases,
+        pack_assets(build, args.models or build / "models", args.data, args.samples, target, args.cases,
                     args.warmup_iters, args.min_iters, args.limits)
     else:
-        run(build, args.timeout, args.dry_run, args.session, args.report_only_accuracy)
+        run(build, target, args.timeout, args.dry_run, args.session, args.report_only_accuracy)
 
 
 if __name__ == "__main__":

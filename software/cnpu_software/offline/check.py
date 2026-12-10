@@ -1,7 +1,5 @@
 """Audit and run a model package offline against its exported reference."""
 import argparse
-import hashlib
-import json
 import math
 from pathlib import Path
 import struct
@@ -12,21 +10,13 @@ from .backend.binder import ImageBinder, Lease, RELOCATION, physical_cores
 from .backend.program import EVENT, WEIGHTS, WORK
 from .backend.resources import Limits, MIB, mib_bytes
 from .backend.target import Target
+from .bundle import load_bundle, program_images
 from .models import MODELS, export
 from .sim.interpreter import Interpreter
 
 
 def load_bindings(machine, programs, relocations, image_records, binding_records):
-    images = []
-    pc = 0
-    for record in image_records:
-        end = pc + record["bytes"]
-        if record["offset"] != pc or not pc < end <= len(programs):
-            raise ValueError("invalid image range")
-        images.append(memoryview(programs)[pc:end])
-        pc = end
-    if pc != len(programs):
-        raise ValueError("unused program bytes")
+    images = program_images(programs, image_records)
 
     bindings = []
     relocation_offset = 0
@@ -48,13 +38,8 @@ def load_bindings(machine, programs, relocations, image_records, binding_records
 
 
 def choose_variant(segment, cores, capacity, spatial_reduction=False):
-    def sizes(variant):
-        if "shared_spm_lease_bytes" in variant:
-            return variant["shared_spm_lease_bytes"]
-        return (mib * MIB for mib in variant["shared_spm_mib"])
-
     matching = [variant for variant in segment["variants"]
-                if variant["core_count"] == cores and capacity in sizes(variant)]
+                if variant["core_count"] == cores and capacity in variant["shared_spm_lease_bytes"]]
     if not matching:
         raise ValueError(f"no variant for {cores} cores and {capacity} SharedSPM bytes")
     spatial = [variant for variant in matching if variant.get("reduction") == "spatial"]
@@ -85,26 +70,17 @@ def bind_variant(machine, bindings, variant, selected, lease, event_base=0):
     return group, shared
 
 
-def check_bundle(model_name, source, package, samples, *, counts=None, masks=None,
+def check_bundle(model_name, source, package, samples, *, expected_target, counts=None, masks=None,
                  capacities=None, shared_base=None, resources=None, seed=0, spatial_reduction=False, limits=None):
     adapter = MODELS[model_name]
     checkpoint_limits = getattr(adapter, "CHECKPOINT_MAX_ERRORS", {})
     manifest = adapter.read_manifest(source)
-    bundle = json.loads((package / "bundle.json").read_text())
-    if (bundle["model"] != model_name or bundle["format_version"] not in (3, 4, 5)
-            or bundle["source_manifest_sha256"] != hashlib.sha256((source / "manifest.json").read_bytes()).hexdigest()):
-        raise ValueError("model bundle and source export do not match")
-    compiled_limits = Limits.from_bundle(bundle)
+    bundle, payloads, physical, compiled_limits, _ = load_bundle(
+        package, model=model_name, source=source, expected_target=expected_target)
     if limits is not None and limits != compiled_limits:
         raise ValueError("bundle SRAM limits differ from the selected profile")
-    target = compiled_limits.effective_target(Target.from_record(bundle["target"]))
-    weights = (package / "weights.bin").read_bytes()
-    programs = (package / "programs.bin").read_bytes()
-    relocations = (package / "relocations.bin").read_bytes()
-    for name, data in (("weights.bin", weights), ("programs.bin", programs),
-                       ("relocations.bin", relocations)):
-        if hashlib.sha256(data).hexdigest() != bundle["sha256"][name]:
-            raise ValueError(f"{name}: package checksum mismatch")
+    target = compiled_limits.effective_target(physical)
+    weights, programs, relocations = (payloads[name] for name in ("weights.bin", "programs.bin", "relocations.bin"))
     tensors = bundle["tensors"]
     src, dst = tensors[bundle["input"]], tensors[bundle["output"]]
     input_buffer = bytearray(src["rows"] * src["pitch"])
@@ -140,11 +116,11 @@ def check_bundle(model_name, source, package, samples, *, counts=None, masks=Non
                     expected_events += 1
                 if not 0 <= events <= target.global_events:
                     raise ValueError("invalid event requirement")
-                if bundle["format_version"] == 3 and dma_required:
+                if dma_required:
                     if not variant["shared_spm_bytes"] or events != expected_events:
                         raise ValueError("invalid SharedSPM resources")
-                elif bundle["format_version"] == 3 and (events or variant["shared_spm_bytes"] or "shared_binding" in variant):
-                    raise ValueError("direct task has SharedSPM resources")
+                elif "shared_binding" in variant:
+                    raise ValueError("Core-only task has a SharedSPM DMA binding")
 
                 group, shared = bind_variant(machine, bindings, variant, selected, lease, event_base)
                 tensor = tensors[segment["output"]]
@@ -234,6 +210,7 @@ def main():
     parser.add_argument("--model", choices=MODELS, required=True)
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--samples", type=int, nargs="+", default=[0])
     resources = parser.add_mutually_exclusive_group()
     resources.add_argument("--core-counts", type=int, choices=(1, 2, 3, 4), nargs="+")
@@ -250,7 +227,8 @@ def main():
     check_bundle(args.model, args.data, args.bundle, args.samples,
                  counts=args.core_counts, masks=args.core_masks, capacities=args.shared_spm_mib,
                  shared_base=args.shared_spm_base, resources=args.resources, seed=args.seed,
-                 spatial_reduction=args.spatial_reduction, limits=Limits.load(limits) if limits else None)
+                 spatial_reduction=args.spatial_reduction, limits=Limits.load(limits) if limits else None,
+                 expected_target=Target.load(args.target))
 
 
 if __name__ == "__main__":

@@ -1,28 +1,30 @@
-"""3x3 convolution and diagonal-MXU depthwise convolution."""
+"""Compile spatial and depthwise 3x3 convolution over a rolling local halo."""
 from ..program import LD, MXU, ST, VPU, WEIGHTS
 from ..target import align
 from ..tiling import Tile
 from . import epilogue
 
 
-def pack_panel(input_channels, weight, bias, col, valid, depthwise, channels, n):
-    if depthwise:
-        data = bytearray(9 * channels * n * 2)
-        for j in range(valid):
-            for tap in range(9):
-                source = ((col + j) * 9 + tap) * 2
-                dest = ((tap * channels + j) * n + j % n) * 2
-                data[dest:dest + 2] = weight[source:source + 2]
-    else:
-        data = bytearray(9 * channels * channels * 2)
-        for j in range(valid):
-            for ky in range(3):
-                for kx in range(3):
-                    for ic in range(input_channels):
-                        source = (((col + j) * input_channels + ic) * 9 + ky * 3 + kx) * 2
-                        dest = (((ky * channels + j) * 3 + kx) * channels + ic) * 2
-                        data[dest:dest + 2] = weight[source:source + 2]
+def pack_spatial_panel(input_channels, weight, bias, col, valid, depthwise, channels, n):
+    k = 1 if depthwise else align(input_channels, 4)
+    group_pitch = align(9 * k * n * 2, 64)
+    data = bytearray(channels // n * group_pitch)
+    for j in range(valid):
+        for tap in range(9):
+            for ic in range(1 if depthwise else input_channels):
+                source = (((col + j) * (1 if depthwise else input_channels) + ic) * 9 + tap) * 2
+                destination = j // n * group_pitch + ((tap * k + ic) * n + j % n) * 2
+                data[destination:destination + 2] = weight[source:source + 2]
     return data, bias[col * 2:(col + valid) * 2] + bytes((channels - valid) * 2)
+
+
+def spatial_run(program, halo, b, c, *, pixels, channels, input_channels, stride, depthwise, bias):
+    beat = program.target.dma_beat
+    k = 1 if depthwise else align(input_channels, 4)
+    program.mxu_run(halo[0], b, c, rows=pixels, cols=channels, k=k, a_pitch=stride * beat,
+                    b_n=2, b_k=16, c_pitch=beat, group_pitch=align(9 * k * 16, 64),
+                    initial=bias, initial_mode=1, geometry=2 if depthwise else 1,
+                    halo=halo[1:], pixel_pitch=beat)
 
 
 def emit(program, weights, src, dst, *, hw, stride, depthwise, weight, bias, postprocess, tile=None):
@@ -43,8 +45,7 @@ def emit(program, weights, src, dst, *, hw, stride, depthwise, weight, bias, pos
     halo_pitch = halo_width * beat
     ring_rows = 3 + stride
     zero_row = ring_rows * halo_pitch
-    b_stride = n * 2 if depthwise else 3 * beat
-    b_size = 9 * channels * (n * 2 if depthwise else channels * 2)
+    b_size = channels // n * align(9 * (1 if depthwise else align(src.cols, 4)) * n * 2, 64)
     b = align(zero_row + halo_pitch, max(target.mxu_beats))
     bias_at = b + b_size
     c = align(bias_at + beat, max(target.mxu_beats))
@@ -62,11 +63,10 @@ def emit(program, weights, src, dst, *, hw, stride, depthwise, weight, bias, pos
     epilogue.zero_fill(program, padding)
     program.post(VPU, counter=1)
     program.wait(MXU, VPU, 1, counter=1)
-    program.mxu_strides(stride * beat, b_stride)
     sequence = 0
     for col in range(tile.col_start, tile.col_stop, channels):
-        packed, bias_values = pack_panel(src.cols, weight, bias, col, min(channels, dst.cols - col),
-                                         depthwise, channels, n)
+        packed, bias_values = pack_spatial_panel(src.cols, weight, bias, col, min(channels, dst.cols - col),
+                                                 depthwise, channels, n)
         panel_at = weights(packed + bias_values)
         loaded_until = max(0, first_y * stride - 1)
         for y in range(first_y, last_y):
@@ -92,20 +92,8 @@ def emit(program, weights, src, dst, *, hw, stride, depthwise, weight, bias, pos
             sequence += 1
             program.wait(MXU, LD, sequence)
             program.wait(MXU, ST, max(0, sequence - 2))
-            for row in range(0, out_w, m):
-                for lane in range(0, channels, n):
-                    program.emit(MXU, 0x30, (bias_at + lane * 2) | 1 << 20)
-                    for ky in range(3):
-                        a = halo[ky] + row * stride * beat
-                        if depthwise:
-                            for kx in range(3):
-                                tap_a = a + kx * beat + lane * 2
-                                tap_b = b + ((ky * 3 + kx) * channels + lane) * b_stride
-                                program.emit(MXU, 0x40, tap_a | tap_b << 20 | n << 40)
-                        else:
-                            tap_b = b + (ky * channels + lane) * b_stride
-                            program.emit(MXU, 0x40, a | tap_b << 20 | (3 * channels) << 40)
-                    program.emit(MXU, 0x50, (out_slot + row * beat + lane * 2) | 1 << 20 | beat << 22)
+            spatial_run(program, halo, b, out_slot, pixels=out_w, channels=channels,
+                        input_channels=src.cols, stride=stride, depthwise=depthwise, bias=bias_at)
             program.post(MXU)
             if postprocess:
                 program.wait(VPU, MXU, sequence)

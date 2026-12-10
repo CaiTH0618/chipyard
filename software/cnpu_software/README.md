@@ -1,4 +1,4 @@
-# CNPUSoftware 1.0
+# CNPU 软件
 
 本目录用于开发面向 `VCU128QuadCNPUSharedSPMConfig` 的 CNPU 推理软件。
 
@@ -6,7 +6,7 @@
 | --- | --- |
 | `offline/` | 模型导入、共用算子、编译打包、校验和性能分析。 |
 | `online/` | `rocket/` 为 Rocket 上的运行时、调度和设备驱动；`host/` 为 Host 侧打包、提交、参考实现与结果回收。 |
-| `tests/` | 新框架的离线测试、板级用例、固定样本 ID 和负载定义。 |
+| `tests/` | 离线测试、运行时用例、固定样本 ID 和负载定义。 |
 
 CNPU 的 ISA 和 MMIO 头文件在 [`generators/cnpu`](../../generators/cnpu)，实验 ELF 通过 [`software/cfos`](../cfos) 的 SDK 构建和运行。板级流程见 [Chipyard 到 VCU128 FPGA](../../CHIPYARD_TO_FPGA.md)。
 
@@ -20,15 +20,17 @@ make -C software/cnpu_software prepare
 make -C software/cnpu_software check
 ```
 
-`prepare` 检查四个 SimpleNNs 导出目录中的 `manifest.json` 是否可读，并创建本地的 `models/` 和 `runs/` 产物目录。数据默认来自 `~/proj/SimpleNNs/for_npu`，可通过 `CNPU_DATA_ROOT=/path/to/for_npu` 覆盖。`BUILD_DIR` 可覆盖默认的 `build/cnpu_software/`。
+`prepare` 检查 PointNet 和 MobileNetV2 的 SimpleNNs 导出目录中的 `manifest.json` 是否可读，并创建本地的 `models/` 和 `runs/` 产物目录。数据默认来自 `~/proj/SimpleNNs/for_npu`，可通过 `CNPU_DATA_ROOT=/path/to/for_npu` 覆盖。`BUILD_DIR` 可覆盖默认的 `build/cnpu_software/`。
 
-`check` 运行 Quad PointNet 和 MobileNetV2 用例以及现有共用算子、ResNet50 和 ViT-B/16 的 Python 离线回归。这些回归可以在没有板卡的机器上运行。完整程序包检查需要相应的旧版 v2 程序包，可以通过 `CNPU_TEST_BUNDLES` 指定包含各模型目录的根路径。缺少程序包时，测试会报告对应检查被跳过。
+`check` 运行当前编译器、算子、SharedSPM 租约和 Rocket 调度回归。完整模型验收使用 `compile` 新编生成物，再用 `check-model` 校验。
 
 ## 产物约定
 
 生成的模型包放在 `build/cnpu_software/models/<model>/`，其 `bundle.json` 记录源导出、编译目标和执行变体。实验 ELF 和调度性能表放在 `build/cnpu_software/`。每次板测的 `run.json`、结果和按需采集的 trace 放在 `build/cnpu_software/runs/<run-id>/`。
 
-旧版模型编译器和板端执行器继续通过各自的 `tests/vcu128_cnpu_*` 目录使用。
+`make compile` 按源码依赖刷新 `target.json`。当前模型包需要匹配该目标和 SRAM 限额；旧包须从原模型导出重编。此前的 MLP、ResNet50、ViT-B/16 及旧板端测试入口已退役，可在 Chipyard 提交 `09d7ffde` 和 CNPU 子模块提交 `2fe9b99` 查到。SimpleNNs 导出清单的格式号独立校验。
+
+指令编码、镜像头常量和上下文寄存器位于 [`cnpu-contract.properties`](../../generators/cnpu/src/main/resources/cnpu-contract.properties)。RTL 与 Python 读取同一份定义，C 头文件和 Host/Rocket 消息布局在打包时生成。改变接口编码或语义时，同步更新共享定义；内部实现优化不需要改指纹。Host 在调用 CFOS 前校验 ELF 与打包计划，Rocket 在写入 CNPU `START` 前校验硬件指纹。
 
 ## PointNet 离线编译
 
@@ -40,7 +42,7 @@ make -C software/cnpu_software compile MODEL=pointnet
 make -C software/cnpu_software check-model MODEL=pointnet SAMPLES="0 1234 2467"
 ```
 
-`target` 从 Scala Quad Config 导出 `target.json`。首次编译时若缺少该文件，`compile` 会自动导出。Quad Config 或目标描述字段更新后重新运行 `target`。
+`target` 从 Scala Quad Config 导出 `target.json`。缺少该文件或依赖的源码更新时，`compile`、`check-model` 和 `online-pack` 都会自动重新导出。
 
 `compile` 读取现有两 T-Net FP16 导出，将 22 个内部 stage 编成四个执行段，每段覆盖 1–4 核与 0–4 MiB SharedSPM。
 
@@ -85,7 +87,7 @@ SRAM 配置及其摘要。软件限制适用于通过该编译/打包流程提�
 
 ## 多核与 SharedSPM 模型包
 
-默认模型包格式版本 5，程序镜像使用 CNPU ISA v2。`bundle.json` 的执行段声明一份 HBM 输入输出契约，按可用核数和 `shared_spm_lease_bytes` 找到变体。每个逻辑核角色记录绑定实例 ID。长段记录内部 stage、段末活跃张量和各变体的 SRAM 常驻张量。`images` 索引 `programs.bin` 中按字节去重的模板，`bindings` 关联模板和分组重定位索引。权重存于 `weights.bin`。需要不同地址补丁的逻辑核可复用同一模板，各自使用一个已装载实例。
+当前使用单一模型包和程序镜像格式。`bundle.json` 的执行段声明一份 HBM 输入输出契约，按可用核数和 `shared_spm_lease_bytes` 找到变体。每个逻辑核角色记录绑定实例 ID。长段记录内部 stage、段末活跃张量和各变体的 SRAM 常驻张量。`images` 索引 `programs.bin` 中按字节去重的模板，`bindings` 关联模板和分组重定位索引。权重存于 `weights.bin`。需要不同地址补丁的逻辑核可复用同一模板，各自使用一个已装载实例。
 
 `relocations.bin` 每条记录 16 B，小端 `<IHHQ`，字段依次为镜像内字节偏移、符号 ID、保留字段（0）和原始无符号加数。索引按生命周期和符号记录各组的字节偏移与条数。
 
@@ -95,7 +97,7 @@ SRAM 配置及其摘要。软件限制适用于通过该编译/打包流程提�
 | 请求期 | 1 `INPUT`、3 `OUTPUT` | u64 HBM 地址 |
 | 运行期 | 4 `SHARED_BUS`、5 `SHARED_LOCAL`、6 `EVENT` | u64 总线地址、u32 SRAM 偏移、u16 Event ID |
 
-每次写入为 `符号绑定值 + 记录加数`。动态绑定值依次为租约基址、租约相对整块 SharedSPM 的偏移、镜像的事件编号基值（MMIO v4 为 0）。绑定器只扫描变化的符号组，在已装载镜像上原地写入。镜像提交后到对应上下文 ACK 之前保持只读。同时在途的不同绑定使用独立实例。EVENT 字段可能位于非自然对齐的字节偏移，板端应逐字节写入或修改对齐指令字的相应位。
+每次写入为 `符号绑定值 + 记录加数`。动态绑定值依次为租约基址、租约相对整块 SharedSPM 的偏移、镜像的事件编号基值（上下文运行时为 0）。绑定器只扫描变化的符号组，在已装载镜像上原地写入。镜像提交后到对应上下文 ACK 之前保持只读。同时在途的不同绑定使用独立实例。EVENT 字段可能位于非自然对齐的字节偏移，板端应逐字节写入或修改对齐指令字的相应位。
 
 `SEGMENT_LAYOUT=resident` 是默认四段方案，按张量生命周期将可放下的段内激活分配到 SharedSPM。核 DMA 直接写入和读取这些激活。各 stage 间用本地及全局事件确保上一 stage 的访问完成后再复用地址。段间活跃张量和数值检查点使用 HBM。即使在 0 MiB 下，长段也会为跨核依赖预留事件。
 
@@ -107,9 +109,9 @@ SRAM 配置及其摘要。软件限制适用于通过该编译/打包流程提�
 
 ```sh
 make -C software/cnpu_software compile MODEL=pointnet
-make -C software/cnpu_software check-model MODEL=pointnet CORE_COUNTS="1 2 3 4" SHARED_SPM_MIB="0 1 2 3 4"
+make -C software/cnpu_software check-model MODEL=pointnet CORE_COUNTS="1 2 3 4" SHARED_SPM_MIB="0 0.25 0.5 0.75 1"
 make -C software/cnpu_software check-model MODEL=mobilenet_v2 \
-  RESOURCE_SEQUENCE="0xb:2:0x30010020:3 0x4:1:0x30180020:12 0xf:3:0x30020020:20" SEED=42
+  RESOURCE_SEQUENCE="0xb:0.5:0x30010020:3 0x4:0.25:0x30080020:12 0xf:0.75:0x30020020:20" SEED=42
 make -C software/cnpu_software check
 ```
 
@@ -118,14 +120,14 @@ make -C software/cnpu_software check
 ```sh
 cd software/cnpu_software
 python3 -B -m offline.analyze ../../build/cnpu_software/models/pointnet \
-  --resources 1:0 4:0 4:0.25 4:0.5 4:0.75 4:1 --segments amax feature_transform_fc3
+  --target ../../build/cnpu_software/target.json --resources 1:0 4:0 4:0.25 4:0.5 4:0.75 4:1 --segments amax feature_transform_fc3
 python3 -B -m offline.analyze ../../build/cnpu_software/models/mobilenet_v2 \
-  --resources 1:0 4:0 4:0.25 4:0.5 4:0.75 4:1 --segments features_2_conv_1_2 adaptive_avg_pool2d classifier_1
+  --target ../../build/cnpu_software/target.json --resources 1:0 4:0 4:0.25 4:0.5 4:0.75 4:1 --segments features_2_conv_1_2 adaptive_avg_pool2d classifier_1
 ```
 
 分析器从绑定后的指令镜像统计 HBM 和 SharedSPM 读写字节、DMA 描述符、程序字节和全局同步指令。关键路径按指令权重和实际等待依赖计算。DMA 的权重是固定开销加行数和传输 beat 数，MXU 的权重按 K 块数估计，VPU 的权重按向量字节数估计。该估算假定不同执行流可并行，只计段内依赖。整模型累加各段关键路径，实板上的 HBM 争用、bank 冲突、取指和提交开销需实测。
 
-## Phase 2 算子优化
+## 算子实现
 
 静态 MatMul 的权重按 8 个输出通道成组，每组内部以 K 为主序。四个连续 K 元素和八个输出通道共用一个对齐的 64 B B 端读拍。编译仍保留真实 K、原 FP32 累加顺序和 FP16 舍入。动态 `bmm` 继续使用原布局。
 
@@ -133,7 +135,7 @@ MobileNetV2 的 3×3 卷积用滚动行槽装载有效像素，展开与 depthwi
 
 `offline.analyze` 另外统计 `zero_dma_bytes` 和 `zero_dma_descriptors`。这两个字段识别从 `weights.bin` 读取内容全为零的描述符，统计值为 DMA 请求有效载荷。
 
-## Quad 实板运行
+## Quad 实验
 
 在 Chipyard 环境中，从仓库根目录构建 CFOS 实验 ELF。两个模型包默认从 `build/cnpu_software/models/` 读取。
 
@@ -143,7 +145,7 @@ make -C software/cnpu_software online-app ONLINE_SAMPLES="0 0"
 
 `ONLINE_SAMPLES` 依次为 PointNet 和 MobileNetV2 的样本 ID。`ONLINE_CASES="pair_2_2"` 可选取场景，Host 会同时加入配额匹配的独跑场景。`ONLINE_WARMUP_ITERS` 和 `ONLINE_MIN_ITERS` 默认分别为 1 和 10，对应 `pack --warmup-iters` 和 `pack --min-iters`。含资源切换的测量至少需要 2 轮。默认实验覆盖 HBM 直搬、整池独跑、均分与非对称分区、预设中途换配额，以及各并行配置对应的独跑基线。
 
-板上已有支持 MMIO v4 的 Quad bitstream 时，先按 [Chipyard 到 VCU128 FPGA](../../CHIPYARD_TO_FPGA.md#用-cfos-跑实验) 检查 CFOS 状态。若状态为 `READY`，直接复用当前会话。若尚未启动，先 boot CFOS。在 Chipyard 环境中进入 `software/cnpu_software` 提交实验。`run --timeout` 默认等待 3,600 秒。
+板上已有与 `target.json` 指纹匹配的 Quad bitstream 时，先按 [Chipyard 到 VCU128 FPGA](../../CHIPYARD_TO_FPGA.md#用-cfos-跑实验) 检查 CFOS 状态。若状态为 `READY`，直接复用当前会话。若尚未启动，先 boot CFOS。在 Chipyard 环境中进入 `software/cnpu_software` 提交实验。`run --timeout` 默认等待 3,600 秒。
 
 ```sh
 python3 -B -m online.host run --dry-run
@@ -157,3 +159,29 @@ Host 核对模型包摘要，生成紧凑的模型资源变体表。Rocket 独�
 结果保存在 `build/cnpu_software/runs/<run-id>/`。 `plan.json` 记录场景配置，`result.bin` 保存每场景定长报告和各模型最近完整输出，`cfos.log` 保存提交日志，`run.json` 汇总测量和数值验收。周期使用 Rocket `rdcycle`。稳态单轮周期由首末完整推理的完成时间差除以间隔轮数得到。双模型 Weighted Speedup 是两模型各自的独跑单轮周期与并行运行单轮周期之比的和。切换场景按阶段使用各自配额匹配的独跑基线。
 
 设备周期跨上下文相加，可大于窗口墙钟周期。租约提交周期单独统计。
+
+## MXU 与 Quad RTL 回归
+
+当前 MXU 接受 `MXU_CFG` 和 `MXU_RUN`，支持 MatMul、3×3 卷积与 depthwise。扩张卷积融合将激活后的片内 halo 直接交给 depthwise；连续像素的 ReLU6 合并为更宽的 VPU 操作，并保留原来的 FP16 舍入点。分析器的 `mxu_run_macs` 不计硬件屏蔽的尾部，包含软件显式补齐的元素。
+
+```sh
+MAKEFLAGS='VK_PCH_I_FAST= VK_PCH_I_SLOW=' make -C sims/verilator launch-sbt SBT_COMMAND='cnpu/test'
+make -C tests/vcu128_cnpu_mxu_run check
+```
+
+Quad smoke 通过 AXI 同时提交两个上下文，检查事件依赖、输出、填充值与两次 ACK。
+
+### MobileNetV2 长段回放
+
+```sh
+run="$PWD/build/cnpu_software/current-contract"
+make -C software/cnpu_software compile MODEL=mobilenet_v2 BUILD_DIR="$run"
+make -C tests/vcu128_cnpu_mxu_run segment BUILD="$run" SEED=42 \
+  BUNDLE="$run/models/mobilenet_v2" REPLAY_LOG="$run/segment-seed42.log"
+```
+
+回放使用样本 0、四核、每核 128 KiB 私有 Scratchpad 软件预算、512 KiB SharedSPM 租约和 Quad AXI SRAM。计时从 START 写地址握手到首次 DONE 读响应。段后逐字节验证 `features_2_conv_2` 的全部 75,264 个 FP16 输出，并确认 ACK 返回 IDLE。硬件指纹在 START 前通过 AXI 核对。
+
+既有固定种子对照结果记录在 `build/cnpu_software/mxu_run_v2/segment-summary-seed42.json`。此前的矩阵 `MXU_RUN` 路径融合为 3,584,151 周期；首次合入空间 MXU 后为 2,112,494 周期；合并 ReLU6 后为 1,322,749 周期；同一 MXU 的未融合包为 1,911,161 周期。当前代码仍可用 `FUSION=off` 生成未融合包，需用另一个 `BUILD_DIR` 保存。
+
+接口收敛后，同条件下完整回放为 1,336,378 周期，比此前的融合基线多 13,629 周期（约 1.03%）。输出逐字节相同，ACK 通过。六组 MatMul 微基准的周期未变。

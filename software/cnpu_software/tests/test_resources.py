@@ -1,15 +1,65 @@
+from dataclasses import asdict, replace
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 from cnpu_fixtures import quad
 from offline.backend.audit import private_end
 from offline.backend.binder import Lease
-from offline.backend.program import LD, MXU, VPU, WORK, Program
+from offline.backend.program import LD, WORK, Program
 from offline.backend.resources import KIB, MIB, Limits, mib_bytes
+from offline.backend.target import Target
+from offline.bundle import BUNDLE_KIND, PAYLOADS, load_bundle
 from offline.check import choose_variant, parse_resources
 from online.host.runner import default_cases
 
 
 class SoftwareSRAM(unittest.TestCase):
+    def test_package_requires_current_target_and_resource_profile(self):
+        target = quad()
+        other = replace(target, hbm_bytes=target.hbm_bytes // 2)
+        other = replace(other, contract_tag=other.fingerprint())
+        with TemporaryDirectory() as path:
+            package = Path(path)
+            manifest = package / "bundle.json"
+            bundle = {"format_version": 5, "program_format_version": 2}
+            manifest.write_text(json.dumps(bundle))
+            with self.assertRaisesRegex(ValueError, "incompatible CNPU model package"):
+                load_bundle(package, expected_target=target)
+
+            limits = Limits()
+            image, _ = Program(target).seal()
+            payloads = {name: bytes(image) if name == "programs.bin" else b"" for name in PAYLOADS}
+            bundle = {"kind": BUNDLE_KIND, "target": asdict(target), "resources": limits.record(),
+                      "resources_sha256": limits.digest(),
+                      "images": [{"offset": 0, "bytes": len(image)}],
+                      "sha256": {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}}
+            manifest.write_text(json.dumps(bundle))
+            for name, data in payloads.items():
+                (package / name).write_bytes(data)
+            self.assertEqual(load_bundle(package, expected_target=target)[2:4], (target, limits))
+            with self.assertRaisesRegex(ValueError, "different CNPU hardware"):
+                load_bundle(package, expected_target=other)
+            with self.assertRaisesRegex(ValueError, "hardware fingerprint"):
+                Target.from_record({**bundle["target"], "spad_bytes": 128 * KIB})
+
+            image[4] = 2
+            (package / "programs.bin").write_bytes(image)
+            bundle["sha256"]["programs.bin"] = hashlib.sha256(image).hexdigest()
+            manifest.write_text(json.dumps(bundle))
+            with self.assertRaisesRegex(ValueError, "incompatible CNPU program header"):
+                load_bundle(package, expected_target=target)
+
+            (package / "weights.bin").write_bytes(b"stale")
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                load_bundle(package, expected_target=target)
+            del bundle["resources"]
+            manifest.write_text(json.dumps(bundle))
+            with self.assertRaisesRegex(ValueError, "missing its SRAM profile"):
+                load_bundle(package, expected_target=target)
+
     def test_default_profile_and_pool_prefix(self):
         physical = quad()
         limits = Limits()
@@ -52,20 +102,18 @@ class SoftwareSRAM(unittest.TestCase):
         limit = Limits().effective_target(physical)
         cap = limit.spad_bytes
         p = Program(physical)
-        p.mxu_strides(32, 2, b_k=16)
-        p.emit(MXU, 0x40, (cap - 128) | (64 << 20) | (4 << 40))
+        fields = dict(rows=4, cols=8, a_pitch=32, b_n=2, b_k=16, c_pitch=16)
+        p.mxu_run(cap - 128, 64, 512, k=4, **fields)
         self.assertEqual(private_end(p.seal()[0], limit), cap)
-        p.emit(MXU, 0x40, (cap - 126) | (64 << 20) | (32 << 40))
-        with self.assertRaisesRegex(ValueError, "beyond software limit"):
+        p.mxu_run(cap - 126, 64, 1024, k=32, **fields)
+        with self.assertRaisesRegex(ValueError, "Scratchpad range"):
             private_end(p.seal()[0], limit)
 
-    def test_fractional_selection_and_legacy_manifest(self):
+    def test_fractional_selection(self):
         capacity = mib_bytes("0.75")
         self.assertEqual(parse_resources("0xb:0.75:0x30000020")[1], capacity)
-        for variant, size in (({"shared_spm_lease_bytes": [capacity]}, capacity),
-                              ({"shared_spm_mib": [1]}, MIB)):
-            variant["core_count"] = 2
-            segment = {"variants": [variant]}
-            self.assertIs(choose_variant(segment, 2, size), variant)
-            with self.assertRaisesRegex(ValueError, "no variant"):
-                choose_variant(segment, 2, 2 * MIB)
+        variant = {"core_count": 2, "shared_spm_lease_bytes": [capacity]}
+        segment = {"variants": [variant]}
+        self.assertIs(choose_variant(segment, 2, capacity), variant)
+        with self.assertRaisesRegex(ValueError, "no variant"):
+            choose_variant(segment, 2, 2 * MIB)

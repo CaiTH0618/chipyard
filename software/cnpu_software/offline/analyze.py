@@ -1,13 +1,15 @@
 """Count bound traffic and compute a contention-free weighted instruction critical path."""
 import argparse
 from collections import Counter
-import json
 from pathlib import Path
 
 from .backend.binder import Lease
-from .backend.program import LD, MXU, SHARED_BUS, ST, VPU, WEIGHTS
-from .backend.resources import Limits, MIB, mib_bytes
-from .backend.target import Target
+from .backend.contract import VALUES
+from .backend.mxu_run import decode_run, write_config
+from .backend.program import DMA_COPY_1D, DMA_COPY_2D, LD, MXU, SHARED_BUS, ST, VPU, WEIGHTS
+from .backend.resources import MIB, mib_bytes
+from .backend.target import Target, align
+from .bundle import load_bundle
 from .check import bind_variant, choose_variant, load_bindings
 from .sim.interpreter import Interpreter
 
@@ -18,6 +20,7 @@ def measure(target, programs, sizes, *, weights=None):
     pcs = dict.fromkeys(flow_map, 0)
     time = dict.fromkeys(flow_map, 0)
     published = {}
+    configs = {flow: [0] * (VALUES["MXU_CFG_LAST"] + 1) for flow in flow_map if flow[1] == MXU}
     result = Counter(program_bytes=sum(sizes),
                      dma_descriptors=sum(len(program.copies) for program in programs.values()))
     dma_beat = target.dma_beat
@@ -32,18 +35,18 @@ def measure(target, programs, sizes, *, weights=None):
                 continue
             opcode, payload = instructions[pc]
             duration = 1
-            if opcode in (0x10, 0x11):
+            if opcode in (VALUES["WAIT"], VALUES["WAIT_SHARED"]):
                 count = payload >> 24
-                key = (member, payload & 65535, payload >> 16 & 255) if opcode == 0x10 else (payload & 65535,)
+                key = (member, payload & 65535, payload >> 16 & 255) if opcode == VALUES["WAIT"] else (payload & 65535,)
                 releases = published.get(key, ())
                 if count > len(releases):
                     continue
                 if count:
                     time[flow] = max(time[flow], releases[count - 1])
-            elif opcode in (0x18, 0x19):
-                key = (member, stream, payload) if opcode == 0x18 else (payload,)
+            elif opcode in (VALUES["POST"], VALUES["POST_SHARED"]):
+                key = (member, stream, payload) if opcode == VALUES["POST"] else (payload,)
                 published.setdefault(key, []).append(time[flow] + duration)
-            elif opcode in (0x20, 0x21):
+            elif opcode in (DMA_COPY_1D, DMA_COPY_2D):
                 program = programs[member]
                 region, bus, _, size, rows, _, pitch = program.copies[stream, opcode, payload]
                 transferred = size * rows
@@ -59,15 +62,25 @@ def measure(target, programs, sizes, *, weights=None):
                     result["shared_read" if shared_read else "shared_write"] += transferred
                 duration = 4 + rows + transferred // dma_beat
             elif stream == MXU:
-                if opcode == 0x40:
-                    k, block = payload >> 40, target.mxu_shape[2]
-                    duration = (k + block - 1) // block + 2
-                elif opcode in (0x30, 0x50):
-                    duration = target.mxu_shape[0]
+                m, n, block = target.mxu_shape
+                if opcode == VALUES["MXU_CFG"]:
+                    write_config(configs[flow], payload & 255, payload >> 8)
+                    result["mxu_cfg"] += 1
+                elif opcode == VALUES["MXU_RUN"]:
+                    run = decode_run(target, configs[flow], payload)
+                    result["mxu_run"] += 1
+                    taps = 9 if run.geometry else 1
+                    result["mxu_run_macs"] += run.rows * run.cols * run.k * taps
+                    tiles = align(run.rows, m) // m * (align(run.cols, n) // n)
+                    steps = tiles * (align(run.k, block) // block) * taps
+                    kind = ("matmul", "conv", "depthwise")[run.geometry]
+                    result[f"mxu_{kind}_runs"] += 1
+                    result[f"mxu_{kind}_steps"] += steps
+                    duration = steps + 2
             elif stream == VPU:
                 length, wide = payload >> 6 & 65535, payload >> 22 & 1
                 duration = 1 + (length * (4 if wide else 2) + 31) // 32
-            if opcode in (0x11, 0x19):
+            if opcode in (VALUES["WAIT_SHARED"], VALUES["POST_SHARED"]):
                 result["global_sync"] += 1
             time[flow] += duration
             pcs[flow] += 1
@@ -79,23 +92,26 @@ def measure(target, programs, sizes, *, weights=None):
 
 
 COLUMNS = ("hbm_read", "hbm_write", "shared_read", "shared_write", "dma_descriptors",
-           "program_bytes", "global_sync", "critical_path", "zero_dma_bytes", "zero_dma_descriptors")
+           "program_bytes", "global_sync", "critical_path", "zero_dma_bytes", "zero_dma_descriptors",
+           "mxu_cfg", "mxu_run", "mxu_run_macs",
+           "mxu_matmul_runs", "mxu_conv_runs", "mxu_depthwise_runs",
+           "mxu_matmul_steps", "mxu_conv_steps", "mxu_depthwise_steps")
 
 
-def analyze(package, configs, names, spatial):
-    bundle = json.loads((package / "bundle.json").read_text())
-    target = Limits.from_bundle(bundle).effective_target(Target.from_record(bundle["target"]))
+def analyze(loaded, configs, names, spatial):
+    bundle, payloads, physical, limits, _ = loaded
+    target = limits.effective_target(physical)
     tensors = bundle["tensors"]
 
     def size(name):
         tensor = tensors[bundle[name]]
         return tensor["rows"] * tensor["pitch"]
 
-    weights = (package / "weights.bin").read_bytes()
+    weights = payloads["weights.bin"]
     machine = Interpreter(target, (weights, bytes(size("input")),
                                    bytearray(bundle["work_bytes"]), bytearray(size("output"))))
-    bindings = load_bindings(machine, (package / "programs.bin").read_bytes(),
-                             (package / "relocations.bin").read_bytes(), bundle["images"], bundle["bindings"])
+    bindings = load_bindings(machine, payloads["programs.bin"], payloads["relocations.bin"],
+                             bundle["images"], bundle["bindings"])
     for cores, capacity in configs:
         total = Counter()
         for segment in bundle["segments"]:
@@ -119,15 +135,17 @@ def analyze(package, configs, names, spatial):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
+    parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--resources", nargs="+", default=None)
     parser.add_argument("--segments", nargs="*", default=[])
     parser.add_argument("--spatial-reduction", action="store_true")
     args = parser.parse_args()
-    limits = Limits.from_bundle(json.loads((args.package / "bundle.json").read_text()))
+    loaded = load_bundle(args.package, expected_target=Target.load(args.target))
+    limits = loaded[3]
     configs = ([(int(core), mib_bytes(size)) for core, size in (case.split(":") for case in args.resources)]
                if args.resources else [(1, 0), (4, 0), (4, max(limits.shared_spm_lease_sizes_bytes))])
     print("cores\tMiB\tsegment\t" + "\t".join(COLUMNS), flush=True)
-    for cores, mib, segment, counts in analyze(args.package, configs, args.segments, args.spatial_reduction):
+    for cores, mib, segment, counts in analyze(loaded, configs, args.segments, args.spatial_reduction):
         print(cores, f"{mib:g}", segment, *(counts[name] for name in COLUMNS), sep="\t", flush=True)
 
 

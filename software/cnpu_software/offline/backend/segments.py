@@ -2,7 +2,8 @@
 from collections import Counter
 from dataclasses import replace
 
-from .program import ST, SHARED_BUS, WORK, Program
+from .contract import VALUES
+from .program import DMA_COPY_1D, DMA_COPY_2D, ST, SHARED_BUS, WORK, Program
 
 CUTS = {
     "pointnet": ("bmm", "bmm_1", "amax_2"),
@@ -51,12 +52,12 @@ def append_kernel(destination, source, posts):
     for stream, words in enumerate(source.streams):
         for word in words:
             opcode, payload = word & 255, word >> 8
-            if opcode == 0x10:
+            if opcode == VALUES["WAIT"]:
                 key = (payload & 65535, (payload >> 16) & 255)
                 payload += posts[key] << 24
-            elif opcode == 0x18:
+            elif opcode == VALUES["POST"]:
                 emitted[stream, payload] += 1
-            elif opcode in (0x20, 0x21):
+            elif opcode in (DMA_COPY_1D, DMA_COPY_2D):
                 payload += descriptor_base
             destination.emit(stream, opcode, payload)
     posts.update(emitted)

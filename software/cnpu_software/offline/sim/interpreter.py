@@ -5,9 +5,28 @@ import struct
 
 import numpy as np
 
+from ..backend.mxu_run import decode_run, write_config
 from ..backend.audit import private_end
-from ..backend.program import SHARED_BUS
+from ..backend.contract import VALUES
+from ..backend.program import DMA_COPY_1D, DMA_COPY_2D, ENTRY, SHARED_BUS, read_header
 from .sync_checker import GroupSync, SHARED_MEMBER
+
+
+def accumulate_products(a, b, initial):
+    """Reduce adjacent products like the four-lane RTL tree."""
+    k = a.shape[1]
+    products = a.astype(np.float32)[:, None, :] * b.astype(np.float32)[None, :, :]
+    complete = k // 4 * 4
+    sums = products[..., :complete:4] + products[..., 1:complete:4]
+    sums += products[..., 2:complete:4] + products[..., 3:complete:4]
+    if complete < k:
+        tail = products[..., complete]
+        if k - complete >= 2:
+            tail = tail + products[..., complete + 1]
+        if k - complete == 3:
+            tail = tail + products[..., complete + 2]
+        sums = np.concatenate((sums, tail[..., None]), axis=2)
+    return np.add.accumulate(np.concatenate((initial[..., None], sums), axis=2), axis=2)[..., -1]
 
 
 @dataclass
@@ -16,7 +35,6 @@ class Decoded:
     copies: dict
     offsets: list
     shared: bool
-
 
 
 class Interpreter:
@@ -36,9 +54,8 @@ class Interpreter:
             raise ValueError("simulated regions exceed the HBM window")
 
     def decode(self, image, address_sites, *, lease=None, shared=False, local_sites=(), event_sites=(), event_range=None):
-        magic, version, count, directory, reserved = struct.unpack_from("<4sHHII", image)
-        if ((magic, version, directory, reserved) != (b"CNPU", 2, 16, 0)
-                or count not in ((1, 2) if shared else (4,))):
+        count, directory = read_header(image)
+        if count not in ((1, 2) if shared else (4,)):
             raise ValueError("invalid CNPU program header")
         if event_range is None:
             event_range = (0, self.target.global_events) if lease is not None else (0, 0)
@@ -50,9 +67,9 @@ class Interpreter:
         if lease is not None:
             lease.values(self.target, 0, 1)
         streams, offsets, directory_ids = [[] for _ in range(4)], [0] * 4, []
-        code_end = 16 + count * 16
+        code_end = directory + count * ENTRY.size
         for entry in range(count):
-            kind, instance, start, size, reserved = struct.unpack_from("<HHIII", image, 16 + 16 * entry)
+            kind, instance, start, size, reserved = ENTRY.unpack_from(image, directory + ENTRY.size * entry)
             allowed = (1, 4) if shared else (entry + 1,)
             if (kind not in allowed or kind - 1 in directory_ids or instance or reserved or start != code_end
                     or not size or size % 8 or start + size > len(image)):
@@ -65,33 +82,35 @@ class Interpreter:
         beat = self.target.shared_spm_beat if shared else self.target.dma_beat
         copies, descriptor_sizes = {}, {}
         event_references = set()
-        legal = ({0x20, 0x21}, {0x30, 0x40, 0x41, 0x50}, {0x60, 0x61, 0x62, 0x63, 0x68, 0x6A, 0x6B, 0x6C}, {0x20, 0x21})
+        dma = {DMA_COPY_1D, DMA_COPY_2D}
+        vector = {VALUES[name] for name in ("VLD", "VST", "VFILL", "VCVT", "VADD", "VMUL", "VMIN", "VMAX")}
+        legal = (dma, {VALUES["MXU_CFG"], VALUES["MXU_RUN"]}, vector, dma)
         for stream, instructions in enumerate(streams):
             for index, (opcode, payload) in enumerate(instructions):
-                if opcode == 0x10:
+                if opcode == VALUES["WAIT"]:
                     producer = payload & 0xffff
                     if producer >= count or (payload >> 16) & 255 >= 8:
                         raise ValueError("invalid WAIT counter")
                     instructions[index] = opcode, (payload & ~0xffff) | directory_ids[producer]
-                elif opcode == 0x18:
+                elif opcode == VALUES["POST"]:
                     if payload >= 8:
                         raise ValueError("invalid POST counter")
-                elif opcode in (0x11, 0x19):
+                elif opcode in (VALUES["WAIT_SHARED"], VALUES["POST_SHARED"]):
                     event_references.add(offsets[stream] + index * 8 + 1)
                     if (not event_base <= (payload & 0xffff) < event_base + event_count
-                            or (payload >> 16 & 255) or opcode == 0x19 and payload >> 16):
+                            or (payload >> 16 & 255) or opcode == VALUES["POST_SHARED"] and payload >> 16):
                         raise ValueError("invalid global event")
                 elif opcode not in legal[stream]:
                     raise ValueError(f"unsupported opcode {opcode:#x} for stream {stream}")
-                elif opcode in (0x20, 0x21):
-                    end = payload + (24 if opcode == 0x21 else 16)
+                elif opcode in (DMA_COPY_1D, DMA_COPY_2D):
+                    end = payload + (24 if opcode == DMA_COPY_2D else 16)
                     if payload not in address_sites or end > len(image):
                         raise ValueError("invalid DMA descriptor")
                     descriptor_sizes[payload] = end
                     address, local, size = struct.unpack_from("<QII", image, payload)
                     region = address_sites[payload]
                     rows, local_pitch, bus_pitch = 1, 0, 0
-                    if opcode == 0x21:
+                    if opcode == DMA_COPY_2D:
                         rows, local_stride, bus_stride = struct.unpack_from("<HHI", image, payload + 16)
                         local_pitch, bus_pitch = local_stride * beat, bus_stride * beat
                     if (not rows or not size or any(x % beat for x in (address, local, size))
@@ -158,7 +177,7 @@ class Interpreter:
             streams, copies = decoded.streams, decoded.copies
             for stream in (0, 3):
                 for opcode, payload in streams[stream]:
-                    if opcode not in (0x20, 0x21):
+                    if opcode not in (DMA_COPY_1D, DMA_COPY_2D):
                         continue
                     region, bus, _, size, rows, _, pitch = copies[stream, opcode, payload]
                     if region == SHARED_BUS:
@@ -207,8 +226,8 @@ class Interpreter:
                 if instructions:
                     flows.append((member, stream))
                 for opcode, payload in instructions:
-                    shared_access |= opcode in (0x11, 0x19)
-                    if opcode == 0x19 and owners.setdefault(payload, (member, stream)) != (member, stream):
+                    shared_access |= opcode in (VALUES["WAIT_SHARED"], VALUES["POST_SHARED"])
+                    if opcode == VALUES["POST_SHARED"] and owners.setdefault(payload, (member, stream)) != (member, stream):
                         raise ValueError(f"global event {payload} has multiple producers")
         sync = GroupSync(flows, self.target.global_events, self.target.shared_spm_beat) if shared_access else None
         rng = random.Random(seed)
@@ -237,20 +256,17 @@ class Interpreter:
 
     def _run(self, decoded, member, sync, rng):
         streams, copies = decoded.streams, decoded.copies
-        m, n, block = self.target.mxu_shape
-        a_beat, b_beat, c_read_beat, c_write_beat = self.target.mxu_beats
+        m, n, _ = self.target.mxu_shape
         spad = None if decoded.shared else np.full(self.target.spad_bytes // 2, np.nan, dtype="<f2")
         raw = self.shared_spm if decoded.shared else memoryview(spad).cast("B")
         order = list(range(4))
         if sync is not None:
             rng.shuffle(order)
         dma_delays = {}
-        config = [0] * 5
-        accum = None
+        config = [0] * (VALUES["MXU_CFG_LAST"] + 1)
         regs = {}
         pcs = [0] * 4
         counters = [[0] * 8 for _ in streams]
-        ai, bi = np.arange(m)[:, None], np.arange(n)[:, None]
 
         def span(base, length, beat, alignment):
             if base % alignment or ((base + length + beat - 1) // beat) * beat > len(raw):
@@ -274,7 +290,7 @@ class Interpreter:
                 opcode, payload = instructions[pc]
                 address = decoded.offsets[stream] + pc * 8
                 flow = member, stream
-                if opcode == 0x10:
+                if opcode == VALUES["WAIT"]:
                     producer, counter, target = payload & 0xffff, (payload >> 16) & 255, payload >> 24
                     current = counters[producer][counter]
                     if current < target:
@@ -282,16 +298,16 @@ class Interpreter:
                         continue
                     if sync is not None and target:
                         sync.wait(flow, sync.local[member, producer, counter][target - 1])
-                elif opcode == 0x18:
+                elif opcode == VALUES["POST"]:
                     counters[stream][payload] += 1
                     if sync is not None:
                         sync.publish(flow, sync.local.setdefault((member, stream, payload), []))
-                elif opcode in (0x11, 0x19):
+                elif opcode in (VALUES["WAIT_SHARED"], VALUES["POST_SHARED"]):
                     event = payload & 0xffff
                     if sync is None:
                         raise ValueError(f"event {event} at PC {address:#x} requires a group producer")
                     releases = sync.events[event]
-                    if opcode == 0x19:
+                    if opcode == VALUES["POST_SHARED"]:
                         if len(releases) == 0xffffffff:
                             raise ValueError("event counter overflow")
                         sync.publish(flow, releases)
@@ -302,7 +318,7 @@ class Interpreter:
                             continue
                         if target:
                             sync.wait(flow, releases[target - 1])
-                elif opcode in (0x20, 0x21):
+                elif opcode in (DMA_COPY_1D, DMA_COPY_2D):
                     region, bus, local, size, rows, ls, bs = copies[stream, opcode, payload]
                     if decoded.shared or region == SHARED_BUS:
                         if stream not in dma_delays:
@@ -326,47 +342,55 @@ class Interpreter:
                             raw[dest:dest + size] = memory[source:source + size]
                         else:
                             memory[source:source + size] = raw[dest:dest + size]
-                elif opcode == 0x41:
-                    index, value = payload & 255, payload >> 8
-                    if index >= 5 or (index == 0 and value != 1) or (index and value % 2) or value >= 1 << 32:
-                        raise ValueError("invalid MXU stride configuration")
-                    config[index] = value
-                elif opcode == 0x30:
-                    base = payload & 0xfffff
-                    if payload >> 20 != 1:
-                        raise ValueError("only broadcast MXU_LOAD_C is supported")
-                    span(base, n * 2, c_read_beat, c_read_beat)
-                    accum = np.tile(spad[base // 2:base // 2 + n].astype(np.float32), (m, 1))
-                elif opcode == 0x40:
-                    a, b, k = payload & 0xfffff, (payload >> 20) & 0xfffff, payload >> 40
-                    _, am, ak, bn, bk = config
-                    if not k or accum is None or config[0] != 1:
-                        raise ValueError("invalid MXU_EXEC state")
-                    span(a, (m - 1) * am + (k - 1) * ak + 2, a_beat, 2)
-                    span(b, (n - 1) * bn + (k - 1) * bk + 2, b_beat, 2)
-                    ki = np.arange(k)
-                    av = spad[a // 2 + ai * (am // 2) + ki * (ak // 2)].astype(np.float32)
-                    bv = spad[b // 2 + bi * (bn // 2) + ki * (bk // 2)].astype(np.float32)
-                    products = av[:, None, :] * bv[None, :, :]
-                    complete = k // block * block
-                    sums = products[..., :complete:4] + products[..., 1:complete:4]
-                    sums += products[..., 2:complete:4] + products[..., 3:complete:4]
-                    if complete < k:
-                        tail = products[..., complete]
-                        if k - complete >= 2:
-                            tail = tail + products[..., complete + 1]
-                        if k - complete == 3:
-                            tail = tail + products[..., complete + 2]
-                        sums = np.concatenate((sums, tail[..., None]), axis=2)
-                    accum = np.add.accumulate(np.concatenate((accum[..., None], sums), axis=2), axis=2)[..., -1]
-                elif opcode == 0x50:
-                    base, stride = payload & 0xfffff, payload >> 22
-                    if (payload >> 20) & 3 != 1 or stride < 2 * n or stride % 2 or accum is None:
-                        raise ValueError("invalid MXU_STORE_C")
-                    span(base, (m - 1) * stride + 2 * n, c_write_beat, 2)
-                    for row in range(m):
-                        start = (base + row * stride) // 2
-                        spad[start:start + n] = accum[row]
+                elif opcode == VALUES["MXU_CFG"]:
+                    write_config(config, payload & 255, payload >> 8)
+                elif opcode == VALUES["MXU_RUN"]:
+                    run = decode_run(self.target, config, payload)
+                    dtype = "<f4" if run.output_bytes == 4 else "<f2"
+                    # Form views per microblock even when zero strides make a large shape legal.
+                    for row in range(0, run.rows, m):
+                        rows = min(m, run.rows - row)
+                        if not run.geometry:
+                            av = np.ndarray((rows, run.k), dtype="<f2", buffer=raw,
+                                            offset=run.a + row * run.a_m, strides=(run.a_m, run.a_k))
+                        if run.initial_mode == 1:
+                            bias = spad[run.initial // 2:run.initial // 2 + run.cols]
+                            initial = np.broadcast_to(bias, (rows, run.cols)).astype(np.float32)
+                        elif run.initial_mode == 2:
+                            initial = np.ndarray((rows, run.cols), dtype="<f4", buffer=raw,
+                                                 offset=run.initial + row * run.initial_pitch,
+                                                 strides=(run.initial_pitch, 4))
+                        else:
+                            initial = np.zeros((rows, run.cols), dtype=np.float32)
+                        output = np.ndarray((rows, run.cols), dtype=dtype, buffer=raw,
+                                            offset=run.c + row * run.c_pitch,
+                                            strides=(run.c_pitch, run.output_bytes))
+                        for col in range(0, run.cols, n):
+                            cols = min(n, run.cols - col)
+                            columns = slice(col, col + cols)
+                            b_offset = run.b + (col // n * run.group_pitch if run.packed else col * run.b_n)
+                            b_strides = (2, 2 * n) if run.packed else (run.b_n, run.b_k)
+                            value = initial[:, columns]
+                            if not run.geometry:
+                                bv = np.ndarray((cols, run.k), dtype="<f2", buffer=raw,
+                                                offset=b_offset, strides=b_strides)
+                                value = accumulate_products(av, bv, value)
+                            else:
+                                for ky, base in enumerate(run.halo):
+                                    for kx in range(3):
+                                        tap = 3 * ky + kx
+                                        offset = base + row * run.a_m + kx * run.pixel_pitch
+                                        if run.geometry == 2:
+                                            a_lane = np.ndarray((rows, cols), "<f2", raw, offset + 2 * col,
+                                                                (run.a_m, 2))
+                                            b_lane = np.ndarray((cols,), "<f2", raw, b_offset + 16 * tap)
+                                            value = value + a_lane.astype(np.float32) * b_lane.astype(np.float32)
+                                        else:
+                                            a_tap = np.ndarray((rows, run.k), "<f2", raw, offset, (run.a_m, 2))
+                                            b_tap = np.ndarray((cols, run.k), "<f2", raw,
+                                                               b_offset + 16 * tap * run.k, (2, 16))
+                                            value = accumulate_products(a_tap, b_tap, value)
+                            output[:, columns] = value
                 else:
                     dst, vl, upper = payload & 63, (payload >> 6) & 0xffff, payload >> 24
                     fmt = (payload >> 22) & 3
@@ -375,20 +399,20 @@ class Interpreter:
                     if (fmt > 1 or dst >= self.target.vpu_regs
                             or not 0 < vl <= self.target.vpu_reg_bytes // value_bytes):
                         raise ValueError("invalid VPU operand")
-                    if opcode in (0x60, 0x61):
-                        beat = self.target.vpu_read_beat if opcode == 0x60 else self.target.vpu_write_beat
+                    if opcode in (VALUES["VLD"], VALUES["VST"]):
+                        beat = self.target.vpu_read_beat if opcode == VALUES["VLD"] else self.target.vpu_write_beat
                         span(upper, vl * value_bytes, beat, beat)
                         vector = np.frombuffer(raw, dtype=dtype, count=vl, offset=upper)
-                        if opcode == 0x60:
+                        if opcode == VALUES["VLD"]:
                             regs[dst] = vector.copy()
                         else:
                             vector[:] = read_reg(dst, vl, dtype)
-                    elif opcode == 0x62:
+                    elif opcode == VALUES["VFILL"]:
                         literal = upper.to_bytes(4, "little")
                         if fmt == 0 and upper >> 16:
                             raise ValueError("invalid FP16 literal")
                         regs[dst] = np.full(vl, np.frombuffer(literal, dtype=dtype, count=1)[0], dtype=dtype)
-                    elif opcode == 0x63:
+                    elif opcode == VALUES["VCVT"]:
                         lhs, src_fmt = upper & 63, upper >> 6
                         if src_fmt not in (0, 1) or src_fmt == fmt or dst == lhs:
                             raise ValueError("invalid VCVT operands")
@@ -403,14 +427,14 @@ class Interpreter:
                         left = read_reg(lhs, vl, half if widen_lhs else dtype).astype(dtype, copy=False)
                         right = dtype.type(0) if mode == 2 else read_reg(
                             rhs, 1 if mode == 1 else vl, half if widen_rhs else dtype).astype(dtype, copy=False)
-                        if opcode == 0x68:
+                        if opcode == VALUES["VADD"]:
                             value = left + right
-                        elif opcode == 0x6A:
+                        elif opcode == VALUES["VMUL"]:
                             value = left * right
                         else:
-                            value = (np.maximum if opcode == 0x6C else np.minimum)(left, right)
+                            value = (np.maximum if opcode == VALUES["VMAX"] else np.minimum)(left, right)
                             mixed_zeros = (left == 0) & (right == 0) & (np.signbit(left) != np.signbit(right))
-                            value[mixed_zeros] = 0.0 if opcode == 0x6C else -0.0
+                            value[mixed_zeros] = 0.0 if opcode == VALUES["VMAX"] else -0.0
                         regs[dst] = value
                 pcs[stream] += 1
                 advanced = True

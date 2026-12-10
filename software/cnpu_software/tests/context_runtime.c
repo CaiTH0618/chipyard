@@ -19,6 +19,7 @@ const struct segment segments[] = {
 };
 
 static uint64_t now, deadline[2];
+static uint64_t device_tag;
 static uint32_t regs[2][64], status[2], owned[2], offset[2], bytes[2];
 static unsigned donated, took, overlap_seen, peer_finished;
 static int fail_donor;
@@ -27,6 +28,10 @@ static uint64_t cycle(void) { return ++now; }
 static uint32_t read_reg(uintptr_t addr)
 {
     ++now;
+    if (addr == CNPU_CONTRACT_LO_OFFSET)
+        return (uint32_t)device_tag;
+    if (addr == CNPU_CONTRACT_HI_OFFSET)
+        return (uint32_t)(device_tag >> 32);
     if (addr == CNPU_CTX_TERMINAL_MASK_OFFSET) {
         uint32_t mask = 0;
         for (unsigned i = 0; i < 2; ++i) {
@@ -89,6 +94,14 @@ static void write_reg(uintptr_t addr, uint32_t value)
 
 int main(void)
 {
+    device_tag = 4;
+    assert(!matches_hardware(TARGET_MMIO_BASE));
+    device_tag = TARGET_CONTRACT_TAG ^ (UINT64_C(1) << 32);
+    assert(!matches_hardware(TARGET_MMIO_BASE));
+    device_tag = TARGET_CONTRACT_TAG;
+    assert(matches_hardware(TARGET_MMIO_BASE));
+    assert(!matches_hardware(TARGET_MMIO_BASE + 4));
+
     context_base = 0x5000;
     context_stride = 0x100;
     const struct scenario scenario = {

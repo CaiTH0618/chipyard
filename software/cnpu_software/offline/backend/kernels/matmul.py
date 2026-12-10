@@ -73,7 +73,6 @@ def emit(program, weights, src, dst, *, postprocess=None, weight=None, bias=None
     zero = weights(bytes(max(a_size, b_size, panel * 2)))
 
     b_n, b_k = (2, n * 2) if transform is None else (b_pitch, 2)
-    program.mxu_strides(a_pitch, b_n, b_k=b_k)
 
     sequence = 0
     for col in range(tile.col_start, tile.col_stop, panel):
@@ -101,9 +100,6 @@ def emit(program, weights, src, dst, *, postprocess=None, weight=None, bias=None
                     program.dma(LD, WEIGHTS, zero, b, b_size)
                     program.dma(LD, transform.region, transform.offset + col * b_pitch, b,
                                 align(valid * b_pitch, beat), stage=True)
-                    program.dma(LD, WEIGHTS, zero, bias_at, cols * 2)
-            if rows % m:
-                program.dma(LD, WEIGHTS, zero, a, align(rows, m) * a_pitch)
             program.dma(LD, src.region, src.offset + row * a_pitch, a, rows * a_pitch, resident=True)
             if residual is not None:
                 pitch = residual.pitch(target)
@@ -113,11 +109,10 @@ def emit(program, weights, src, dst, *, postprocess=None, weight=None, bias=None
             sequence += 1
             program.wait(MXU, LD, sequence)
             program.wait(MXU, ST, max(0, sequence - 2))
-            for i in range(0, rows, m):
-                for j in range(0, cols, n):
-                    program.emit(MXU, 0x30, (bias_at + 2 * j) | 1 << 20)
-                    program.emit(MXU, 0x40, (a + i * a_pitch) | (b + j * b_pitch) << 20 | k << 40)
-                    program.emit(MXU, 0x50, (output + 2 * (i * cols + j)) | 1 << 20 | (cols * 2) << 22)
+            program.mxu_run(a, b, output, rows=rows, cols=cols, k=k,
+                            a_pitch=a_pitch, b_n=b_n, b_k=b_k, c_pitch=cols * 2,
+                            group_pitch=n * k_padded * 2 if transform is None else 0,
+                            initial=bias_at, initial_mode=1 if transform is None else 0)
             program.post(MXU)
             last = row + rows == row_stop
             if postprocess:

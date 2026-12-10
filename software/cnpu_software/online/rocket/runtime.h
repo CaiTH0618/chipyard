@@ -3,19 +3,11 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "cnpu_wire.h"
 
 enum symbol { WEIGHTS, INPUT, WORK, OUTPUT, SHARED_BUS, SHARED_LOCAL, EVENT, SYMBOLS };
 enum phase { LOAD = 0x05, REQUEST = 0x0a, DYNAMIC = 0x70 };
 #define NONE UINT32_MAX
-
-struct patch_group {
-    uint32_t offset, count, symbol, reserved;
-    uint64_t max_addend;
-};
-
-struct binding {
-    uint32_t offset, bytes, group, groups, model, shared_end, event_need, private_end;
-};
 
 struct patch_state {
     uint64_t values[SYMBOLS];

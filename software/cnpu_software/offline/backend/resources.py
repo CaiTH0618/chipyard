@@ -34,16 +34,12 @@ class Limits:
 
     @classmethod
     def from_bundle(cls, bundle):
-        if "resources" in bundle:
-            limits = cls.from_record(bundle["resources"])
-            if bundle.get("resources_sha256") != limits.digest():
-                raise ValueError("bundle SRAM profile checksum mismatch")
-            return limits
-        if bundle.get("format_version") == 5:
+        if "resources" not in bundle:
             raise ValueError("model bundle is missing its SRAM profile")
-        target = bundle["target"]
-        return cls(target["spad_bytes"], target["shared_spm_bytes"],
-                   tuple(range(0, target["shared_spm_bytes"] + 1, MIB)))
+        limits = cls.from_record(bundle["resources"])
+        if bundle.get("resources_sha256") != limits.digest():
+            raise ValueError("bundle SRAM profile checksum mismatch")
+        return limits
 
     def record(self):
         return asdict(self)
