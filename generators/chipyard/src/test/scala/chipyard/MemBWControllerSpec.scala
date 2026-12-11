@@ -175,6 +175,51 @@ class MemBWControllerSpec extends AnyFlatSpec with ChiselScalatestTester {
     }
   }
 
+  it should "enforce the shared budget and check throughput across AXI burst workloads" in {
+    simulate("burst-traffic") { dut =>
+      import MemBWTraffic._
+
+      val rates = Seq(0, 64000, 32000, 16000, 6400, 5000, 3200, 800, 200)
+      val measurementCycles = 6000
+      for (workload <- workloads) {
+        var bypassBytes = 0L
+        for (rate <- rates) {
+          configure(dut, rate)
+          val traffic = new Driver(dut, workload, rate)
+          for (_ <- 0 until measurementCycles) traffic.step(offerRequests = true)
+          val readBytes = traffic.readBytes
+          val writeBytes = traffic.writeBytes
+          val bytes = readBytes + writeBytes
+          if (rate == 0) bypassBytes = bytes
+          val reference = if (rate == 0) bypassBytes else math.min(bypassBytes, rate.toLong * measurementCycles / 1000)
+          val efficiency = bytes.toDouble / reference
+          println(f"MemBW ${workload.name}%-23s rate=$rate%5d " +
+            f"R=${readBytes * 1000.0 / measurementCycles}%7.1f W=${writeBytes * 1000.0 / measurementCycles}%7.1f " +
+            f"payload=${(readBytes + traffic.writePayloadBytes) * 1000.0 / measurementCycles}%7.1f " +
+            f"reference=${reference * 1000.0 / measurementCycles}%7.1f efficiency=${efficiency * 100}%5.1f%% " +
+            s"peak in flight R/W=${traffic.peakReads}/${traffic.peakWrites}")
+          assert(efficiency >= workload.minimumEfficiency,
+            f"${workload.name} at $rate B/kcycle used ${efficiency * 100}%.1f%% of min(bypass, cap)")
+          if (workload.readPeriod > 0) assert(readBytes > 0)
+          if (workload.writePeriod > 0) assert(writeBytes > 0)
+          if (rate == 0 && workload.window > 1) {
+            if (workload.readPeriod > 0 && workload.checkConcurrency) assert(traffic.peakReads > 1)
+            if (workload.writePeriod > 0 && workload.checkConcurrency) assert(traffic.peakWrites > 1)
+          }
+
+          val drainDeadline = traffic.cycles + 30000
+          while (!traffic.drained && traffic.cycles < drainDeadline) traffic.step(offerRequests = false)
+          assert(traffic.drained, s"${workload.name} at $rate B/kcycle failed to drain")
+          traffic.stop()
+          finish(dut)
+          dut.io.snapshot.cycles.expect(traffic.cycles.U)
+          dut.io.snapshot.readBytes.expect(traffic.readBytes.U)
+          dut.io.snapshot.writeBytes.expect(traffic.writeBytes.U)
+        }
+      }
+    }
+  }
+
   it should "configure, snapshot and restore bypass through the 32-bit MMIO words" in {
     implicit val p: Parameters = Parameters.empty
     test(LazyModule.synchronized { LazyModule(new MemBWControlHarness).module }).withAnnotations(Seq(

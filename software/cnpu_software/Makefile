@@ -25,8 +25,10 @@ ONLINE_REPEAT ?= 0
 ONLINE_WARMUP_ITERS ?= 1
 ONLINE_MIN_ITERS ?= 10
 STATIC_BUILD_DIR ?= $(BUILD_DIR)/static_partition
+MEM_BW := $(abspath $(BUILD_DIR))/mem_bw
+MEM_BW_SRC := $(CHIPYARD_ROOT)/software/cnpu_software/benchmarks/mem_bw
 
-.PHONY: help prepare check-data target compile check-model online-pack online-app static-apps check
+.PHONY: help prepare check-data target compile check-model online-pack online-app static-apps mem-bw-app check
 # The requested goals share the current target and model package.
 .NOTPARALLEL:
 
@@ -39,6 +41,7 @@ help:
 	    'make check-model Audit MODEL and interpret SAMPLES (default: 0)' \
 	    'make online-app Build the CFOS context experiment' \
 	    'make static-apps Build all nine static-partition batches' \
+	    'make mem-bw-app Build the synthetic CFOS memory bandwidth experiment' \
 	    'make check       Run offline CNPU inference regressions'
 
 prepare: check-data
@@ -103,3 +106,10 @@ static-apps: target
 
 check:
 	$(PYTHON) -B -m unittest discover -s tests
+
+mem-bw-app: target
+	mkdir -p -- "$(MEM_BW)"
+	$(PYTHON) -B "$(MEM_BW_SRC)/run.py" --target "$(TARGET_JSON)" header "$(MEM_BW)/membw_target.h"
+	$(MAKE) -C "$(CFOS)" app BUILD="$(MEM_BW)/sdk" APP_ELF="$(MEM_BW)/experiment.elf" \
+	    APP_SRCS="$(MEM_BW_SRC)/experiment.c firmware/string.c $(addprefix $(FDT)/,fdt.c fdt_ro.c fdt_addresses.c)" \
+	    APP_FLAGS="-I$(MEM_BW) -I$(CHIPYARD_ROOT)/generators/cnpu/software/include -Ifirmware -isystem $(FDT) -Wno-sign-compare"

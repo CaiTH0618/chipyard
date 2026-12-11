@@ -1,0 +1,34 @@
+{
+  "sweeps": {
+    "full": [0, 64000, 32000, 16000, 6400, 5000, 3200, 1600, 800, 200, 0],
+    "focused": [0, 16000, 6400, 3200, 800, 0],
+    "sparse": [0, 6400, 3200, 800, 200, 0]
+  },
+  "cases": [
+    {"name": "saturated-read", "kind": "stream", "sweep": "full", "cores": 4, "read": 64, "write": 0, "rounds": 2},
+    {"name": "saturated-write", "kind": "stream", "sweep": "full", "cores": 4, "read": 0, "write": 64, "rounds": 2},
+    {"name": "mixed-1-1", "kind": "stream", "sweep": "full", "cores": 4, "read": 32, "write": 32, "rounds": 2},
+    {"name": "mixed-3-1", "kind": "stream", "sweep": "full", "cores": 4, "read": 48, "write": 16, "rounds": 2},
+    {"name": "mixed-1-3", "kind": "stream", "sweep": "full", "cores": 4, "read": 16, "write": 48, "rounds": 2},
+    {"name": "alternating-read-write", "kind": "alternating", "sweep": "full", "cores": 4, "read": 16, "write": 16, "rounds": 8},
+    {"name": "dependent-read", "kind": "pointer", "sweep": "focused", "nodes": 131072, "rounds": 1},
+    {"name": "read-one-core", "kind": "stream", "sweep": "focused", "cores": 1, "read": 64, "write": 0, "rounds": 8},
+    {"name": "read-two-cores", "kind": "stream", "sweep": "focused", "cores": 2, "read": 64, "write": 0, "rounds": 4},
+    {"name": "short-linear", "kind": "stream", "sweep": "focused", "cores": 4, "read": 512, "write": 128, "size": 32, "rounds": 24},
+    {"name": "short-stride", "kind": "stream", "sweep": "focused", "cores": 4, "read": 512, "write": 128, "size": 32, "address": "stride", "rounds": 24},
+    {"name": "short-random", "kind": "stream", "sweep": "focused", "cores": 4, "read": 512, "write": 128, "size": 32, "address": "random", "rounds": 24},
+    {"name": "periodic-bursts", "kind": "stream", "sweep": "focused", "cores": 4, "read": 4, "write": 4, "gap": 20000, "rounds": 32},
+    {"name": "sparse-bursts", "kind": "stream", "sweep": "sparse", "cores": 1, "read": 1, "write": 1, "size": 64, "evict": true, "gap": 50000, "rounds": 48},
+    {"name": "sparse-low-rate-knee", "kind": "stream", "sweep": "sparse", "cores": 1, "read": 1, "write": 1, "size": 8192, "evict": true, "gap": 20000, "rounds": 48},
+    {"name": "weights-serial", "kind": "weight", "sweep": "focused", "cores": 2, "read": 24, "gap": 40000, "overlap": false, "rounds": 24},
+    {"name": "weights-prefetch", "kind": "weight", "sweep": "focused", "cores": 2, "read": 24, "gap": 40000, "overlap": true, "rounds": 24},
+    {"name": "activation-resident", "kind": "activation", "sweep": "focused", "cores": 2, "read": 12, "gap": 8000, "spill": false, "rounds": 32},
+    {"name": "activation-spill-reload", "kind": "activation", "sweep": "focused", "cores": 2, "read": 12, "gap": 8000, "spill": true, "rounds": 32},
+    {"name": "layers-no-gap", "kind": "layer", "sweep": "focused", "cores": 2, "read": 16, "write": 8, "gap": 0, "overlap": false, "rounds": 24},
+    {"name": "layers-short-gap", "kind": "layer", "sweep": "focused", "cores": 2, "read": 16, "write": 8, "gap": 2000, "overlap": false, "rounds": 24},
+    {"name": "layers-long-gap", "kind": "layer", "sweep": "focused", "cores": 2, "read": 16, "write": 8, "gap": 20000, "overlap": false, "rounds": 24},
+    {"name": "layers-overlap", "kind": "layer", "sweep": "focused", "cores": 2, "read": 16, "write": 8, "gap": 20000, "overlap": true, "rounds": 24},
+    {"name": "dual-synchronized", "kind": "dual", "sweep": "focused", "gap": 20000, "offset": 0, "rounds": 32},
+    {"name": "dual-staggered", "kind": "dual", "sweep": "focused", "gap": 20000, "offset": 10000, "rounds": 32}
+  ]
+}
