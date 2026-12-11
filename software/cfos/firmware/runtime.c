@@ -34,6 +34,76 @@ static int string_prop(const void *value, int size, const char *expected)
     return value && size == (int)needed && memcmp(value, expected, needed) == 0;
 }
 
+enum {
+    MEMBW_ID = 0x00, MEMBW_MAX = 0x04, MEMBW_RATE = 0x08, MEMBW_FINISH = 0x0c,
+    MEMBW_CYCLES = 0x10, MEMBW_READ = 0x18, MEMBW_WRITE = 0x20,
+    MEMBW_READ_LIMITED = 0x28, MEMBW_WRITE_LIMITED = 0x30,
+};
+
+static volatile uint32_t *membw_reg(uintptr_t base, unsigned offset)
+{
+    return (volatile uint32_t *)(base + offset);
+}
+
+static void membw_discover(const void *dtb)
+{
+    int node = fdt_node_offset_by_compatible(dtb, -1, "chipyard,mem-bw-controller");
+    if (node < 0)
+        return;
+    int parent = fdt_parent_offset(dtb, node);
+    int address_cells = fdt_address_cells(dtb, parent);
+    int size_cells = fdt_size_cells(dtb, parent);
+    int len;
+    const fdt32_t *reg = fdt_getprop(dtb, node, "reg", &len);
+    if (!reg || address_cells < 1 || address_cells > 2 || size_cells < 1 || size_cells > 2 ||
+        len != (address_cells + size_cells) * (int)sizeof(*reg))
+        return;
+    uintptr_t base = fdt32_to_cpu(reg[0]);
+    if (address_cells == 2)
+        base = (base << 32) | fdt32_to_cpu(reg[1]);
+    uint64_t size = fdt32_to_cpu(reg[address_cells]);
+    if (size_cells == 2)
+        size = (size << 32) | fdt32_to_cpu(reg[address_cells + 1]);
+    if (!base || base % 4096 || size != 4096 || *membw_reg(base, MEMBW_ID) != UINT32_C(0x4d425731))
+        return;
+    mb->boot.membw_base = base;
+    mb->boot.membw_max = *membw_reg(base, MEMBW_MAX);
+}
+
+static int membw_start(uint64_t rate)
+{
+    uintptr_t base = mb->boot.membw_base;
+    if (!base)
+        return !rate;
+    if (rate > mb->boot.membw_max)
+        return 0;
+    *membw_reg(base, MEMBW_RATE) = (uint32_t)rate;
+    asm volatile("fence iorw, iorw" ::: "memory");
+    return *membw_reg(base, MEMBW_RATE) == rate;
+}
+
+static uint64_t membw_counter(uintptr_t base, unsigned offset)
+{
+    uint64_t lo = *membw_reg(base, offset);
+    return lo | ((uint64_t)*membw_reg(base, offset + 4) << 32);
+}
+
+static void membw_finish(int report)
+{
+    uintptr_t base = mb->boot.membw_base;
+    if (!base)
+        return;
+    *membw_reg(base, MEMBW_FINISH) = 1;
+    asm volatile("fence iorw, iorw" ::: "memory");
+    if (report) {
+        mb->runtime.membw_cycles = membw_counter(base, MEMBW_CYCLES);
+        mb->runtime.membw_read_bytes = membw_counter(base, MEMBW_READ);
+        mb->runtime.membw_write_bytes = membw_counter(base, MEMBW_WRITE);
+        mb->runtime.membw_read_limited = membw_counter(base, MEMBW_READ_LIMITED);
+        mb->runtime.membw_write_limited = membw_counter(base, MEMBW_WRITE_LIMITED);
+    }
+}
+
 static uint64_t cpu_mask(const void *dtb)
 {
     int cpus = fdt_path_offset(dtb, "/cpus");
@@ -90,6 +160,7 @@ static unsigned boot(const void *dtb)
 
     mb->boot.dtb = addr;
     mb->boot.dtb_size = fdt_totalsize(dtb);
+    membw_discover(dtb);
     publish(&mb->boot.online_mask, expected);
     unsigned count = 0;
     for (uint64_t bits = expected; bits; bits >>= 1)
@@ -153,6 +224,8 @@ static void run(unsigned hart, unsigned online, uint64_t seq, struct command c)
     int result = cfos_invoke(c.entry, &args, c.stacks + (hart + 1) * c.stack_size);
     status->exit_code = result;
     if (result == CFOS_EXIT_DIRTY) {
+        if (hart == 0)
+            membw_finish(0);
         publish(&status->fault, DIRTY);
         park();
     }
@@ -181,17 +254,23 @@ static void lead(unsigned online)
 
         struct command command = mb->command;
         uint64_t outcome = REJECTED;
-        if (seq > done && seq == mb->host.staging && valid_command(command, online)) {
+        if (seq > done && seq == mb->host.staging && valid_command(command, online) &&
+            membw_start(mb->host.membw_rate)) {
             publish(&mb->runtime.launch, seq);
             run(0, online, seq, command);
             for (unsigned i = 1; i < online; ++i)
                 while (acquire(&mb->hart[i].done) != seq) {
-                    if (faulted())
+                    if (faulted()) {
+                        membw_finish(0);
                         park();
+                    }
                     pause_poll();
                 }
-            if (faulted())
+            if (faulted()) {
+                membw_finish(0);
                 park();
+            }
+            membw_finish(1);
             outcome = COMPLETED;
         }
         mb->runtime.outcome = outcome;
@@ -236,9 +315,13 @@ void cfos_main(unsigned hart, const void *dtb)
 void cfos_trap(unsigned hart, uint64_t cause, uint64_t pc, uint64_t value)
 {
     volatile struct hart_status *status = &mb->hart[hart];
+    if (status->fault)
+        park();
     status->mcause = cause;
     status->mepc = pc;
     status->mtval = value;
     publish(&status->fault, TRAP);
+    if (hart == 0 && mb->boot.state == READY)
+        membw_finish(0);
     park();
 }

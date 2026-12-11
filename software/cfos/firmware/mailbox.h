@@ -16,16 +16,18 @@ struct boot_config {
     uint64_t magic, abi, layout, session, reserved[4];
 };
 struct boot_status {
-    uint64_t session, online_mask, dtb, dtb_size, state, error, reserved[2];
+    uint64_t session, online_mask, dtb, dtb_size, state, error, membw_base, membw_max;
 };
 struct command {
     uint64_t entry, stacks, stack_size, input, input_size, output, output_size, harts;
 };
 struct host_control {
-    uint64_t staging, submitted, reserved[6];
+    uint64_t staging, submitted, membw_rate, reserved[5];
 };
 struct runtime_control {
-    uint64_t launch, done, outcome, reserved[5];
+    uint64_t launch, done, outcome;
+    uint64_t membw_cycles, membw_read_bytes, membw_write_bytes;
+    uint64_t membw_read_limited, membw_write_limited;
 };
 struct hart_status {
     uint64_t online, done, fault;

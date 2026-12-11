@@ -147,7 +147,7 @@ class FirmwareTest(unittest.TestCase):
 
     def run_image(self, session, image, harts, directory, input_byte=b"\x5a", size=128):
         args = SimpleNamespace(harts=harts, stack_bytes=4096, output_bytes=size,
-                               output=directory / "output", timeout=5)
+                               output=directory / "output", timeout=5, mem_bw_bytes_per_kcycle=0)
         with (self.build / image).open("rb") as stream:
             return session.submit(stream, parse(stream, self.layout), args, io.BytesIO(input_byte))
 

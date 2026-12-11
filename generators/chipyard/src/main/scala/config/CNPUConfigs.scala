@@ -3,7 +3,7 @@ package chipyard
 import cnpu.{CNPUAddressRange, CNPUParams, SharedSPMConfig, WithCNPU}
 import freechips.rocketchip.subsystem.WithoutTLMonitors
 import org.chipsalliance.cde.config.Config
-import freechips.rocketchip.subsystem.{ExtMem, MBUS}
+import freechips.rocketchip.subsystem.{ExtMem, MBUS, MemBWControllerKey}
 import testchipip.boot.WithCustomBootPinAltAddr
 import testchipip.soc.BankedScratchpadKey
 
@@ -29,6 +29,10 @@ private object VCU128HBM {
 private class WithVCU128HBM extends Config((site, here, up) => {
   case ExtMem => up(ExtMem, site).map(port =>
     port.copy(master = port.master.copy(base = VCU128HBM.base, size = VCU128HBM.size)))
+})
+
+class WithMemBWController(base: BigInt) extends Config((site, here, up) => {
+  case MemBWControllerKey => Some(base)
 })
 
 private object CNPUConfigParams {
@@ -61,6 +65,7 @@ class VCU128DualRocketCNPUSharedSPMConfig extends Config(
 /** Four CNPU cores, two independent contexts, and eight SharedSPM slices on a 256-bit memory path. */
 class VCU128QuadCNPUSharedSPMConfig extends Config(
   new chipyard.harness.WithSimAXIMem ++
+  new WithMemBWController(0x10068000L) ++
   new Config((site, here, up) => {
     case freechips.rocketchip.subsystem.MemoryBusKey =>
       up(freechips.rocketchip.subsystem.MemoryBusKey, site).copy(beatBytes = 32)

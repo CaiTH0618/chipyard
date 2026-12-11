@@ -461,7 +461,8 @@ def read_report(meta, result, *, report_only_accuracy=False):
     return report, cases
 
 
-def run(build, target, timeout, dry_run=False, session=None, report_only_accuracy=False):
+def run(build, target, timeout, dry_run=False, session=None, report_only_accuracy=False,
+        mem_bw_bytes_per_kcycle=None):
     assets = build / "online"
     plan = assets / "plan.json"
     plan_bytes = plan.read_bytes()
@@ -483,6 +484,8 @@ def run(build, target, timeout, dry_run=False, session=None, report_only_accurac
     command = [*cfos, "--timeout", str(timeout),
                "run", str(app), "--harts", "1", "--input", str(assets / "input.bin"),
                "--output-bytes", str(meta["output_bytes"])]
+    if mem_bw_bytes_per_kcycle is not None:
+        command += ["--mem-bw-bytes-per-kcycle", mem_bw_bytes_per_kcycle]
     if dry_run:
         subprocess.run([*command, "--dry-run"], cwd=CFOS, check=True)
         return
@@ -503,7 +506,8 @@ def run(build, target, timeout, dry_run=False, session=None, report_only_accurac
     record = {"resources": meta["resources"], "resources_sha256": meta["resources_sha256"],
               "board_session": session, "elf_sha256": hashlib.sha256(app.read_bytes()).hexdigest(),
               "host_seconds": monotonic() - start, "cfos_exit": completed.returncode,
-              "report_only_accuracy": report_only_accuracy}
+              "report_only_accuracy": report_only_accuracy,
+              "mem_bw_bytes_per_kcycle": mem_bw_bytes_per_kcycle or "off"}
     try:
         if completed.returncode:
             raise ValueError((run_dir / "cfos.log").read_text().strip())
@@ -555,6 +559,8 @@ def main():
     board.add_argument("--timeout", type=int, default=3600)
     board.add_argument("--session")
     board.add_argument("--dry-run", action="store_true")
+    board.add_argument("--mem-bw-bytes-per-kcycle", metavar="RATE",
+                       help="CFOS total HBM limit in B/kcycle, or off")
     board.add_argument("--report-only-accuracy", action="store_true",
                        help="record reference errors and solo agreement without failing on them")
     summary = sub.add_parser("summarize")
@@ -577,7 +583,8 @@ def main():
         pack_assets(build, args.models or build / "models", args.data, args.samples, target, args.cases,
                     args.warmup_iters, args.min_iters, args.limits, args.core_ratio, args.repeat)
     else:
-        run(build, target, args.timeout, args.dry_run, args.session, args.report_only_accuracy)
+        run(build, target, args.timeout, args.dry_run, args.session, args.report_only_accuracy,
+            args.mem_bw_bytes_per_kcycle)
 
 
 if __name__ == "__main__":

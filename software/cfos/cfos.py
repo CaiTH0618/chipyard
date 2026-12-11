@@ -39,6 +39,7 @@ class Header:
     launch: int
     done: int
     outcome: int
+    membw_max: int
 
     @property
     def online(self):
@@ -65,14 +66,14 @@ class Session:
     def header(self):
         data = self.read(0, HARTS)
         magic, abi, layout_id, cookie, *_ = LINE.unpack_from(data, CONFIG)
-        session, mask, _, _, state, error, *_ = LINE.unpack_from(data, BOOT)
+        session, mask, _, _, state, error, _, membw_max = LINE.unpack_from(data, BOOT)
         staging, submitted, *_ = LINE.unpack_from(data, HOST)
         launch, done, outcome, *_ = LINE.unpack_from(data, RUNTIME)
         if (magic, abi, layout_id) != (MAGIC, ABI, self.layout.layout_id) or not cookie:
             raise RuntimeError("START is in use without a compatible CFOS session; reset the board to install CFOS")
         if session != cookie and (session or state != BOOTING):
             raise RuntimeError("mailbox session mismatch; use a fresh board reset")
-        return Header(cookie, mask, state, error, staging, submitted, launch, done, outcome)
+        return Header(cookie, mask, state, error, staging, submitted, launch, done, outcome, membw_max)
 
     def harts(self):
         raw = self.read(HARTS, self.layout.hart_limit * HART.size)
@@ -153,6 +154,8 @@ class Session:
               f"launch={header.launch} done={header.done} outcome={header.outcome}")
         if header.launch:
             print(f"harts acknowledging launch {header.launch}: {acknowledged}")
+        if header.membw_max:
+            print(f"MemBWController available, maximum setting={header.membw_max} B/kcycle")
         self.check_faults(harts)
         print("READY" if self.boot_ok(header) else "BOOTING")
         return 0
@@ -193,6 +196,15 @@ class Session:
                     file.write(self.board.read(out_addr + offset, min(CHUNK, out_size - offset)))
         codes = [hart[3] for hart in harts[:active]]
         print(f"run {seq} complete, hart exit codes={codes}")
+        if header.membw_max:
+            _, _, rate, *_ = LINE.unpack(self.read(HOST, LINE.size))
+            _, _, _, cycles, read, write, read_limited, write_limited = LINE.unpack(
+                self.read(RUNTIME, LINE.size))
+            observed = (read + write) * 1000 / cycles if cycles else 0
+            cap = f"{rate} B/kcycle" if rate else "off"
+            print(f"MemBW cap={cap}, observed={observed:.2f} B/kcycle, mbus_cycles={cycles}, "
+                  f"read_bytes={read}, write_bytes={write}, "
+                  f"read_limit_cycles={read_limited}, write_limit_cycles={write_limited}")
         return int(any(codes))
 
     def submit(self, stream, image, args, inputs):
@@ -201,6 +213,11 @@ class Session:
             self.check_faults(self.harts())
             if header.submitted != header.done:
                 raise RuntimeError(f"run {header.submitted} still pending; use status or collect")
+            rate = args.mem_bw_bytes_per_kcycle
+            if rate and not header.membw_max:
+                raise RuntimeError("session does not advertise MemBWController; boot matching RTL and CFOS")
+            if rate > header.membw_max:
+                raise ValueError(f"memory bandwidth limit exceeds {header.membw_max} B/kcycle")
             harts = args.harts if args.harts is not None else header.online
             if not 1 <= harts <= header.online:
                 raise ValueError(f"requested {harts} harts but only {header.online} are online")
@@ -224,6 +241,7 @@ class Session:
                         raise ValueError("input file shrank while loading")
                     self.board.write(input_addr + offset, data)
             self.write(COMMAND, LINE.pack(*command))
+            self.marker(HOST + 2 * QWORD.size, rate)
             current = self.ready()
             self.check_faults(self.harts())
             if current.session != header.session or current.staging != seq or current.submitted != header.submitted:
@@ -238,6 +256,13 @@ def number(text):
         return int(text, 0)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def memory_rate(text):
+    value = 0 if text == "off" else number(text)
+    if not 0 <= value < 2**32:
+        raise argparse.ArgumentTypeError("expected 'off' or an unsigned 32-bit integer in B/kcycle")
+    return value
 
 
 def main(argv=None):
@@ -256,6 +281,8 @@ def main(argv=None):
     run.add_argument("--output", type=Path)
     run.add_argument("--output-bytes", type=number, default=0)
     run.add_argument("--stack-bytes", type=number, default=16384, help="experiment stack per participating hart")
+    run.add_argument("--mem-bw-bytes-per-kcycle", type=memory_rate, default=0, metavar="RATE",
+                     help="total read+write bytes per 1000 memory-bus cycles (default: off)")
     run.add_argument("--dry-run", action="store_true", help="validate ELF and layout without accessing hardware")
     collect = sub.add_parser("collect", help="retrieve the current run within this board session")
     collect.add_argument("run_id", type=number)

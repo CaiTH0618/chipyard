@@ -160,6 +160,8 @@ lazy val chipyard = (project in file("generators/chipyard"))
     constellation, mempress, barf, shuttle, caliptra_aes, rerocc,
     compressacc, saturn, ara, firrtl2_bridge, vexiiriscv, activespm, cnpu)
   .settings(libraryDependencies ++= rocketLibDeps.value)
+  .settings(libraryDependencies += "edu.berkeley.cs" %% "chiseltest" % chiselTestVersion % Test)
+  .settings(scalaTestSettings)
   .settings(
     libraryDependencies ++= Seq(
       "org.reflections" % "reflections" % "0.10.2"
