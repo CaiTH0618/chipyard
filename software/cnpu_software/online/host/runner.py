@@ -11,6 +11,7 @@ import subprocess
 from time import monotonic
 from uuid import uuid4
 
+from offline.analyze import COLUMNS, analyze
 from offline.backend.audit import private_end
 from offline.backend.contract import PROGRAM_TAG, VALUES, write_c_header
 from offline.backend.resources import Limits, MIB
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[4]
 CFOS = ROOT / "software/cfos"
 DEFAULT_BUILD = ROOT / "build/cnpu_software"
 NAMES = ("pointnet", "mobilenet_v2")
+RATIOS = {"1:3": (0x1, 0xe), "2:2": (0x5, 0xa), "3:1": (0xb, 0x4)}
 NONE = (1 << 32) - 1
 REPORT = WIRE["report"]
 WINDOW = WIRE["window_report"]
@@ -37,43 +39,37 @@ STREAM_METRICS = tuple(name for _, name in LAYOUTS["stream_report"])
 SWITCH_METRICS = tuple(name.removeprefix("switch_") for _, name in SWITCH_FIELDS)
 
 
-def default_cases(limits=Limits()):
-    sizes = limits.shared_spm_lease_sizes_bytes
+def default_cases(limits=Limits(), core_ratio=None, repeat=0):
+    if core_ratio is not None and core_ratio not in RATIOS:
+        raise ValueError(f"invalid core ratio {core_ratio}")
+    if repeat not in range(3):
+        raise ValueError("repeat must be 0, 1 or 2")
     pool = limits.shared_spm_pool_bytes
-    maximum = max(sizes)
-    half = max(size for size in sizes if 2 * size <= pool)
+    quotas = ((0, 0), (0, pool), (pool // 4, 3 * pool // 4), (pool // 2, pool // 2),
+              (3 * pool // 4, pool // 4), (pool, 0))
+    if any(size not in limits.shared_spm_lease_sizes_bytes for quota in quotas for size in quota):
+        raise ValueError("the static experiment requires 0, 0.25, 0.5, 0.75 and 1 MiB SharedSPM leases")
     cases = {}
-    for model in NAMES:
-        for count, size in dict.fromkeys(((1, 0), (4, 0), (4, maximum), (2, half))):
-            cases[f"{model}_{count}_{size / MIB:g}"] = [{model: ((1 << count) - 1, 0, size, 0)}]
-
-    def pair(a, b, *, masks=(5, 10)):
-        return dict(zip(NAMES, ((masks[0], 0, a, 0), (masks[1], a if b else 0, b, 16))))
-
-    cases["pair_hbm"] = [pair(0, 0)]
-    cases["pair_mixed"] = [pair(maximum, 0)]
-    cases["pair_2_2"] = [pair(half, half)]
-    asymmetric = [(a, b) for a in sizes for b in sizes if 0 < a < b and a + b <= pool]
-    if asymmetric:
-        small, large = max(asymmetric, key=lambda pair: (sum(pair), pair[1]))
-        cases["pair_1_3"] = [pair(small, large)]
-        cases["pair_3_1"] = [pair(large, small)]
-    else:
-        small = large = half
-    cases["pair_switch"] = [pair(small, large), pair(large, small, masks=(11, 4))]
-    # Compare each pair member against a solo with the same physical mask, lease and events.
-    solo = {(model, resource) for phases in cases.values() if len(phases[0]) == 1
-            for model, resource in phases[0].items()}
-    for phases in list(cases.values()):
-        for phase in phases:
-            for model, resource in phase.items():
+    for ratio, masks in RATIOS.items():
+        if core_ratio is not None and ratio != core_ratio:
+            continue
+        tag = ratio.replace(":", "_")
+        pairs = []
+        for pn_size, mb_size in quotas[2 * repeat:] + quotas[:2 * repeat]:
+            resources = dict(zip(NAMES, ((masks[0], 0, pn_size, 0),
+                                         (masks[1], pn_size if mb_size else 0, mb_size, 16))))
+            label = f"pair_{tag}_{pn_size / MIB:g}_{mb_size / MIB:g}"
+            pairs.append((label, [resources]))
+        solo = set()
+        for _, phases in pairs:
+            for model, resource in phases[0].items():
                 if (model, resource) in solo:
                     continue
                 mask, offset, size, event = resource
-                label = f"{model}_{mask.bit_count()}_{size / MIB:g}_m{mask:x}_o{offset}_e{event}"
+                label = (f"solo_{tag}_{model}_{size / MIB:g}_m{mask:x}_o{offset}_e{event}")
                 cases[label] = [{model: resource}]
                 solo.add((model, resource))
-    cases = dict(sorted(cases.items(), key=lambda item: len(item[1][0])))
+        cases.update(pairs)
     return cases
 
 
@@ -131,14 +127,15 @@ def dynamic_limits(image, binder, beat, *, shared=False):
     return shared_end, max(events.values(), default=-1) + 1
 
 
-def pack_assets(build, model_root, data_root, samples, target, case_names=None, warmup_iters=1, min_iters=10, limits=None):
+def pack_assets(build, model_root, data_root, samples, target, case_names=None, warmup_iters=1, min_iters=10, limits=None,
+                core_ratio=None, repeat=0):
     if not 0 <= warmup_iters <= NONE or not 1 <= min_iters <= NONE:
         raise ValueError("invalid warmup or minimum iteration count")
     directory = build / "online"
     directory.mkdir(parents=True, exist_ok=True)
     profile = build / "resources.json"
     limits = Limits.load(limits or (profile if profile.is_file() else None))
-    cases = default_cases(limits)
+    cases = default_cases(limits, core_ratio, repeat)
     if case_names:
         selected = {name: cases[name] for name in case_names}
         required = {(name, resource) for phases in selected.values() if len(phases[0]) == 2
@@ -147,7 +144,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
                      if len(phases[0]) == 1 and next(iter(phases[0].items())) in required}
         cases = baselines | selected
 
-    model_data, model_rows, model_info = {}, [], []
+    model_data, loaded_models, model_rows, model_info = {}, {}, [], []
     weights, input_data, programs, relocs = bytearray(), bytearray(), bytearray(), bytearray()
     bindings, patch_groups, scenario_rows, scenarios = [], [], [], []
     segment_rows, config_rows, configs = [], [], {}
@@ -155,8 +152,8 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
     effective = limits.effective_target(target)
     for name, sample in zip(NAMES, samples, strict=True):
         source = data_root / name
-        bundle, payloads, _, compiled_limits, digest = load_bundle(
-            model_root / name, model=name, source=source, expected_target=target)
+        loaded = load_bundle(model_root / name, model=name, source=source, expected_target=target)
+        bundle, payloads, _, compiled_limits, digest = loaded
         if compiled_limits != limits:
             raise ValueError(f"{name}: bundle SRAM limits differ from the selected profile")
         manifest = MODELS[name].read_manifest(source)
@@ -172,6 +169,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         model_info.append({"name": name, "sample": sample, "bundle_sha256": digest,
                            "reference_hex": reference.hex(), "output_cols": dst["cols"]})
         model_data[name] = bundle, payloads
+        loaded_models[name] = loaded
 
     cached = {}
 
@@ -282,6 +280,19 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
                           "switch_after": switch_after, "phases": phase_meta})
         scenario_rows.append((*phase_rows, warmup_iters, min_iters, switch_after))
 
+    requested_traffic = {name: set() for name in NAMES}
+    for model, _, _, count, lease_bytes, _ in config_rows:
+        requested_traffic[NAMES[model]].add((count, lease_bytes))
+    for name in NAMES:
+        traffic = []
+        configs = sorted(requested_traffic[name])
+        for cores, mib, segment, stats in analyze(loaded_models[name], configs, (), False):
+            if segment != "model":
+                continue
+            traffic.append({"core_count": cores, "lease_bytes": round(mib * MIB),
+                            **{key: stats[key] for key in COLUMNS}})
+        model_info[NAMES.index(name)]["traffic"] = traffic
+
     output_bytes = REPORT.size + CASE_BYTES * len(scenarios)
     for i, scenario in enumerate(scenarios):
         outputs = {}
@@ -322,6 +333,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
     (directory / "input.bin").write_bytes(input_data)
     metadata = {
         "program_tag": PROGRAM_TAG, "target_tag": target.contract_tag, "report_magic": MAGIC,
+        "experiment": {"name": "static_partition", "core_ratio": core_ratio, "repeat": repeat},
         "input_sha256": hashlib.sha256(input_data).hexdigest(),
         "resources": limits.record(), "resources_sha256": limits.digest(),
         "models": model_info, "scenarios": scenarios, "output_bytes": output_bytes,
@@ -534,6 +546,8 @@ def main():
     make.add_argument("--samples", type=int, nargs=2, default=[0, 0])
     make.add_argument("--cases", nargs="+")
     make.add_argument("--limits", type=Path)
+    make.add_argument("--core-ratio", choices=tuple(RATIOS))
+    make.add_argument("--repeat", type=int, choices=tuple(range(3)), default=0)
     make.add_argument("--warmup-iters", type=int, default=1)
     make.add_argument("--min-iters", type=int, default=10)
     board = sub.add_parser("run")
@@ -543,12 +557,25 @@ def main():
     board.add_argument("--dry-run", action="store_true")
     board.add_argument("--report-only-accuracy", action="store_true",
                        help="record reference errors and solo agreement without failing on them")
+    summary = sub.add_parser("summarize")
+    summary.add_argument("runs", type=Path, nargs="+")
+    summary.add_argument("--output", type=Path, required=True)
+    manifest = sub.add_parser("manifest")
+    manifest.add_argument("--directory", type=Path, required=True)
     args = parser.parse_args()
     build = args.build.resolve()
+    if args.command == "summarize":
+        from .static_report import summarize
+        summarize(args.runs, args.output)
+        return
+    if args.command == "manifest":
+        from .static_report import create_manifest
+        create_manifest(args.directory)
+        return
     target = Target.load(args.target or build / "target.json")
     if args.command == "pack":
         pack_assets(build, args.models or build / "models", args.data, args.samples, target, args.cases,
-                    args.warmup_iters, args.min_iters, args.limits)
+                    args.warmup_iters, args.min_iters, args.limits, args.core_ratio, args.repeat)
     else:
         run(build, target, args.timeout, args.dry_run, args.session, args.report_only_accuracy)
 

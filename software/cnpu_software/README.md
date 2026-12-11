@@ -135,30 +135,42 @@ MobileNetV2 的 3×3 卷积用滚动行槽装载有效像素，展开与 depthwi
 
 `offline.analyze` 另外统计 `zero_dma_bytes` 和 `zero_dma_descriptors`。这两个字段识别从 `weights.bin` 读取内容全为零的描述符，统计值为 DMA 请求有效载荷。
 
-## Quad 实验
+## Quad 静态并行实验
 
-在 Chipyard 环境中，从仓库根目录构建 CFOS 实验 ELF。两个模型包默认从 `build/cnpu_software/models/` 读取。
+默认实验是 PointNet 与 MobileNetV2 的静态资源划分矩阵。每核私有 Scratchpad 为 128 KiB，软件 SharedSPM 池为 1 MiB。核数比例 `1:3`、`2:2`、`3:1` 分别使用掩码 `0x1/0xe`、`0x5/0xa`、`0xb/0x4`，每个比例覆盖 `(0,0)`、`(0,1)`、`(0.25,0.75)`、`(0.5,0.5)`、`(0.75,0.25)`、`(1,0)` MiB 六档 SharedSPM 配额。完整矩阵有 18 个双模型场景和 30 个去重后的配额匹配独跑场景，不做在线调度或中途资源切换。
 
-```sh
-make -C software/cnpu_software online-app ONLINE_SAMPLES="0 0"
-```
-
-`ONLINE_SAMPLES` 依次为 PointNet 和 MobileNetV2 的样本 ID。`ONLINE_CASES="pair_2_2"` 可选取场景，Host 会同时加入配额匹配的独跑场景。`ONLINE_WARMUP_ITERS` 和 `ONLINE_MIN_ITERS` 默认分别为 1 和 10，对应 `pack --warmup-iters` 和 `pack --min-iters`。含资源切换的测量至少需要 2 轮。默认实验覆盖 HBM 直搬、整池独跑、均分与非对称分区、预设中途换配额，以及各并行配置对应的独跑基线。
-
-板上已有与 `target.json` 指纹匹配的 Quad bitstream 时，先按 [Chipyard 到 VCU128 FPGA](../../CHIPYARD_TO_FPGA.md#用-cfos-跑实验) 检查 CFOS 状态。若状态为 `READY`，直接复用当前会话。若尚未启动，先 boot CFOS。在 Chipyard 环境中进入 `software/cnpu_software` 提交实验。`run --timeout` 默认等待 3,600 秒。
+先重编两个模型包，再生成三个核比例、三个执行次序共九个批次。`SRAM_LIMITS` 应指向显式的 128 KiB/1 MiB 资源配置。
 
 ```sh
-python3 -B -m online.host run --dry-run
-python3 -B -m online.host run
+make -C software/cnpu_software compile MODEL=pointnet SRAM_LIMITS=/path/resources.json
+make -C software/cnpu_software compile MODEL=mobilenet_v2 SRAM_LIMITS=/path/resources.json
+make -C software/cnpu_software static-apps SRAM_LIMITS=/path/resources.json
 ```
 
-做 FPGA 功能回归时可用 `run --report-only-accuracy` 保留 Top-1、MAE、最大误差和独跑输出一致性结果。该选项仍检查提交状态、推理轮次和连续执行的输出哈希。
+批次位于 `build/cnpu_software/static_partition/<ratio>/repeat_<0..2>/`，各自包含 `target.json`、资源配置以及 `online/plan.json`、`online/app.elf` 和输入。每批有 6 个并行和 10 个独跑场景；重复编号控制六个并行场景的循环移位次序。构建结束时生成 `static_partition/manifest.json`，记录每批计划与 ELF 摘要。`ONLINE_CORE_RATIO=1:3 ONLINE_REPEAT=0` 可用 `online-app` 单独构建一批；省略核比例时构建完整的 48 场景矩阵。`ONLINE_SAMPLES`、`ONLINE_WARMUP_ITERS` 和 `ONLINE_MIN_ITERS` 默认分别为 `0 0`、1 和 10。
 
-Host 核对模型包摘要，生成紧凑的模型资源变体表。Rocket 独立提交每个上下文的 Core 与可选 DMA 镜像，在对应上下文完成后立即推进其段游标。稳态窗口在各流达到热身轮数后开始，在各流完成最小完整轮数后停止统计。资源切换按各自的执行段边界提交租约，必要时暂时释放一个空闲上下文的租约以解决循环交换。Rocket 校验窗口内每次推理的 logits 哈希，Host 检查逐字节一致性、Top-1 和浮点误差。
+板上已有与 `target.json` 指纹匹配的 Quad bitstream 时，按 [Chipyard 到 VCU128 FPGA](../../CHIPYARD_TO_FPGA.md#用-cfos-跑实验) 检查 CFOS 状态。在 Chipyard 环境中进入 `software/cnpu_software`，对每个批次执行以下命令；`--build` 指向批次目录而不是其 `online/` 子目录。`run --timeout` 默认等待 3,600 秒。
 
-结果保存在 `build/cnpu_software/runs/<run-id>/`。 `plan.json` 记录场景配置，`result.bin` 保存每场景定长报告和各模型最近完整输出，`cfos.log` 保存提交日志，`run.json` 汇总测量和数值验收。周期使用 Rocket `rdcycle`。稳态单轮周期由首末完整推理的完成时间差除以间隔轮数得到。双模型 Weighted Speedup 是两模型各自的独跑单轮周期与并行运行单轮周期之比的和。切换场景按阶段使用各自配额匹配的独跑基线。
+```sh
+python3 -B -m online.host --build ../../build/cnpu_software/static_partition/1_3/repeat_0 run --dry-run
+python3 -B -m online.host --build ../../build/cnpu_software/static_partition/1_3/repeat_0 run
+```
 
-设备周期跨上下文相加，可大于窗口墙钟周期。租约提交周期单独统计。
+正式性能运行应使用完整数值验收。`run --report-only-accuracy` 仅用于诊断，它保留 Top-1、MAE、最大误差和独跑输出一致性结果，不作为正式通过依据。
+
+Host 核对模型包摘要并生成资源变体和镜像流量表。Rocket 独立提交每个上下文的 Core 与可选 DMA 镜像，在对应上下文完成后立即推进其段游标。共同稳态窗口在两流各自达到一轮热身后开始，在两流都完成至少 10 轮完整推理后停止统计，随后排空已提交段。Rocket 校验窗口内每次推理的 logits 哈希，Host 检查逐字节一致性、Top-1 和浮点误差。
+
+每次运行保存在对应批次的 `runs/<run-id>/`。`plan.json` 记录场景和镜像流量，`result.bin` 保存定长报告和最近完整输出，`cfos.log` 保存提交日志，`run.json` 汇总测量和数值验收。周期使用 Rocket `rdcycle`。稳态单轮周期由首末完整推理的完成时间差除以间隔轮数得到；Weighted Speedup 使用同次运行中物理掩码、配额、偏移和事件基址均匹配的独跑基线。
+
+九个批次各完成一次后，将全部运行目录传给汇总命令：
+
+```sh
+python3 -B -m online.host summarize \
+  ../../build/cnpu_software/static_partition/{1_3,2_2,3_1}/repeat_{0,1,2}/runs/* \
+  --output ../../build/cnpu_software/static_partition/summary
+```
+
+汇总要求三种核比例和重复 0、1、2 全部存在，且目标、模型、输入和 SRAM 摘要一致。输出包括 18 行 `pair_results.csv`、30 行 `solo_results.csv`、`traffic.csv`、逐次 `raw_results.json` 和 `summary.json`。先在每次运行内计算两模型相对同核比例 `(0,0)` 的吞吐倍率、等权平均收益、双流总吞吐和 Weighted Speedup，再报告中位数与范围。最优划分按等权平均收益的中位数选择；范围重叠或三次配对差值方向不一致时标为未观察到稳定优势。设备周期跨上下文相加，可大于窗口墙钟周期。
 
 ## MXU 与 Quad RTL 回归
 
