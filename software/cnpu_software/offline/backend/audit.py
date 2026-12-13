@@ -41,6 +41,13 @@ def private_end(image, target, *, shared=False):
                 width = 4 if (arg >> 22) & 3 == 1 else 2
                 beat = target.vpu_read_beat if op == VALUES["VLD"] else target.vpu_write_beat
                 end = align((arg >> 24) + ((arg >> 6) & 65535) * width, beat)
+            elif stream == VPU and op in (VALUES["VNORM"], VALUES["VFLUT_LOAD"]):
+                offset = arg >> 24
+                beat = target.vpu_read_beat
+                if offset % beat:
+                    raise ValueError("unaligned VPU descriptor or function table")
+                size = 32 if op == VALUES["VNORM"] else 1040
+                end = offset + align(size, beat)
             peak = max(peak, end)
     if peak > target.spad_bytes:
         raise ValueError(f"private Scratchpad access ends at {peak} beyond software limit {target.spad_bytes}")

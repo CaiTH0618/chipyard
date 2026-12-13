@@ -26,7 +26,7 @@ from .wire import LAYOUTS, MAGIC, WIRE, write_header
 ROOT = Path(__file__).resolve().parents[4]
 CFOS = ROOT / "software/cfos"
 DEFAULT_BUILD = ROOT / "build/cnpu_software"
-NAMES = ("pointnet", "mobilenet_v2")
+DEFAULT_PAIR = ("pointnet", "mobilenet_v2")
 RATIOS = {"1:3": (0x1, 0xe), "2:2": (0x5, 0xa), "3:1": (0xb, 0x4)}
 NONE = (1 << 32) - 1
 REPORT = WIRE["report"]
@@ -39,7 +39,29 @@ STREAM_METRICS = tuple(name for _, name in LAYOUTS["stream_report"])
 SWITCH_METRICS = tuple(name.removeprefix("switch_") for _, name in SWITCH_FIELDS)
 
 
-def default_cases(limits=Limits(), core_ratio=None, repeat=0):
+def resolve_pair(names):
+    if len(names) != 2 or len(set(names)) != 2 or not set(names) <= MODELS.keys():
+        raise ValueError(f"choose two distinct models from {', '.join(MODELS)}")
+    return tuple(name for name in MODELS if name in names)
+
+
+def pair_id(pair):
+    return "__".join(pair)
+
+
+def parse_samples(names, values):
+    if all("=" not in value for value in values):
+        return dict(zip(names, map(int, values), strict=True))
+    samples = {}
+    for value in values:
+        name, separator, sample = value.partition("=")
+        if not separator or name not in names or name in samples:
+            raise ValueError("specify one MODEL=ID sample for each selected model")
+        samples[name] = int(sample)
+    return samples
+
+
+def default_cases(limits=Limits(), core_ratio=None, repeat=0, *, pair=DEFAULT_PAIR):
     if core_ratio is not None and core_ratio not in RATIOS:
         raise ValueError(f"invalid core ratio {core_ratio}")
     if repeat not in range(3):
@@ -55,10 +77,12 @@ def default_cases(limits=Limits(), core_ratio=None, repeat=0):
             continue
         tag = ratio.replace(":", "_")
         pairs = []
-        for pn_size, mb_size in quotas[2 * repeat:] + quotas[:2 * repeat]:
-            resources = dict(zip(NAMES, ((masks[0], 0, pn_size, 0),
-                                         (masks[1], pn_size if mb_size else 0, mb_size, 16))))
-            label = f"pair_{tag}_{pn_size / MIB:g}_{mb_size / MIB:g}"
+        for first_size, second_size in quotas[2 * repeat:] + quotas[:2 * repeat]:
+            resources = {
+                pair[0]: (masks[0], 0, first_size, 0),
+                pair[1]: (masks[1], first_size if second_size else 0, second_size, 16),
+            }
+            label = f"pair_{tag}_{first_size / MIB:g}_{second_size / MIB:g}"
             pairs.append((label, [resources]))
         solo = set()
         for _, phases in pairs:
@@ -128,14 +152,16 @@ def dynamic_limits(image, binder, beat, *, shared=False):
 
 
 def pack_assets(build, model_root, data_root, samples, target, case_names=None, warmup_iters=1, min_iters=10, limits=None,
-                core_ratio=None, repeat=0):
+                core_ratio=None, repeat=0, *, pair=DEFAULT_PAIR):
+    names = resolve_pair(pair)
+    samples = dict(zip(pair, samples, strict=True))
     if not 0 <= warmup_iters <= NONE or not 1 <= min_iters <= NONE:
         raise ValueError("invalid warmup or minimum iteration count")
     directory = build / "online"
     directory.mkdir(parents=True, exist_ok=True)
     profile = build / "resources.json"
     limits = Limits.load(limits or (profile if profile.is_file() else None))
-    cases = default_cases(limits, core_ratio, repeat)
+    cases = default_cases(limits, core_ratio, repeat, pair=names)
     if case_names:
         selected = {name: cases[name] for name in case_names}
         required = {(name, resource) for phases in selected.values() if len(phases[0]) == 2
@@ -150,15 +176,17 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
     segment_rows, config_rows, configs = [], [], {}
     work_bytes = 0
     effective = limits.effective_target(target)
-    for name, sample in zip(NAMES, samples, strict=True):
+    for name in names:
+        sample = samples[name]
         source = data_root / name
         loaded = load_bundle(model_root / name, model=name, source=source, expected_target=target)
         bundle, payloads, _, compiled_limits, digest = loaded
         if compiled_limits != limits:
             raise ValueError(f"{name}: bundle SRAM limits differ from the selected profile")
-        manifest = MODELS[name].read_manifest(source)
+        adapter = MODELS[name]
+        manifest = adapter.read_manifest(source)
         raw = export.read_sample(source, manifest, "inputs", sample)
-        packed = export.pack_sample(raw, bundle["tensors"][bundle["input"]])
+        packed = export.pack_input(adapter, raw, bundle["tensors"][bundle["input"]])
         reference = export.read_sample(source, manifest, "reference", sample)
         dst = bundle["tensors"][bundle["output"]]
         work = align(work_bytes, 64)
@@ -199,7 +227,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
             relocs.extend(raw)
         cached[key] = len(bindings)
         bindings.append((append_aligned(programs, source_image), len(source_image), start,
-                         len(patch_groups) - start, NAMES.index(name), shared_end, event_need, private))
+                         len(patch_groups) - start, names.index(name), shared_end, event_need, private))
         return cached[key]
 
     def configuration(name, count, lease_bytes):
@@ -229,7 +257,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
             reserved_events = max(reserved_events, event_count)
             segment_rows.append((shared, *roles, *([NONE] * (4 - len(roles)))))
         config = len(config_rows)
-        config_rows.append((NAMES.index(name), start, len(segment_rows) - start, count, lease_bytes, reserved_events))
+        config_rows.append((names.index(name), start, len(segment_rows) - start, count, lease_bytes, reserved_events))
         configs[key] = config
         return config
 
@@ -241,7 +269,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         for requested in phases:
             streams, row = {}, []
             cores_in_use, leases, events = 0, [], []
-            for name in NAMES:
+            for slot, name in enumerate(names):
                 if name not in requested:
                     row.extend((NONE, 0, 0, 0))
                     continue
@@ -258,7 +286,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
                 elif offset:
                     raise ValueError("empty SharedSPM lease has a base")
                 if event_count:
-                    if name == NAMES[1] and not event:
+                    if slot == 1 and not event:
                         event = target.global_events // 2
                     if not 0 <= event <= event + event_count <= target.global_events:
                         raise ValueError("invalid event allocation")
@@ -280,10 +308,10 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
                           "switch_after": switch_after, "phases": phase_meta})
         scenario_rows.append((*phase_rows, warmup_iters, min_iters, switch_after))
 
-    requested_traffic = {name: set() for name in NAMES}
+    requested_traffic = {name: set() for name in names}
     for model, _, _, count, lease_bytes, _ in config_rows:
-        requested_traffic[NAMES[model]].add((count, lease_bytes))
-    for name in NAMES:
+        requested_traffic[names[model]].add((count, lease_bytes))
+    for name in names:
         traffic = []
         configs = sorted(requested_traffic[name])
         for cores, mib, segment, stats in analyze(loaded_models[name], configs, (), False):
@@ -291,7 +319,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
                 continue
             traffic.append({"core_count": cores, "lease_bytes": round(mib * MIB),
                             **{key: stats[key] for key in COLUMNS}})
-        model_info[NAMES.index(name)]["traffic"] = traffic
+        model_info[names.index(name)]["traffic"] = traffic
 
     output_bytes = REPORT.size + CASE_BYTES * len(scenarios)
     for i, scenario in enumerate(scenarios):
@@ -299,9 +327,9 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         for name in scenario["phases"][0]:
             output_bytes = align(output_bytes, 64)
             outputs[name] = output_bytes
-            output_bytes += model_rows[NAMES.index(name)][-1]
+            output_bytes += model_rows[names.index(name)][-1]
         scenario["outputs"] = outputs
-        scenario_rows[i] += tuple(outputs.get(name, NONE) for name in NAMES)
+        scenario_rows[i] += tuple(outputs.get(name, NONE) for name in names)
 
     payloads = {
         "weights": (weights, False),
@@ -321,7 +349,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
     defines = {"WORK_BYTES": work_bytes,
                "LOGITS_STRIDE": align(max(row[3] for row in model_rows), 64),
                "CONFIG_COUNT": len(config_rows), "SEGMENT_COUNT": len(segment_rows),
-               "BINDING_COUNT": len(bindings), "MODEL_COUNT": len(NAMES), "SCENARIO_COUNT": len(scenarios),
+               "BINDING_COUNT": len(bindings), "MODEL_COUNT": len(names), "SCENARIO_COUNT": len(scenarios),
                "INPUT_BYTES": len(input_data), "OUTPUT_BYTES": output_bytes, "RELOCATION_BYTES": len(relocs),
                "SHARED_POOL_BYTES": limits.shared_spm_pool_bytes,
                "PRIVATE_SPM_BYTES": limits.private_spad_bytes_per_core, "GLOBAL_EVENTS": target.global_events,
@@ -346,11 +374,11 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
     (directory / "plan.json").write_bytes(plan)
 
 
-def read_window(result, offset, streams):
+def read_window(result, offset, streams, names):
     values = WINDOW.unpack_from(result, offset)
     metrics = dict(zip(METRICS, values[:8], strict=True))
     metrics["streams"] = {}
-    for i, name in enumerate(NAMES):
+    for i, name in enumerate(names):
         fields = values[8 + i * 5:13 + i * 5]
         if name not in streams:
             if any(fields):
@@ -388,6 +416,13 @@ def compare_solo(window, streams, solos):
     window["weighted_speedup"] = sum(ratios) if all(ratio is not None for ratio in ratios) else None
 
 
+def plan_pair(plan):
+    names = tuple(model["name"] for model in plan["models"])
+    if len(names) != 2 or len(set(names)) != 2:
+        raise ValueError("experiment plan must name two distinct model slots")
+    return names
+
+
 def read_report(meta, result, *, report_only_accuracy=False):
     if len(result) != meta["output_bytes"]:
         raise ValueError("incorrect CFOS report size")
@@ -397,6 +432,7 @@ def read_report(meta, result, *, report_only_accuracy=False):
         raise ValueError("invalid CFOS report signature")
     if report["error"] or report["done"] != len(meta["scenarios"]):
         raise ValueError(f"incomplete board report {report}")
+    names = plan_pair(meta)
     references = {model["name"]: model for model in meta["models"]}
     baseline, cases = {}, []
     for case in meta["scenarios"]:
@@ -406,10 +442,10 @@ def read_report(meta, result, *, report_only_accuracy=False):
     for i, case in enumerate(meta["scenarios"]):
         offset = REPORT.size + i * CASE_BYTES
         resources = case["phases"]
-        window = read_window(result, offset, resources[0])
+        window = read_window(result, offset, resources[0], names)
         if any(flow["completed_iters"] < case["min_iters"] for flow in window["streams"].values()):
             raise ValueError(f"{case['name']}: minimum window iterations not met")
-        phases = [read_window(result, offset + (k + 1) * WINDOW.size, streams)
+        phases = [read_window(result, offset + (k + 1) * WINDOW.size, streams, names)
                   for k, streams in enumerate(resources)]
         switch = None
         if len(phases) == 2:
@@ -547,7 +583,9 @@ def main():
     make.add_argument("--target", type=Path)
     make.add_argument("--models", type=Path)
     make.add_argument("--data", type=Path, default=Path.home() / "proj/SimpleNNs/for_npu")
-    make.add_argument("--samples", type=int, nargs=2, default=[0, 0])
+    make.add_argument("--pair", nargs=2, default=DEFAULT_PAIR, metavar="MODEL")
+    make.add_argument("--samples", nargs=2, default=["0", "0"], metavar="MODEL=ID",
+                      help="one sample per model, or two IDs in the specified pair order")
     make.add_argument("--cases", nargs="+")
     make.add_argument("--limits", type=Path)
     make.add_argument("--core-ratio", choices=tuple(RATIOS))
@@ -565,14 +603,29 @@ def main():
                        help="record reference errors and solo agreement without failing on them")
     summary = sub.add_parser("summarize")
     summary.add_argument("runs", type=Path, nargs="+")
-    summary.add_argument("--output", type=Path, required=True)
+    destination = summary.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--output", type=Path)
+    destination.add_argument("--campaign", type=Path, help="write runs.txt and summary/ here")
+    summary.add_argument("--legacy-columns", action="store_true",
+                         help="emit the original PointNet/MobileNetV2 report schema")
+    identify = sub.add_parser("pair-id")
+    identify.add_argument("--pair", nargs=2, default=DEFAULT_PAIR, metavar="MODEL")
     manifest = sub.add_parser("manifest")
     manifest.add_argument("--directory", type=Path, required=True)
     args = parser.parse_args()
     build = args.build.resolve()
+    if args.command == "pair-id":
+        try:
+            print(pair_id(resolve_pair(args.pair)))
+        except ValueError as error:
+            identify.error(str(error))
+        return
     if args.command == "summarize":
         from .static_report import summarize
-        summarize(args.runs, args.output)
+        output = args.campaign / "summary" if args.campaign else args.output
+        summarize(args.runs, output, legacy_columns=args.legacy_columns)
+        if args.campaign:
+            (args.campaign / "runs.txt").write_text("".join(f"{run.resolve()}\n" for run in args.runs))
         return
     if args.command == "manifest":
         from .static_report import create_manifest
@@ -580,8 +633,14 @@ def main():
         return
     target = Target.load(args.target or build / "target.json")
     if args.command == "pack":
-        pack_assets(build, args.models or build / "models", args.data, args.samples, target, args.cases,
-                    args.warmup_iters, args.min_iters, args.limits, args.core_ratio, args.repeat)
+        try:
+            names = resolve_pair(args.pair)
+            samples = parse_samples(args.pair, args.samples)
+        except ValueError as error:
+            make.error(str(error))
+        pack_assets(build, args.models or build / "models", args.data, [samples[name] for name in names],
+                    target, args.cases, args.warmup_iters, args.min_iters, args.limits,
+                    args.core_ratio, args.repeat, pair=names)
     else:
         run(build, target, args.timeout, args.dry_run, args.session, args.report_only_accuracy,
             args.mem_bw_bytes_per_kcycle)

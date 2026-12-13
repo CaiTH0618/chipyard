@@ -5,15 +5,9 @@ from dataclasses import replace
 from .contract import VALUES
 from .program import DMA_COPY_1D, DMA_COPY_2D, ST, SHARED_BUS, WORK, Program
 
-CUTS = {
-    "pointnet": ("bmm", "bmm_1", "amax_2"),
-    "mobilenet_v2": ("features_2_conv_2", "add_2", "add_7"),
-}
-
-
-def partition_stages(model, stages):
+def partition_stages(stages, cuts):
     ends = {stage.name: i + 1 for i, stage in enumerate(stages)}
-    cuts = [0, *(ends[name] for name in CUTS[model]), len(stages)]
+    cuts = [0, *(ends[name] for name in cuts), len(stages)]
     return [stages[a:b] for a, b in zip(cuts, cuts[1:])]
 
 
@@ -23,22 +17,62 @@ def place_activations(stages, tensors, target, external, capacity):
     live = []
     placements = {}
     peak = 0
+    lifetimes = {}
     for i, stage in enumerate(stages):
-        name = stage.name
-        tensor = tensors[name]
-        if name in external or name not in ends or tensor.region != WORK:
-            continue
-        size = tensor.size(target)
         live = [entry for entry in live if entry[2] >= i]
-        offset = 0
-        for start, stop, _ in sorted(live):
-            if offset + size <= start:
-                break
-            offset = stop
-        if offset + size <= capacity:
-            live.append((offset, offset + size, ends[name]))
-            placements[name] = replace(tensor, region=SHARED_BUS, offset=offset)
-            peak = max(peak, offset + size)
+        temporary = stage.name + ".partial"
+        names = [(stage.name, ends.get(stage.name))]
+        if temporary in tensors:
+            names.append((temporary, i))
+        for name, last in names:
+            tensor = tensors[name]
+            if name in external or last is None or tensor.region != WORK:
+                continue
+            size = tensor.size(target)
+            lifetimes[name] = i, last
+            offset = 0
+            for start, stop, _ in sorted(live):
+                if offset + size <= start:
+                    break
+                offset = stop
+            if offset + size <= capacity:
+                live.append((offset, offset + size, last))
+                placements[name] = replace(tensor, region=SHARED_BUS, offset=offset)
+                peak = max(peak, offset + size)
+
+    # A fused MLP can address its normalization input and FP32 scratch one
+    # row at a time. Keep whole-tensor placements and use their remaining gaps.
+    producer = {stage.name: stage for stage in stages}
+    consumers = Counter(name for stage in stages for name in stage.inputs)
+    for stage in stages:
+        partial = stage.name + ".partial"
+        if partial not in tensors:
+            continue
+        src = stage.inputs[0]
+        names = [partial]
+        if src in producer and producer[src].kind == "layer_norm" and consumers[src] == 1:
+            names.insert(0, src)
+        for name in names:
+            if name in placements or name not in lifetimes:
+                continue
+            first, last = lifetimes[name]
+            tensor = tensors[name]
+            pitch = tensor.pitch(target)
+            occupied = sorted((other.offset, other.offset + other.size(target))
+                              if not other.shared_rows else
+                              (other.shared_offset, other.shared_offset + other.shared_rows * other.pitch(target))
+                              for key, other in placements.items()
+                              if lifetimes[key][0] <= last and first <= lifetimes[key][1])
+            offset = 0
+            best_rows, best_offset = 0, 0
+            for start, stop in [*occupied, (capacity, capacity)]:
+                rows = min(tensor.rows, (start - offset) // pitch)
+                if rows > best_rows:
+                    best_rows, best_offset = rows, offset
+                offset = max(offset, stop)
+            if best_rows:
+                placements[name] = replace(tensor, shared_rows=best_rows, shared_offset=best_offset)
+                peak = max(peak, best_offset + best_rows * pitch)
     return placements, peak
 
 

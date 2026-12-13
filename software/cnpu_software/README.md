@@ -20,7 +20,7 @@ make -C software/cnpu_software prepare
 make -C software/cnpu_software check
 ```
 
-`prepare` 检查 PointNet 和 MobileNetV2 的 SimpleNNs 导出目录中的 `manifest.json` 是否可读，并创建本地的 `models/` 和 `runs/` 产物目录。数据默认来自 `~/proj/SimpleNNs/for_npu`，可通过 `CNPU_DATA_ROOT=/path/to/for_npu` 覆盖。`BUILD_DIR` 可覆盖默认的 `build/cnpu_software/`。
+`prepare` 检查 PointNet、MobileNetV2、ResNet50 和 ViT-B/16 的 SimpleNNs 导出清单是否可读，并创建本地的 `models/` 和 `runs/` 产物目录。数据默认来自 `~/proj/SimpleNNs/for_npu`，可通过 `CNPU_DATA_ROOT=/path/to/for_npu` 覆盖。`BUILD_DIR` 可覆盖默认的 `build/cnpu_software/`。
 
 `check` 运行当前编译器、算子、SharedSPM 租约和 Rocket 调度回归。完整模型验收使用 `compile` 新编生成物，再用 `check-model` 校验。
 
@@ -28,7 +28,7 @@ make -C software/cnpu_software check
 
 生成的模型包放在 `build/cnpu_software/models/<model>/`，其 `bundle.json` 记录源导出、编译目标和执行变体。实验 ELF 和调度性能表放在 `build/cnpu_software/`。每次板测的 `run.json`、结果和按需采集的 trace 放在 `build/cnpu_software/runs/<run-id>/`。
 
-`make compile` 按源码依赖刷新 `target.json`。当前模型包需要匹配该目标和 SRAM 限额；旧包须从原模型导出重编。此前的 MLP、ResNet50、ViT-B/16 及旧板端测试入口已退役，可在 Chipyard 提交 `09d7ffde` 和 CNPU 子模块提交 `2fe9b99` 查到。SimpleNNs 导出清单的格式号独立校验。
+`make compile` 按源码依赖刷新 `target.json`。模型包需要匹配该目标和 SRAM 限额。此前的双核板测入口可在 Chipyard 提交 `09d7ffde` 的父提交查到，旧包须从原模型导出重编。SimpleNNs 导出清单的格式号独立校验。
 
 指令编码、镜像头常量和上下文寄存器位于 [`cnpu-contract.properties`](../../generators/cnpu/src/main/resources/cnpu-contract.properties)。RTL 与 Python 读取同一份定义，C 头文件和 Host/Rocket 消息布局在打包时生成。改变接口编码或语义时，同步更新共享定义；内部实现优化不需要改指纹。Host 在调用 CFOS 前校验 ELF 与打包计划，Rocket 在写入 CNPU `START` 前校验硬件指纹。
 
@@ -60,6 +60,21 @@ make -C software/cnpu_software check-model MODEL=mobilenet_v2 SAMPLES="0 16 8067
 离线验证对照 stem、首个 depthwise、第一个融合 expand/depthwise 的输出、首个残差、全局平均池化和 logits。首个残差的最大绝对误差上限为 0.25，MAE 上限为 0.01。其余检查点和最终 logits 的阈值与 PointNet 相同。可用 `FUSION=off` 关闭相邻层融合。
 
 
+## ResNet50 和 ViT-B/16 离线编译
+
+```sh
+make -C software/cnpu_software compile MODEL=resnet50
+make -C software/cnpu_software check-model MODEL=resnet50 SAMPLES="0 16 8067"
+make -C software/cnpu_software compile MODEL=vit_b_16
+make -C software/cnpu_software check-model MODEL=vit_b_16 SAMPLES="0 16 8067"
+```
+
+ResNet50 使用折叠 BN 的 TorchVision v1.5 导出。Host 每四个 FP16 RGB 像素打包为一个 DMA 拍。首层按每像素四个通道槽计算，首层和残差块的空间卷积均在私有 Scratchpad 中补零。步长为 2 的 1×1 捷径先采样输入像素，再跨输出通道块复用。普通空间卷积按输出通道分块保留权重，容量不足时按卷积核行装载，并在一组输出行上复用。卷积核行之间保留 FP32 累加值，最后一行完成后舍入到 FP16。检查点覆盖首层 ReLU、MaxPool 和全局平均池化。
+
+ViT-B/16 使用 TorchVision `IMAGENET1K_V1` 导出，Host 将图像打包为 196 行 patch，每行按通道、高度、宽度排列。编译使用 CNPU 的行归一化和函数表指令，按 head 和 query 块执行注意力。默认将 MLP 扩维、GELU 和降维编译为一个内核。扩维可以分段加载权重，以便使用更宽的权重面板，同时在私有 Scratchpad 保留 FP32 累加值。扩维舍入为 FP16 后，激活块在私有 Scratchpad 内完成 GELU 并送入降维。编译器按估计搬运开销选择将降维的 FP32 部分和留在私有 Scratchpad，或写到 Shared SPM 和 HBM 工作区。降维末块才舍入到 FP16。MLP 的归一化输入和外置部分和支持按连续 token 行使用 Shared SPM 租约，超出租约的行走 HBM。检查点包括 patch 投影、位置编码、首个注意力及残差块，以及分类头所用 CLS token 的最终 LayerNorm。
+
+两个模型的最终输出都与 SimpleNNs 的参考 logits 比较，要求 Top-1 一致、MAE 不超过 0.01、最大绝对误差不超过 0.05。可加 `CORE_COUNTS=4 SHARED_SPM_MIB=1` 检查四核和 1 MiB 租约。
+
 ## 软件 SRAM 限额
 
 默认每核私有 Scratchpad 可用 **128 KiB**，整个应用可用 **1 MiB SharedSPM**。
@@ -80,7 +95,7 @@ make -C software/cnpu_software check-model MODEL=mobilenet_v2 SAMPLES="0 16 8067
     make -C software/cnpu_software check-model MODEL=mobilenet_v2 CORE_COUNTS="1 2 3 4" SHARED_SPM_MIB="0 0.25 0.5 0.75 1"
     make -C software/cnpu_software online-app
 
-改变私有容量需要重新编译两份模型包，再构建 CFOS ELF。编译器按限额选择
+改变私有容量需要重新编译所选的模型包，再构建 CFOS ELF。编译器按限额选择
 MatMul panel、卷积融合高度带与池化行块；低于实现最小工作集时报出所需容量。
 Host 拒绝以不同 SRAM 配置编译的模型包组合。模型包、运行计划和测试归档均包含
 SRAM 配置及其摘要。软件限制适用于通过该编译/打包流程提交的程序。
@@ -137,23 +152,29 @@ MobileNetV2 的 3×3 卷积用滚动行槽装载有效像素，展开与 depthwi
 
 ## Quad 静态并行实验
 
-默认实验是 PointNet 与 MobileNetV2 的静态资源划分矩阵。每核私有 Scratchpad 为 128 KiB，软件 SharedSPM 池为 1 MiB。核数比例 `1:3`、`2:2`、`3:1` 分别使用掩码 `0x1/0xe`、`0x5/0xa`、`0xb/0x4`，每个比例覆盖 `(0,0)`、`(0,1)`、`(0.25,0.75)`、`(0.5,0.5)`、`(0.75,0.25)`、`(1,0)` MiB 六档 SharedSPM 配额。完整矩阵有 18 个双模型场景和 30 个去重后的配额匹配独跑场景，不做在线调度或中途资源切换。
+用 `ONLINE_PAIR` 从 `pointnet`、`mobilenet_v2`、`resnet50`、`vit_b_16` 中选两个不同的模型。默认使用 PointNet 和 MobileNetV2。每核私有 Scratchpad 为 128 KiB，软件 SharedSPM 池为 1 MiB。核数比例 `1:3`、`2:2`、`3:1` 分别使用掩码 `0x1/0xe`、`0x5/0xa`、`0xb/0x4`，每个比例覆盖 `(0,0)`、`(0,1)`、`(0.25,0.75)`、`(0.5,0.5)`、`(0.75,0.25)`、`(1,0)` MiB 六档 SharedSPM 配额。完整矩阵有 18 个双模型场景和 30 个配额匹配的独跑场景，资源在各场景内固定。
 
 先重编两个模型包，再生成三个核比例、三个执行次序共九个批次。`SRAM_LIMITS` 应指向显式的 128 KiB/1 MiB 资源配置。
 
 ```sh
 make -C software/cnpu_software compile MODEL=pointnet SRAM_LIMITS=/path/resources.json
 make -C software/cnpu_software compile MODEL=mobilenet_v2 SRAM_LIMITS=/path/resources.json
-make -C software/cnpu_software static-apps SRAM_LIMITS=/path/resources.json
+make -C software/cnpu_software static-apps SRAM_LIMITS=/path/resources.json \
+  ONLINE_PAIR="pointnet mobilenet_v2" ONLINE_SAMPLES="pointnet=0 mobilenet_v2=0"
 ```
 
-批次位于 `build/cnpu_software/static_partition/<ratio>/repeat_<0..2>/`，各自包含 `target.json`、资源配置以及 `online/plan.json`、`online/app.elf` 和输入。每批有 6 个并行和 10 个独跑场景；重复编号控制六个并行场景的循环移位次序。构建结束时生成 `static_partition/manifest.json`，记录每批计划与 ELF 摘要。`ONLINE_CORE_RATIO=1:3 ONLINE_REPEAT=0` 可用 `online-app` 单独构建一批；省略核比例时构建完整的 48 场景矩阵。`ONLINE_SAMPLES`、`ONLINE_WARMUP_ITERS` 和 `ONLINE_MIN_ITERS` 默认分别为 `0 0`、1 和 10。
+模型槽位按模型注册表排列，顺序为 PointNet、MobileNetV2、ResNet50、ViT-B/16。调换输入顺序得到同一模型对。`1:3` 中第一个数字对应槽位 A。建议用 `MODEL=ID` 指定样本。原来的两个位置参数仍按命令中的模型顺序对应，省略时两个模型都用样本 0。
+
+批次写到 `build/cnpu_software/static_partition/pairs/<pair-id>/<ratio>/repeat_<0..2>/`。每批包含 `target.json`、显式资源配置以及 `online/plan.json`、`online/app.elf` 和输入。每批有 6 个并行和 10 个独跑场景，三个重复依次循环移位六个并行场景的执行顺序。模型对目录中的 `manifest.json` 记录模型顺序和每批计划与 ELF 的摘要。显式设置 `STATIC_BUILD_DIR` 可指定批次所在的目录。
+
+`ONLINE_CORE_RATIO=1:3 ONLINE_REPEAT=0` 可用 `online-app` 单独构建一批。省略核比例时构建完整的 48 场景矩阵。`ONLINE_WARMUP_ITERS` 和 `ONLINE_MIN_ITERS` 默认分别为 1 和 10。
 
 板上已有与 `target.json` 指纹匹配的 Quad bitstream 时，按 [Chipyard 到 VCU128 FPGA](../../CHIPYARD_TO_FPGA.md#用-cfos-跑实验) 检查 CFOS 状态。在 Chipyard 环境中进入 `software/cnpu_software`，对每个批次执行以下命令；`--build` 指向批次目录而不是其 `online/` 子目录。`run --timeout` 默认等待 3,600 秒。
 
 ```sh
-python3 -B -m online.host --build ../../build/cnpu_software/static_partition/1_3/repeat_0 run --dry-run
-python3 -B -m online.host --build ../../build/cnpu_software/static_partition/1_3/repeat_0 run
+pair_root=../../build/cnpu_software/static_partition/pairs/pointnet__mobilenet_v2
+python3 -B -m online.host --build "$pair_root/1_3/repeat_0" run --dry-run
+python3 -B -m online.host --build "$pair_root/1_3/repeat_0" run --mem-bw-bytes-per-kcycle 2560
 ```
 
 正式性能运行应使用完整数值验收。`run --report-only-accuracy` 仅用于诊断，它保留 Top-1、MAE、最大误差和独跑输出一致性结果，不作为正式通过依据。
@@ -162,15 +183,19 @@ Host 核对模型包摘要并生成资源变体和镜像流量表。Rocket 独�
 
 每次运行保存在对应批次的 `runs/<run-id>/`。`plan.json` 记录场景和镜像流量，`result.bin` 保存定长报告和最近完整输出，`cfos.log` 保存提交日志，`run.json` 汇总测量和数值验收。周期使用 Rocket `rdcycle`。稳态单轮周期由首末完整推理的完成时间差除以间隔轮数得到；Weighted Speedup 使用同次运行中物理掩码、配额、偏移和事件基址均匹配的独跑基线。
 
-九个批次各完成一次后，将全部运行目录传给汇总命令：
+九个批次各完成一次后，将每批一个通过验收的运行目录传给汇总命令。下例适用于每批目录只有一个运行记录的情况。
 
 ```sh
 python3 -B -m online.host summarize \
-  ../../build/cnpu_software/static_partition/{1_3,2_2,3_1}/repeat_{0,1,2}/runs/* \
-  --output ../../build/cnpu_software/static_partition/summary
+  "$pair_root"/{1_3,2_2,3_1}/repeat_{0,1,2}/runs/* \
+  --campaign "$pair_root/campaigns/20261211-bw-2560"
 ```
 
-汇总要求三种核比例和重复 0、1、2 全部存在，且目标、模型、输入和 SRAM 摘要一致。输出包括 18 行 `pair_results.csv`、30 行 `solo_results.csv`、`traffic.csv`、逐次 `raw_results.json` 和 `summary.json`。先在每次运行内计算两模型相对同核比例 `(0,0)` 的吞吐倍率、等权平均收益、双流总吞吐和 Weighted Speedup，再报告中位数与范围。最优划分按等权平均收益的中位数选择；范围重叠或三次配对差值方向不一致时标为未观察到稳定优势。设备周期跨上下文相加，可大于窗口墙钟周期。
+`--campaign` 在指定目录保存 `runs.txt` 和 `summary/`，也可用 `--output` 直接指定汇总目录。汇总要求三种核比例和重复 0、1、2 全部存在，且目标、模型顺序、样本、输入、SRAM 配置和带宽档位一致。不同带宽档位可以复用同一套批次，并各自保存在不同的实验目录。
+
+汇总包括 18 行 `pair_results.csv`、30 行 `solo_results.csv`、`traffic.csv`、逐次 `raw_results.json` 和 `summary.json`。双模型报告用 `model_a`、`model_b` 标明模型 ID，并用同样前缀标明各自的配额和延迟。旧板测目录可直接汇总。依赖 PointNet 和 MobileNetV2 旧列名的脚本可以加 `--legacy-columns` 生成原格式。
+
+先在每次运行内计算两模型相对同核比例 `(0,0)` 的吞吐倍率、等权平均收益、双流总吞吐和 Weighted Speedup，再报告中位数与范围。最优划分按等权平均收益的中位数选择。范围重叠或三次配对差值方向不一致时标为未观察到稳定优势。设备周期跨上下文相加，可大于窗口墙钟周期。
 
 ## MXU 与 Quad RTL 回归
 

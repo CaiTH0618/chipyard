@@ -51,6 +51,11 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
     bindings = []
     binding_ids = {}
     work_bytes = 0
+    temporaries = {stage.name + ".partial": Tensor(stage.rows, stage.temporary_cols, WORK)
+                   for stage in stages if getattr(stage, "temporary_cols", 0)}
+    # Each temporary is private to one stage, so all stages can reuse the same HBM span.
+    tensors.update(temporaries)
+    work_bytes = max((tensor.size(target) for tensor in temporaries.values()), default=0)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".compile-", dir=output.parent) as tmp:
         staging = Path(tmp)
@@ -72,43 +77,48 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
                 return binding_ids[key]
 
             if layout != "short":
-                parts = partition_stages(model_name, stages)
+                parts = partition_stages(stages, adapter.SEGMENT_CUTS)
                 for stage in stages:
                     region = OUTPUT if stage.name == output_name else WORK
                     dst = Tensor(stage.rows, stage.cols, region, work_bytes if region == WORK else 0)
                     if region == WORK:
                         work_bytes += dst.size(target)
                     tensors[stage.name] = dst
-                checkpoints = ({"bmm", "bmm_1", "amax", "amax_1", "amax_2"} if model_name == "pointnet"
-                               else {"features_0_2", "features_1_conv_0_2", "features_2_conv_1_2",
-                                     "add", "adaptive_avg_pool2d"})
                 last_use = {name: i for i, part in enumerate(parts) for stage in part for name in stage.inputs}
                 for i, part in enumerate(parts):
                     outputs = [stage.name for stage in part]
                     inside = set(outputs)
                     upstream = sorted({src for stage in part for src in stage.inputs if src not in inside})
                     live_out = [name for name in outputs if last_use.get(name, -1) > i or name == output_name]
-                    external = set(live_out) | checkpoints
+                    external = set(live_out) | adapter.CHECKPOINTS
                     variants = []
                     for cores in range(1, target.cores + 1):
                         plans = {}
                         for capacity in capacities:
                             placed, peak = place_activations(part, tensors, target, external, capacity if layout == "resident" else 0)
-                            key = tuple((name, tensor.offset) for name, tensor in placed.items())
+                            key = tuple(placed.items())
                             if key not in plans:
                                 composed = compose(part, target, weight, {**tensors, **placed}, cores)
                                 variant = {
                                     "core_count": cores, "shared_spm_lease_bytes": [], "shared_spm_bytes": peak,
                                     "dma_required": 0, "event_count": cores if len(part) > 1 else 0,
                                     "roles": [{"binding": store(program)} for program in composed],
-                                    "resident_tensors": list(placed),
+                                    "resident_tensors": [name for name, tensor in placed.items()
+                                                         if not tensor.shared_rows or tensor.shared_rows == tensor.rows],
                                 }
+                                prefixes = {name: tensor.shared_rows for name, tensor in placed.items()
+                                            if 0 < tensor.shared_rows < tensor.rows}
+                                if prefixes:
+                                    variant["resident_prefix_rows"] = prefixes
                                 plans[key] = variant
                                 variants.append(variant)
                             plans[key]["shared_spm_lease_bytes"].append(capacity)
                     segments.append({"name": part[-1].name, "nodes": [n for st in part for n in st.nodes],
                                      "inputs": upstream, "output": outputs[-1], "stage_outputs": outputs,
                                      "live_out": live_out, "variants": variants})
+                    scratch = [name + ".partial" for name in outputs if name + ".partial" in temporaries]
+                    if scratch:
+                        segments[-1]["temporaries"] = scratch
             else:
                 for stage in stages:
                     if stage.name == output_name:
@@ -185,6 +195,9 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
                                 distinct[key] = variant
                     segments.append({"name": stage.name, "nodes": stage.nodes, "inputs": stage.inputs,
                                      "output": stage.name, "variants": variants})
+                    scratch = stage.name + ".partial"
+                    if scratch in temporaries:
+                        segments[-1]["temporaries"] = [scratch]
                     tensors[stage.name] = dst
         (staging / "weights.bin").write_bytes(weights_data)
         bundle = {

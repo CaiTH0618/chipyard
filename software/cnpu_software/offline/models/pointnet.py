@@ -6,6 +6,9 @@ from ..backend.kernels import matmul
 from ..backend.tiling import partition
 from . import export
 
+SEGMENT_CUTS = ("bmm", "bmm_1", "amax_2")
+CHECKPOINTS = {"bmm", "bmm_1", "amax", "amax_1", "amax_2"}
+
 
 @dataclass
 class Stage:

@@ -126,19 +126,23 @@ def check_bundle(model_name, source, package, samples, *, expected_target, count
                 tensor = tensors[segment["output"]]
                 inputs = [(WEIGHTS, 0, len(weights))]
                 resident = set(variant.get("resident_tensors", ()))
+                prefixes = variant.get("resident_prefix_rows", {})
                 names = [name for name in segment.get("stage_outputs", (segment["output"],)) if name not in resident]
 
                 def extent(name):
                     t = tensors[name]
-                    return t["region"], t["offset"], t["offset"] + t["rows"] * t["pitch"]
+                    return (t["region"], t["offset"] + prefixes.get(name, 0) * t["pitch"],
+                            t["offset"] + t["rows"] * t["pitch"])
 
                 extra = [extent(name) for name in names if name != segment["output"]]
+                scratch = [extent(name) for name in segment.get("temporaries", ()) if name not in resident]
                 inputs.extend(map(extent, segment["inputs"]))
                 inputs.extend(extra)
+                inputs.extend(scratch)
                 machine.audit_group(group, tensor["region"], tensor["offset"],
                                     tensor["rows"] * tensor["pitch"], inputs=inputs, shared=shared,
-                                    extra_outputs=extra)
-                stages.append((name, names, group, shared))
+                                    extra_outputs=extra, temporaries=scratch)
+                stages.append((name, names, group, shared, prefixes))
                 active_masks.add(sum(1 << core for core in group))
             except (ValueError, KeyError, IndexError, struct.error) as error:
                 raise ValueError(f"{name}: {error}") from error
@@ -154,11 +158,11 @@ def run_samples(machine, adapter, source, manifest, tensors, src, dst, stages, s
                 input_buffer, work, output, checkpoint_limits, seed):
     for sample in samples:
         raw = export.read_sample(source, manifest, "inputs", sample)
-        input_buffer[:] = export.pack_sample(raw, src)
+        input_buffer[:] = export.pack_input(adapter, raw, src)
         checkpoints = adapter.reference_checkpoints(source, manifest, raw)
         work[:] = b"\x00\x7e" * (len(work) // 2)
         output[:] = b"\x00\x7e" * (len(output) // 2)
-        for index, (name, outputs, group, shared) in enumerate(stages):
+        for index, (name, outputs, group, shared, prefixes) in enumerate(stages):
             try:
                 machine.execute_group(group, shared=shared, seed=seed + index)
             except (ValueError, KeyError) as error:
@@ -166,7 +170,7 @@ def run_samples(machine, adapter, source, manifest, tensors, src, dst, stages, s
             for output_name in outputs:
                 tensor = tensors[output_name]
                 data = work if tensor["region"] == WORK else output
-                for row in range(tensor["rows"]):
+                for row in range(prefixes.get(output_name, 0), tensor["rows"]):
                     base = tensor["offset"] + row * tensor["pitch"]
                     values = struct.unpack_from(f"<{tensor['cols']}e", data, base)
                     if not all(map(math.isfinite, values)):

@@ -6,6 +6,9 @@ from ..backend.kernels import convolution, expand_depthwise, matmul, pooling
 from ..backend.tiling import partition
 from . import export
 
+SEGMENT_CUTS = ("features_2_conv_2", "add_2", "add_7")
+CHECKPOINTS = {"features_0_2", "features_1_conv_0_2", "features_2_conv_1_2", "add", "adaptive_avg_pool2d"}
+
 # The first residual has a wider range and includes rounding differences from
 # both branches of the independently evaluated prefix.
 CHECKPOINT_MAX_ERRORS = {"add": 0.25}
@@ -179,7 +182,6 @@ def reference_checkpoints(directory, manifest, raw):
     x = np.frombuffer(raw, dtype="<f2").reshape(3, 224, 224).transpose(1, 2, 0)
     values = {manifest["graph_input"]: x}
     checkpoints = {}
-    names = {"features_0_2", "features_1_conv_0_2", "add", "features_2_conv_1_2", "adaptive_avg_pool2d"}
     for node in manifest["layers"]:
         name, kind = node["name"], node["type"]
         operands = [values[key] for key in node["inputs"]]
@@ -210,7 +212,7 @@ def reference_checkpoints(directory, manifest, raw):
             value = src.reshape(1, -1)
         else:
             raise ValueError(f"{name}: unsupported reference operation {kind}")
-        if name in names:
+        if name in CHECKPOINTS:
             checkpoints[name] = value.reshape(-1, value.shape[-1])
         values[name] = value
     return checkpoints

@@ -12,7 +12,7 @@ from cnpu_fixtures import quad
 from offline.backend.binder import ImageBinder, Lease, RELOCATION, write_relocations
 from offline.backend.program import EVENT, INPUT, LD, OUTPUT, SHARED_BUS, SHARED_LOCAL, ST, WEIGHTS, WORK, Program
 from offline.sim.interpreter import Interpreter
-from online.host.runner import CASE_BYTES, MAGIC, NAMES, REPORT, WINDOW, compare_solo, default_cases, read_report, read_window, run, solo_key
+from online.host.runner import CASE_BYTES, MAGIC, DEFAULT_PAIR, REPORT, WINDOW, compare_solo, default_cases, read_report, read_window, run, solo_key
 from offline.backend.resources import Limits
 from online.host.wire import write_header
 
@@ -159,10 +159,11 @@ class OnlineWindow(unittest.TestCase):
                 run(build, target, timeout=1, dry_run=True)
 
     def test_accuracy_can_be_reported_without_failing_the_run(self):
-        name = NAMES[0]
+        name = DEFAULT_PAIR[0]
         offset = REPORT.size + CASE_BYTES
         meta = {"output_bytes": offset + 4,
-                "models": [{"name": name, "output_cols": 2, "reference_hex": struct.pack("<2e", 3, 0).hex()}],
+                "models": [{"name": model, "output_cols": 2, "reference_hex": struct.pack("<2e", 3, 0).hex()}
+                           for model in DEFAULT_PAIR],
                 "scenarios": [{"name": "solo", "outputs": {name: offset},
                                "phases": [{name: {"mask": 1, "lease_mib": 0, "lease_offset": 0, "event_base": 0}}],
                                "min_iters": 1}]}
@@ -228,20 +229,20 @@ int main(void)
             subprocess.run([str(binary)], check=True)
 
     def test_window_report_and_matching_solo_comparison(self):
-        pointnet, mobile = NAMES
+        first, second = names = ("resnet50", "vit_b_16")
         report = [1000, 850, 40, 35, 5, 5, 104, 0, 4, 52, 100, 700, 0, 2, 52, 300, 800, 0]
-        resources = {pointnet: {"mask": 5, "lease_mib": 1, "lease_offset": 0, "event_base": 0},
-                     mobile: {"mask": 10, "lease_mib": 3, "lease_offset": 1 << 20, "event_base": 16}}
-        window = read_window(WINDOW.pack(*report), 0, resources)
-        self.assertEqual(window["streams"][pointnet]["avg_iter_cycles"], 200)
-        self.assertEqual(window["streams"][mobile]["avg_iter_cycles"], 500)
+        resources = {first: {"mask": 5, "lease_mib": 1, "lease_offset": 0, "event_base": 0},
+                     second: {"mask": 10, "lease_mib": 3, "lease_offset": 1 << 20, "event_base": 16}}
+        window = read_window(WINDOW.pack(*report), 0, resources, names)
+        self.assertEqual(window["streams"][first]["avg_iter_cycles"], 200)
+        self.assertEqual(window["streams"][second]["avg_iter_cycles"], 500)
         self.assertEqual(window["device_pct"], 85)
-        solo = {solo_key(pointnet, resources[pointnet]): 150, solo_key(mobile, resources[mobile]): 400}
+        solo = {solo_key(first, resources[first]): 150, solo_key(second, resources[second]): 400}
         compare_solo(window, resources, solo)
         self.assertAlmostEqual(window["weighted_speedup"], 1.55)
         report[-1] = 1
         with self.assertRaisesRegex(ValueError, "inconsistent window report"):
-            read_window(WINDOW.pack(*report), 0, resources)
+            read_window(WINDOW.pack(*report), 0, resources, names)
         cases = default_cases()
         solos = {next(iter(phases[0].items())) for phases in cases.values() if len(phases[0]) == 1}
         for phases in cases.values():

@@ -8,12 +8,10 @@ import subprocess
 
 from offline.analyze import COLUMNS
 from offline.backend.resources import MIB
-from .runner import NAMES, RATIOS, app_marker, solo_key
+from .runner import DEFAULT_PAIR, RATIOS, app_marker, pair_id, plan_pair, solo_key
 
 
-PREFIX = {"pointnet": "pn", "mobilenet_v2": "mb"}
-PAIR_METRICS = ("pn_iter_cycles", "mb_iter_cycles", "pn_hbm_speedup", "mb_hbm_speedup",
-                "overall_hbm_speedup", "total_throughput_per_mcycle", "weighted_speedup",
+PAIR_METRICS = ("overall_hbm_speedup", "total_throughput_per_mcycle", "weighted_speedup",
                 "device_pct", "bind_pct", "lease_pct", "submit_pct", "ack_pct")
 SOLO_METRICS = ("iter_cycles", "total_throughput_per_mcycle", "device_pct", "bind_pct", "lease_pct",
                 "submit_pct", "ack_pct")
@@ -52,33 +50,37 @@ def load_run(directory):
         raise ValueError(f"{directory}: not a single-ratio static-partition run")
     if record.get("cfos_exit") or record.get("error") or record.get("report_only_accuracy"):
         raise ValueError(f"{directory}: run did not pass full accuracy and execution checks")
+    names = plan_pair(plan)
+    rate = record.get("mem_bw_bytes_per_kcycle", "off")
+    bandwidth = 0 if rate == "off" else int(str(rate), 0)
     pairs, solos = {}, {}
     for case in record["cases"]:
         resources = case["resources"][0]
         if case["phases"] or case["switch_costs"] is not None:
             raise ValueError(f"{directory}: resource switching is not part of the static experiment")
         if len(resources) == 2:
-            quota = tuple(resources[name]["lease_bytes"] for name in NAMES)
+            quota = tuple(resources[name]["lease_bytes"] for name in names)
             pairs[quota] = case
         else:
             name, resource = next(iter(resources.items()))
             solos[solo_key(name, resource)] = case
     if len(pairs) != 6 or len(solos) != 10 or (0, 0) not in pairs:
         raise ValueError(f"{directory}: expected six pair and ten deduplicated solo scenarios")
-    fingerprint = (plan["target_tag"], plan["resources_sha256"], plan["input_sha256"],
+    fingerprint = (plan["target_tag"], plan["resources_sha256"], plan["input_sha256"], bandwidth,
                    tuple((model["name"], model["sample"], model["bundle_sha256"], model["reference_hex"])
                          for model in plan["models"]))
     return {"directory": directory, "record": record, "plan": plan, "ratio": ratio, "repeat": repeat,
-            "fingerprint": fingerprint, "pairs": pairs, "solos": solos}
+            "fingerprint": fingerprint, "names": names, "bandwidth": bandwidth, "pairs": pairs, "solos": solos}
 
 
-def pair_row(run, quota, case):
+def pair_row(run, quota, case, prefixes):
     baseline = run["pairs"][(0, 0)]
-    row = {"core_ratio": run["ratio"], "repeat": run["repeat"],
-           "pn_lease_mib": quota[0] / MIB, "mb_lease_mib": quota[1] / MIB}
+    row = {"core_ratio": run["ratio"], "repeat": run["repeat"]}
+    row.update({f"{prefix}_lease_mib": size / MIB for prefix, size in zip(prefixes, quota, strict=True)})
+    if prefixes == ("model_a", "model_b"):
+        row.update(zip(prefixes, run["names"], strict=True))
     speedups = []
-    for name in NAMES:
-        prefix = PREFIX[name]
+    for prefix, name in zip(prefixes, run["names"], strict=True):
         flow = case["streams"][name]
         cycles = flow["avg_iter_cycles"]
         baseline_cycles = baseline["streams"][name]["avg_iter_cycles"]
@@ -152,6 +154,7 @@ def create_manifest(root):
             plan_bytes = (assets / "plan.json").read_bytes()
             plan = json.loads(plan_bytes)
             app = assets / "app.elf"
+            names = plan_pair(plan)
             if plan["experiment"] != {"name": "static_partition", "core_ratio": ratio, "repeat": repeat}:
                 raise ValueError(f"{directory}: incorrect experiment identity")
             if app_marker(plan_bytes).encode() not in app.read_bytes():
@@ -176,17 +179,18 @@ def create_manifest(root):
                     unique_solos.add((ratio, *key))
             for case in pairs:
                 resources = case["phases"][0]
-                quota = tuple(resources[name]["lease_bytes"] for name in NAMES)
+                quota = tuple(resources[name]["lease_bytes"] for name in names)
                 if repeat == 0:
                     unique_pairs.add((ratio, quota))
-                for name in NAMES:
+                for name in names:
                     resource = resources[name]
                     key = (name, resource["mask"], resource["lease_bytes"], resource["lease_offset"],
                            resource["event_base"])
                     if key not in solo_keys:
                         raise ValueError(f"{directory}: missing matched solo for {key}")
             identities.add((plan["target_tag"], plan["resources_sha256"], plan["input_sha256"],
-                            tuple(model["bundle_sha256"] for model in plan["models"])))
+                            tuple((model["name"], model["sample"], model["bundle_sha256"])
+                                  for model in plan["models"])))
             batches.append({"core_ratio": ratio, "repeat": repeat, "directory": str(directory.relative_to(root)),
                             "plan_sha256": hashlib.sha256(plan_bytes).hexdigest(),
                             "elf_sha256": hashlib.sha256(app.read_bytes()).hexdigest(), "elf_bytes": app.stat().st_size,
@@ -196,7 +200,7 @@ def create_manifest(root):
         raise ValueError("inconsistent or incomplete static-partition build")
     first = json.loads((root / "1_3/repeat_0/online/plan.json").read_text())
     record = {
-        "experiment": "static_partition", "target_tag": first["target_tag"],
+        "experiment": "static_partition", "pair_id": pair_id(plan_pair(first)), "target_tag": first["target_tag"],
         "resources": first["resources"], "resources_sha256": first["resources_sha256"],
         "input_sha256": first["input_sha256"],
         "models": [{"name": model["name"], "sample": model["sample"], "bundle_sha256": model["bundle_sha256"]}
@@ -213,7 +217,7 @@ def create_manifest(root):
     print(f"Static-partition manifest written to {root / 'manifest.json'}")
 
 
-def summarize(directories, output):
+def summarize(directories, output, *, legacy_columns=False):
     runs = [load_run(directory) for directory in directories]
     grouped = {}
     for run in runs:
@@ -225,18 +229,31 @@ def summarize(directories, output):
     if set(grouped) != expected:
         raise ValueError("summarize requires all three core ratios and repeats 0, 1 and 2")
     if len({run["fingerprint"] for run in runs}) != 1:
-        raise ValueError("runs use different targets, inputs, models or SRAM limits")
+        raise ValueError("runs use different targets, inputs, models, SRAM limits or bandwidth caps")
+    names = runs[0]["names"]
+    if legacy_columns and names != DEFAULT_PAIR:
+        raise ValueError("legacy columns require the PointNet/MobileNetV2 model order")
+    prefixes = ("pn", "mb") if legacy_columns else ("model_a", "model_b")
+    lease_keys = tuple(f"{prefix}_lease_mib" for prefix in prefixes)
+    pair_metrics = tuple(f"{prefix}_{metric}" for metric in ("iter_cycles", "hbm_speedup")
+                         for prefix in prefixes) + PAIR_METRICS
+    pair_keys = ("core_ratio", *lease_keys)
+    if not legacy_columns:
+        pair_keys += prefixes
+
+    def quota_of(row):
+        return tuple(row[key] for key in lease_keys)
 
     raw_pairs, raw_solos = [], []
     for ratio in RATIOS:
         for repeat in range(3):
             run = grouped[ratio, repeat]
-            raw_pairs.extend(pair_row(run, quota, case) for quota, case in run["pairs"].items())
+            raw_pairs.extend(pair_row(run, quota, case, prefixes) for quota, case in run["pairs"].items())
             raw_solos.extend(solo_row(run, key, case) for key, case in run["solos"].items())
-    raw_pairs.sort(key=lambda row: (row["core_ratio"], row["repeat"], row["pn_lease_mib"], row["mb_lease_mib"]))
+    raw_pairs.sort(key=lambda row: (row["core_ratio"], row["repeat"], *quota_of(row)))
     raw_solos.sort(key=lambda row: (row["core_ratio"], row["repeat"], row["model"], row["lease_mib"],
                                     row["lease_offset"]))
-    pair_results = aggregate(raw_pairs, ("core_ratio", "pn_lease_mib", "mb_lease_mib"), PAIR_METRICS)
+    pair_results = aggregate(raw_pairs, pair_keys, pair_metrics)
     solo_results = aggregate(raw_solos, ("core_ratio", "model", "mask", "lease_mib", "lease_offset", "event_base"),
                              SOLO_METRICS)
     if len(pair_results) != 18 or len(solo_results) != 30:
@@ -247,22 +264,22 @@ def summarize(directories, output):
     for ratio in RATIOS:
         candidates = [row for row in pair_results if row["core_ratio"] == ratio]
         best = max(candidates, key=lambda row: row["overall_hbm_speedup"]["median"])
-        identity = (best["pn_lease_mib"], best["mb_lease_mib"])
+        identity = quota_of(best)
         raw_best = [row for row in raw_pairs if row["core_ratio"] == ratio
-                    and (row["pn_lease_mib"], row["mb_lease_mib"]) == identity]
+                    and quota_of(row) == identity]
 
         def find(quota):
-            return next(row for row in candidates if (row["pn_lease_mib"], row["mb_lease_mib"]) == quota)
+            return next(row for row in candidates if quota_of(row) == quota)
 
         def raw_for(quota):
             return [row for row in raw_pairs if row["core_ratio"] == ratio
-                    and (row["pn_lease_mib"], row["mb_lease_mib"]) == quota]
+                    and quota_of(row) == quota]
 
         baseline = find((0, 0))
         same = find(proportional[ratio])
         equal = find((0.5, 0.5))
         conclusions[ratio] = {
-            "best_quota_mib": {"pointnet": identity[0], "mobilenet_v2": identity[1]},
+            "best_quota_mib": dict(zip(names, identity, strict=True)),
             "overall_hbm_speedup": best["overall_hbm_speedup"],
             "hbm_improvement_pct_median": 100 * (best["overall_hbm_speedup"]["median"] - 1),
             "total_throughput_per_mcycle": best["total_throughput_per_mcycle"],
@@ -281,7 +298,7 @@ def summarize(directories, output):
                     raise ValueError(f"inconsistent image traffic for {key}")
                 traffic[key] = entry
     traffic_rows = [{"model": key[0], **entry} for key, entry in sorted(
-        traffic.items(), key=lambda item: (NAMES.index(item[0][0]), item[0][1], item[0][2]))]
+        traffic.items(), key=lambda item: (names.index(item[0][0]), item[0][1], item[0][2]))]
 
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -294,5 +311,8 @@ def summarize(directories, output):
                          "directory": str(run["directory"]), "elf_sha256": run["record"]["elf_sha256"],
                          "board_session": run["record"]["board_session"]} for run in runs],
                "traffic_columns": COLUMNS}
+    if not legacy_columns:
+        summary.update({"pair_id": pair_id(names), "model_a": names[0], "model_b": names[1],
+                        "mem_bw_bytes_per_kcycle": runs[0]["bandwidth"]})
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"Static-partition summary written to {output}")

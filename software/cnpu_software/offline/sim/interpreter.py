@@ -9,6 +9,7 @@ from ..backend.mxu_run import decode_run, write_config
 from ..backend.audit import private_end
 from ..backend.contract import VALUES
 from ..backend.program import DMA_COPY_1D, DMA_COPY_2D, ENTRY, SHARED_BUS, read_header
+from . import vector as vector_isa
 from .sync_checker import GroupSync, SHARED_MEMBER
 
 
@@ -83,7 +84,8 @@ class Interpreter:
         copies, descriptor_sizes = {}, {}
         event_references = set()
         dma = {DMA_COPY_1D, DMA_COPY_2D}
-        vector = {VALUES[name] for name in ("VLD", "VST", "VFILL", "VCVT", "VADD", "VMUL", "VMIN", "VMAX")}
+        vector = {VALUES[name] for name in ("VLD", "VST", "VFILL", "VCVT", "VADD", "VSUB", "VMUL", "VMIN", "VMAX",
+                                             "VFLUT", "VFLUT_LOAD", "VRSQRT", "VNORM")}
         legal = (dma, {VALUES["MXU_CFG"], VALUES["MXU_RUN"]}, vector, dma)
         for stream, instructions in enumerate(streams):
             for index, (opcode, payload) in enumerate(instructions):
@@ -162,7 +164,8 @@ class Interpreter:
             members[(SHARED_MEMBER, index)] = program
         return members
 
-    def audit_group(self, programs, output_region, output_offset, output_bytes, *, inputs=None, shared=None, extra_outputs=()):
+    def audit_group(self, programs, output_region, output_offset, output_bytes, *, inputs=None, shared=None,
+                    extra_outputs=(), temporaries=()):
         if not programs or any(not 0 <= core < self.target.cores for core in programs):
             raise ValueError("invalid group members")
         end = output_offset + output_bytes
@@ -170,7 +173,7 @@ class Interpreter:
         if (output_offset < 0 or output_bytes <= 0 or output_offset % beat or output_bytes % beat
                 or end > len(self.regions[output_region])):
             raise ValueError("invalid group output range")
-        outputs = [(output_region, output_offset, end), *extra_outputs]
+        outputs = [(output_region, output_offset, end), *extra_outputs, *temporaries]
         writes = [[] for _ in outputs]
         members = self.group_members(programs, shared)
         for core, decoded in members.items():
@@ -199,7 +202,17 @@ class Interpreter:
                             if inputs is not None and not any(
                                     region == entry and lo <= start <= stop <= hi for entry, lo, hi in inputs):
                                 raise ValueError(f"core {core} reads outside the stage inputs")
-        for (_, cursor, end), entries in zip(outputs, writes, strict=True):
+        for (region, cursor, end), entries in zip(outputs, writes, strict=True):
+            if (region, cursor, end) in temporaries:
+                # Temporary data can be rewritten, but each core owns its own range.
+                high = cursor
+                owner = None
+                for start, stop, core in sorted(set(entries)):
+                    if start < high and core != owner:
+                        raise ValueError(f"core {core} writes another core's temporary data")
+                    if stop > high:
+                        high, owner = stop, core
+                continue
             for start, stop, core in sorted(entries):
                 if start < cursor:
                     raise ValueError(f"core {core} has an overlapping or out-of-range DMA write")
@@ -264,7 +277,7 @@ class Interpreter:
             rng.shuffle(order)
         dma_delays = {}
         config = [0] * (VALUES["MXU_CFG_LAST"] + 1)
-        regs = {}
+        regs, luts = {}, {}
         pcs = [0] * 4
         counters = [[0] * 8 for _ in streams]
 
@@ -391,6 +404,17 @@ class Interpreter:
                                                                b_offset + 16 * tap * run.k, (2, 16))
                                             value = accumulate_products(a_tap, b_tap, value)
                             output[:, columns] = value
+                elif opcode == VALUES["VNORM"]:
+                    if payload & 0xffffff:
+                        raise ValueError("invalid VNORM operands")
+                    vector_isa.normalize(raw, payload >> 24, self.target, span)
+                elif opcode == VALUES["VFLUT_LOAD"]:
+                    if payload & 0xfffffe:
+                        raise ValueError("invalid VFLUT_LOAD operands")
+                    offset = payload >> 24
+                    beat = self.target.vpu_read_beat
+                    span(offset, 1040, beat, beat)
+                    luts[payload & 1] = vector_isa.read_lut(raw, offset)
                 else:
                     dst, vl, upper = payload & 63, (payload >> 6) & 0xffff, payload >> 24
                     fmt = (payload >> 22) & 3
@@ -417,6 +441,15 @@ class Interpreter:
                         if src_fmt not in (0, 1) or src_fmt == fmt or dst == lhs:
                             raise ValueError("invalid VCVT operands")
                         regs[dst] = read_reg(lhs, vl, np.dtype("<f4" if src_fmt else "<f2")).astype(dtype)
+                    elif opcode == VALUES["VFLUT"]:
+                        slot = upper >> 6
+                        if fmt or slot not in luts:
+                            raise ValueError("invalid VFLUT operands or table slot")
+                        regs[dst] = vector_isa.apply_lut(luts[slot], read_reg(upper & 63, vl, dtype))
+                    elif opcode == VALUES["VRSQRT"]:
+                        if fmt != 1 or upper >= 64:
+                            raise ValueError("invalid VRSQRT operands")
+                        regs[dst] = np.float32(1) / np.sqrt(read_reg(upper, vl, dtype))
                     else:
                         lhs, rhs, mode = upper & 63, (upper >> 6) & 63, upper >> 14
                         widen_lhs, widen_rhs = bool(upper & 0x1000), bool(upper & 0x2000)
@@ -429,6 +462,8 @@ class Interpreter:
                             rhs, 1 if mode == 1 else vl, half if widen_rhs else dtype).astype(dtype, copy=False)
                         if opcode == VALUES["VADD"]:
                             value = left + right
+                        elif opcode == VALUES["VSUB"]:
+                            value = left - right
                         elif opcode == VALUES["VMUL"]:
                             value = left * right
                         else:

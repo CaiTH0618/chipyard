@@ -1,3 +1,3 @@
-from . import mobilenet_v2, pointnet
+from . import mobilenet_v2, pointnet, resnet50, vit_b_16
 
-MODELS = {"mobilenet_v2": mobilenet_v2, "pointnet": pointnet}
+MODELS = {"pointnet": pointnet, "mobilenet_v2": mobilenet_v2, "resnet50": resnet50, "vit_b_16": vit_b_16}

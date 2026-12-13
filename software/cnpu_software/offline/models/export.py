@@ -30,6 +30,20 @@ def read_weights(directory, layer, name, shape):
     return data
 
 
+def ordered_layers(manifest):
+    layers = manifest["layers"]
+    names = [layer["name"] for layer in layers]
+    known = {manifest["graph_input"]}
+    if names != manifest["forward_order"] or manifest["graph_output"] not in names:
+        raise ValueError("invalid model graph order")
+    for layer in layers:
+        name = layer["name"]
+        if name in known or not layer["inputs"] or not set(layer["inputs"]) <= known:
+            raise ValueError(f"{name}: invalid graph inputs or duplicate name")
+        known.add(name)
+    return layers
+
+
 def read_sample(directory, manifest, key, sample):
     if not 0 <= sample < manifest["num_samples"]:
         raise ValueError(f"sample {sample} out of range")
@@ -54,6 +68,10 @@ def pack_sample(raw, tensor):
             dst = i * pitch + 2 * c
             packed[dst:dst + 2] = raw[src:src + 2]
     return packed
+
+
+def pack_input(adapter, raw, tensor):
+    return getattr(adapter, "pack_sample", pack_sample)(raw, tensor)
 
 
 def reference(raw):
