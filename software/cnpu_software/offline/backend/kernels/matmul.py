@@ -46,16 +46,15 @@ class Tensor:
 
 def pack_panel(weight, bias, k, k_padded, col, cols, valid, lanes):
     """Pack an aligned B panel as [output group][K][lane]."""
-    data = bytearray(cols * k_padded * 2)
-    source_view = memoryview(weight)
-    for j in range(valid):
-        group, lane = divmod(j, lanes)
-        source = (col + j) * k * 2
-        dest = (group * k_padded * lanes + lane) * 2
-        step = lanes * 2
-        data[dest:dest + k * step:step] = source_view[source:source + k * 2:2].tobytes()
-        data[dest + 1:dest + 1 + k * step:step] = source_view[source + 1:source + k * 2:2].tobytes()
-    return data, bias[2 * col:2 * (col + valid)] + bytes((cols - valid) * 2)
+    import numpy as np
+
+    data = np.zeros((cols // lanes, k_padded, lanes), dtype="<u2")
+    source = np.frombuffer(weight, dtype="<u2").reshape(-1, k)
+    for group in range((valid + lanes - 1) // lanes):
+        first = group * lanes
+        count = min(lanes, valid - first)
+        data[group, :k, :count] = source[col + first:col + first + count].T
+    return data.tobytes(), bias[2 * col:2 * (col + valid)] + bytes((cols - valid) * 2)
 
 
 def emit(program, weights, src, dst, *, postprocess=None, weight=None, bias=None,
@@ -65,6 +64,8 @@ def emit(program, weights, src, dst, *, postprocess=None, weight=None, bias=None
     beat = target.dma_beat
     local_alignment = max(*target.mxu_beats, beat)
     k = src.cols
+    if weight is not None and bias is None:
+        bias = bytes(2 * dst.cols)
     tile = tile or Tile(0, dst.rows, 0, dst.pitch(target) // 2)
     wide_partial = postprocess == "relu_avg_partial"
     reduce = postprocess in ("relu_max", "relu_avg", "relu_avg_partial")

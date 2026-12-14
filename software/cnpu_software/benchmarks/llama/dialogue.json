@@ -1,0 +1,6 @@
+{
+  "turns": [
+    {"user": "My favorite color is blue.", "max_new_tokens": 1},
+    {"user": "What is my favorite color?", "max_new_tokens": 1}
+  ]
+}

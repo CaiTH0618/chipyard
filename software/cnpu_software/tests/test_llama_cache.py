@@ -1,0 +1,176 @@
+import hashlib
+from io import BytesIO
+from pathlib import Path
+import struct
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from offline.backend.binder import RELOCATION, write_relocations
+from offline.backend.kernels.attention import causal_grouped
+from offline.backend.kernels.matmul import Tensor
+from offline.backend.kernels.streamed_matmul import PackedWeight, emit
+from offline.backend.program import INPUT, LD, OUTPUT, WEIGHTS, WORK, Program
+from offline.backend.resources import Limits
+from offline.backend.tiling import Tile
+from offline.llama_sequence import drive_dialogue
+from offline.models.llama_3_2_1b import CACHE_PITCH, CACHE_TOKENS, TOKENS, Window
+from offline.sim.interpreter import Interpreter
+from online.host.llama import NO_TOKEN, pack
+from online.host.wire import WIRE
+
+from cnpu_fixtures import decode, quad
+
+
+class TestLlamaCache(unittest.TestCase):
+    def test_nonoverlapping_cache_windows(self):
+        size = CACHE_TOKENS * CACHE_PITCH
+        self.assertEqual(list(Window(0, 32).cache(16).values()), list(range(0, 32 * size, size)))
+        self.assertEqual(Window(17, 1).cache(16), Window(0, 32).cache(16))
+        with self.assertRaisesRegex(ValueError, "context"):
+            Window(CACHE_TOKENS, 1)
+
+    def test_attention_streams_old_keys_across_multiple_private_tiles(self):
+        for keys, queries in ((32, 1), (444, 5), (445, 5), (513, 1), (513, 5), (CACHE_TOKENS, 4)):
+            with self.subTest(keys=keys, queries=queries):
+                self.check_attention(keys, queries)
+
+    def check_attention(self, keys, queries):
+        physical = quad()
+        target = Limits().effective_target(physical)
+        width = 64
+        generator = np.random.default_rng(33)
+        heads = 4
+        q = generator.normal(0, .3, (queries, heads, width)).astype("<f2")
+        k = generator.normal(0, .3, (keys, width)).astype("<f2")
+        v = generator.normal(0, .3, (keys, width)).astype("<f2")
+        weights = bytearray()
+
+        def add(data):
+            offset = len(weights)
+            weights.extend(data)
+            return offset
+
+        program = Program(target)
+        prefix = keys - queries
+        causal_grouped(program, add, Tensor(queries, heads * width, INPUT), Tensor(keys, width, WORK),
+                       Tensor(keys, width, WORK, k.nbytes), Tensor(queries, heads * width, OUTPUT),
+                       Tile(0, queries, 0, heads * width), head_dim=width, group_size=heads, prefix=prefix)
+        output = bytearray(q.nbytes)
+        machine = Interpreter(target, (weights, q.tobytes(), k.tobytes() + v.tobytes(), output))
+        decoded = decode(machine, program)
+        read_rows = keys if keys <= 444 else sum(prefix + min(i + 4, queries) for i in range(0, queries, 4))
+        actual_bytes = sum(size * rows for (stream, _, _), (region, _, _, size, rows, _, _)
+                           in decoded.copies.items() if stream == LD and region == WORK)
+        self.assertEqual(actual_bytes, 2 * read_rows * width * 2)
+        machine.execute_group({0: decoded})
+        scores = (q.astype(np.float32) @ k.astype(np.float32).T) / np.sqrt(width)
+        future = np.arange(keys) > (prefix + np.arange(queries))[:, None, None]
+        scores = np.where(future, -np.inf, scores)
+        probabilities = np.exp(scores - scores.max(axis=-1, keepdims=True))
+        expected = probabilities @ v.astype(np.float32) / probabilities.sum(axis=-1, keepdims=True)
+        np.testing.assert_allclose(np.frombuffer(output, "<f2").reshape(q.shape), expected, atol=1e-4, rtol=0.01)
+
+    def test_multiwindow_prompt_samples_only_after_final_window(self):
+        class Tokenizer:
+            bos_token_id = 0
+
+            def encode(self, text, **kwargs):
+                return [1] * (2 * TOKENS)
+
+            def decode(self, tokens, **kwargs):
+                return str(tokens)
+
+        calls = []
+
+        def append(tokens, *, emit_logits):
+            calls.append((len(tokens), emit_logits))
+            return 7 if emit_logits else None
+
+        turns = [{"user": "Prompt", "max_new_tokens": 1}] * 2
+        transcript = drive_dialogue(Tokenizer(), turns, append, eos=99)
+        self.assertEqual(calls, [(32, False), (32, False), (1, True), (1, True),
+                                 (32, False), (32, True), (1, True)])
+        self.assertEqual([turn["token_ids"] for turn in transcript], [[7], [7]])
+
+    def test_streamed_projection_reads_each_weight_once(self):
+        generator = np.random.default_rng(109)
+        target = Limits().effective_target(quad())
+        depth, cols = 8192, 320
+        weight = generator.normal(0, .02, (cols, depth)).astype("<f2")
+        for rows in (1, 32):
+            with self.subTest(rows=rows):
+                source = generator.normal(0, .1, (rows, depth)).astype("<f2")
+                payload = bytearray()
+
+                def add(data, *, packed=False):
+                    self.assertTrue(packed)
+                    self.assertFalse(payload)
+                    payload.extend(data)
+                    return 0
+
+                program = Program(target)
+                emit(program, add, Tensor(rows, depth, INPUT), Tensor(rows, cols, OUTPUT),
+                     Tile(0, rows, 0, cols), PackedWeight(weight))
+                output = bytearray(rows * cols * 2)
+                machine = Interpreter(target, (payload, source.tobytes(), bytearray(), output))
+                decoded = decode(machine, program)
+                self.assertEqual(sum(size * count for (stream, _, _), (region, _, _, size, count, _, _)
+                                     in decoded.copies.items() if stream == LD and region == WEIGHTS), weight.nbytes)
+                machine.execute_group({0: decoded}, seed=17)
+                expected = source.astype(np.float32) @ weight.astype(np.float32).T
+                np.testing.assert_allclose(np.frombuffer(output, "<f2").reshape(expected.shape),
+                                           expected, atol=2e-4, rtol=7e-4)
+
+    def test_scripted_packer_preserves_image_size_and_strided_weights(self):
+        physical, limits = quad(), Limits()
+        target = limits.effective_target(physical)
+        program = Program(target)
+        program.dma(LD, WEIGHTS, 96, 0, 32, rows=2, local_pitch=32, bus_pitch=64)
+        program.dma(LD, WEIGHTS, 0, 64, 32)
+        image, relocations = program.seal()
+        table = BytesIO()
+        relocations = write_relocations(table, relocations)
+        block, auxiliary = bytes(range(192)), bytes([255]) * 32
+        payloads = {"programs.bin": image, "relocations.bin": table.getvalue(),
+                    "weights.bin": auxiliary + bytes(32) + block}
+        capacity = limits.shared_spm_pool_bytes
+        variant = {"core_count": 4, "shared_spm_lease_bytes": [capacity], "dma_required": 0,
+                   "event_count": 0, "roles": [{"binding": 0}] * 4}
+        bundle = {
+            "kv_cache": {"capacity": CACHE_TOKENS, "offsets": {}, "pitch": CACHE_PITCH,
+                         "prefix": 0, "append": 1},
+            "work_bytes": 0,
+            "input": "input",
+            "tensors": {"input": {"rows": 1, "cols": 16, "pitch": 32}},
+            "segments": [{"variants": [variant]}],
+            "images": [{"offset": 0, "bytes": len(image)}],
+            "bindings": [{"image": 0, "private_spad_end": 96, "relocations": relocations}],
+            "weight_blocks": [{"offset": 64, "bytes": len(block), "sha256": hashlib.sha256(block).hexdigest()}],
+        }
+        with TemporaryDirectory() as directory:
+            source = Path(directory)
+            embedding = bytes(32)
+            (source / "embedding.bin").write_bytes(embedding)
+            manifest = {"input_preprocessing": {"embedding_weight": {
+                "file": "embedding.bin", "shape": [1, 16], "sha256": hashlib.sha256(embedding).hexdigest(),
+            }}}
+            build = source / "app"
+            with (patch("online.host.llama.llama.read_manifest", return_value=manifest),
+                  patch("online.host.llama.load_bundle", return_value=(bundle, payloads, physical, limits, None))):
+                pack(build, source, physical, [{"bundle": "fixture", "token_ids": [0], "next_token": 0}])
+            self.assertEqual((build / "weights.bin").read_bytes(), block + auxiliary)
+            self.assertEqual(WIRE["binding"].unpack((build / "bindings.bin").read_bytes())[:2], (0, len(image)))
+            addends = [addend for _, _, _, addend in RELOCATION.iter_unpack(
+                (build / "relocations.bin").read_bytes())]
+            self.assertEqual(addends, [32, 192])
+            bundle["kv_cache"]["emit_logits"] = False
+            with (patch("online.host.llama.llama.read_manifest", return_value=manifest),
+                  patch("online.host.llama.load_bundle", return_value=(bundle, payloads, physical, limits, None))):
+                pack(build, source, physical, [{"bundle": "fixture", "token_ids": [0], "next_token": None}])
+                with self.assertRaisesRegex(ValueError, "cache-only"):
+                    pack(source / "invalid", source, physical,
+                         [{"bundle": "fixture", "token_ids": [0], "next_token": 0}])
+            self.assertEqual(struct.unpack("<6I", (build / "windows.bin").read_bytes())[3], NO_TOKEN)

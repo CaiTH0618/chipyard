@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 from time import monotonic
@@ -16,9 +17,9 @@ from offline.backend.audit import private_end
 from offline.backend.contract import PROGRAM_TAG, VALUES, write_c_header
 from offline.backend.resources import Limits, MIB
 from offline.backend.binder import ImageBinder, Lease, RELOCATION, physical_cores
-from offline.backend.program import DMA_BASE, DMA_DIM, ENTRY, EVENT, SHARED_BUS, SHARED_LOCAL, read_header
+from offline.backend.program import DMA_BASE, DMA_DIM, ENTRY, EVENT, SHARED_BUS, SHARED_LOCAL, WEIGHTS, read_header
 from offline.backend.target import Target, align
-from offline.bundle import load_bundle
+from offline.bundle import file_digest, load_bundle
 from offline.check import choose_variant
 from offline.models import MODELS, export
 from .wire import LAYOUTS, MAGIC, WIRE, write_header
@@ -108,7 +109,7 @@ def append_aligned(blob, data=b""):
     return offset
 
 
-def dynamic_limits(image, binder, beat, *, shared=False):
+def dynamic_limits(image, binder, beat, *, shared=False, weight_spans=None):
     """Derive the largest byte and event touched under independently bound bases."""
     dynamic = {kind: dict(binder.groups[kind][0]) for kind in (SHARED_BUS, SHARED_LOCAL, EVENT)
                if kind in binder.groups}
@@ -124,6 +125,15 @@ def dynamic_limits(image, binder, beat, *, shared=False):
                 event_sites.add(pc + 1)
             if not VALUES["DMA_COPY_FIRST"] <= op <= VALUES["DMA_COPY_LAST"]:
                 continue
+            if weight_spans is not None and binder.hbm_sites.get(offset) == WEIGHTS:
+                _, _, size = DMA_BASE.unpack_from(image, offset)
+                span = size
+                for dim in range(op - VALUES["DMA_COPY_FIRST"]):
+                    n, _, bus = DMA_DIM.unpack_from(image, offset + DMA_BASE.size + dim * DMA_DIM.size)
+                    if not n:
+                        raise ValueError("invalid weight DMA dimension")
+                    span += (n - 1) * beat * bus
+                weight_spans[offset] = span
             if shared != (offset + 8 in dynamic.get(SHARED_LOCAL, {})):
                 raise ValueError("DMA descriptor has an inconsistent SharedSPM local relocation")
             if shared and offset in dynamic.get(SHARED_BUS, {}):
@@ -152,16 +162,20 @@ def dynamic_limits(image, binder, beat, *, shared=False):
 
 
 def pack_assets(build, model_root, data_root, samples, target, case_names=None, warmup_iters=1, min_iters=10, limits=None,
-                core_ratio=None, repeat=0, *, pair=DEFAULT_PAIR):
-    names = resolve_pair(pair)
-    samples = dict(zip(pair, samples, strict=True))
+                core_ratio=None, repeat=0, *, pair=DEFAULT_PAIR, solo=None):
+    names = (solo,) if solo is not None else resolve_pair(pair)
+    slots = names if solo is None else (*names, None)
+    if solo is not None and (solo not in MODELS or core_ratio is not None or repeat):
+        raise ValueError("invalid single-model experiment")
+    samples = dict(zip(names if solo is not None else pair, samples, strict=True))
     if not 0 <= warmup_iters <= NONE or not 1 <= min_iters <= NONE:
         raise ValueError("invalid warmup or minimum iteration count")
     directory = build / "online"
     directory.mkdir(parents=True, exist_ok=True)
     profile = build / "resources.json"
     limits = Limits.load(limits or (profile if profile.is_file() else None))
-    cases = default_cases(limits, core_ratio, repeat, pair=names)
+    cases = (default_cases(limits, core_ratio, repeat, pair=names) if solo is None else
+             {f"solo_{solo}": [{solo: ((1 << target.cores) - 1, 0, limits.shared_spm_pool_bytes, 0)}]})
     if case_names:
         selected = {name: cases[name] for name in case_names}
         required = {(name, resource) for phases in selected.values() if len(phases[0]) == 2
@@ -171,7 +185,10 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         cases = baselines | selected
 
     model_data, loaded_models, model_rows, model_info = {}, {}, [], []
-    weights, input_data, programs, relocs = bytearray(), bytearray(), bytearray(), bytearray()
+    weights_path = directory / "weights.bin"
+    with weights_path.open("wb"):
+        pass
+    input_data, programs, relocs = bytearray(), bytearray(), bytearray()
     bindings, patch_groups, scenario_rows, scenarios = [], [], [], []
     segment_rows, config_rows, configs = [], [], {}
     work_bytes = 0
@@ -181,6 +198,10 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         source = data_root / name
         loaded = load_bundle(model_root / name, model=name, source=source, expected_target=target)
         bundle, payloads, _, compiled_limits, digest = loaded
+        cache = bundle.get("kv_cache")
+        if bundle.get("validation_layers") or cache and (cache["prefix"] or cache["append"] != 32
+                                                         or not cache.get("emit_logits", True)):
+            raise ValueError("online inference requires a full model with a complete initial prefill")
         if compiled_limits != limits:
             raise ValueError(f"{name}: bundle SRAM limits differ from the selected profile")
         adapter = MODELS[name]
@@ -190,7 +211,13 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         reference = export.read_sample(source, manifest, "reference", sample)
         dst = bundle["tensors"][bundle["output"]]
         work = align(work_bytes, 64)
-        weight = append_aligned(weights, payloads["weights.bin"])
+        with weights_path.open("ab") as destination, (model_root / name / "weights.bin").open("rb") as weights:
+            offset = destination.tell()
+            weight = align(offset, 64)
+            if weight > NONE:
+                raise ValueError("model weight offset exceeds the application wire format")
+            destination.write(bytes(weight - offset))
+            shutil.copyfileobj(weights, destination, length=8 * 1024 * 1024)
         input_offset = append_aligned(input_data, packed)
         work_bytes = work + bundle["work_bytes"]
         model_rows.append((weight, work, input_offset, dst["pitch"] * dst["rows"], 2 * dst["cols"]))
@@ -269,7 +296,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         for requested in phases:
             streams, row = {}, []
             cores_in_use, leases, events = 0, [], []
-            for slot, name in enumerate(names):
+            for slot, name in enumerate(slots):
                 if name not in requested:
                     row.extend((NONE, 0, 0, 0))
                     continue
@@ -329,17 +356,18 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
             outputs[name] = output_bytes
             output_bytes += model_rows[names.index(name)][-1]
         scenario["outputs"] = outputs
-        scenario_rows[i] += tuple(outputs.get(name, NONE) for name in names)
+        scenario_rows[i] += tuple(outputs.get(name, NONE) for name in slots)
 
     payloads = {
-        "weights": (weights, False),
         "programs": (programs, True),
         "relocations": (relocs, False),
     }
     for name, rows in (("patch_group", patch_groups), ("binding", bindings), ("model", model_rows),
                        ("segment", segment_rows), ("configuration", config_rows), ("scenario", scenario_rows)):
         payloads[name + "s"] = (b"".join(WIRE[name].pack(*row) for row in rows), False)
-    lines = []
+    weight_section = '.cnpu.weights,"a"' if solo is not None else '.rodata.cnpu,"a"'
+    lines = [f".section {weight_section},@progbits\n.balign 64\n.global weights\nweights:\n"
+             f".incbin {json.dumps(str(weights_path.resolve()))}\n"]
     for symbol, (payload, mutable) in payloads.items():
         filename = directory / (symbol + ".bin")
         filename.write_bytes(payload)
@@ -361,12 +389,14 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
     (directory / "input.bin").write_bytes(input_data)
     metadata = {
         "program_tag": PROGRAM_TAG, "target_tag": target.contract_tag, "report_magic": MAGIC,
-        "experiment": {"name": "static_partition", "core_ratio": core_ratio, "repeat": repeat},
+        "experiment": {"name": "static_partition" if solo is None else "single_model", "core_ratio": core_ratio, "repeat": repeat},
         "input_sha256": hashlib.sha256(input_data).hexdigest(),
         "resources": limits.record(), "resources_sha256": limits.digest(),
         "models": model_info, "scenarios": scenarios, "output_bytes": output_bytes,
-        "packed_bytes": {key: len(data) for key, (data, _) in payloads.items()},
-        "packed_sha256": {key: hashlib.sha256(data).hexdigest() for key, (data, _) in payloads.items()},
+        "packed_bytes": {"weights": weights_path.stat().st_size,
+                         **{key: len(data) for key, (data, _) in payloads.items()}},
+        "packed_sha256": {"weights": file_digest(weights_path),
+                          **{key: hashlib.sha256(data).hexdigest() for key, (data, _) in payloads.items()}},
     }
     plan = (json.dumps(metadata, indent=2) + "\n").encode()
     lines.append(f'.section .rodata.cnpu_plan,"a",@progbits\n.global cnpu_plan\ncnpu_plan:\n.ascii "{app_marker(plan)}"\n')
@@ -432,7 +462,11 @@ def read_report(meta, result, *, report_only_accuracy=False):
         raise ValueError("invalid CFOS report signature")
     if report["error"] or report["done"] != len(meta["scenarios"]):
         raise ValueError(f"incomplete board report {report}")
-    names = plan_pair(meta)
+    if meta.get("experiment", {}).get("name") == "single_model":
+        model, = meta["models"]
+        names = (model["name"], None)
+    else:
+        names = plan_pair(meta)
     references = {model["name"]: model for model in meta["models"]}
     baseline, cases = {}, []
     for case in meta["scenarios"]:
@@ -511,7 +545,18 @@ def run(build, target, timeout, dry_run=False, session=None, report_only_accurac
     if profile.is_file() and Limits.load(profile) != limits:
         raise ValueError("packed app SRAM limits differ from the build profile")
     app = assets / "app.elf"
-    if not app.is_file() or app_marker(plan_bytes).encode() not in app.read_bytes():
+    def matches_plan():
+        marker = app_marker(plan_bytes).encode()
+        tail = b""
+        with app.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+                data = tail + chunk
+                if marker in data:
+                    return True
+                tail = data[1 - len(marker):]
+        return False
+
+    if not app.is_file() or not matches_plan():
         raise ValueError("CFOS ELF is missing or does not match the current plan; rebuild with make online-app")
     if hashlib.sha256((assets / "input.bin").read_bytes()).hexdigest() != meta["input_sha256"]:
         raise ValueError("experiment input does not match the packed plan")
@@ -584,6 +629,8 @@ def main():
     make.add_argument("--models", type=Path)
     make.add_argument("--data", type=Path, default=Path.home() / "proj/SimpleNNs/for_npu")
     make.add_argument("--pair", nargs=2, default=DEFAULT_PAIR, metavar="MODEL")
+    make.add_argument("--solo", choices=MODELS, help="use all cores and the full Shared SPM lease")
+    make.add_argument("--sample", type=int, default=0, help="sample index for --solo")
     make.add_argument("--samples", nargs=2, default=["0", "0"], metavar="MODEL=ID",
                       help="one sample per model, or two IDs in the specified pair order")
     make.add_argument("--cases", nargs="+")
@@ -633,6 +680,11 @@ def main():
         return
     target = Target.load(args.target or build / "target.json")
     if args.command == "pack":
+        if args.solo:
+            pack_assets(build, args.models or build / "models", args.data, [args.sample], target,
+                        args.cases, args.warmup_iters, args.min_iters, args.limits,
+                        args.core_ratio, args.repeat, solo=args.solo)
+            return
         try:
             names = resolve_pair(args.pair)
             samples = parse_samples(args.pair, args.samples)

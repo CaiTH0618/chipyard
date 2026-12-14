@@ -1,6 +1,6 @@
 """Count bound traffic and compute a contention-free weighted instruction critical path."""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from .backend.binder import Lease
@@ -14,12 +14,27 @@ from .check import bind_variant, choose_variant, load_bindings
 from .sim.interpreter import Interpreter
 
 
+def overlap(left, right):
+    """Intersect two ordered lists of nonoverlapping time intervals."""
+    total = i = j = 0
+    while i < len(left) and j < len(right):
+        start, end = left[i]
+        other_start, other_end = right[j]
+        total += max(0, min(end, other_end) - max(start, other_start))
+        if end <= other_end:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
 def measure(target, programs, sizes, *, weights=None):
     flow_map = {(member, stream): instructions for member, program in programs.items()
                 for stream, instructions in enumerate(program.streams) if instructions}
     pcs = dict.fromkeys(flow_map, 0)
     time = dict.fromkeys(flow_map, 0)
     published = {}
+    activity = defaultdict(list)
     configs = {flow: [0] * (VALUES["MXU_CFG_LAST"] + 1) for flow in flow_map if flow[1] == MXU}
     result = Counter(program_bytes=sum(sizes),
                      dma_descriptors=sum(len(program.copies) for program in programs.values()))
@@ -53,7 +68,7 @@ def measure(target, programs, sizes, *, weights=None):
                 if region != SHARED_BUS:
                     result["hbm_read" if stream == LD else "hbm_write"] += transferred
                 if (weights is not None and stream == LD and region == WEIGHTS
-                        and all(weights.count(0, start, start + size) == size
+                        and all(weights[start:start + size].count(0) == size
                                 for start in (bus + row * pitch for row in range(rows)))):
                     result["zero_dma_bytes"] += transferred
                     result["zero_dma_descriptors"] += 1
@@ -61,6 +76,8 @@ def measure(target, programs, sizes, *, weights=None):
                     shared_read = (stream == ST) if program.shared else (stream == LD)
                     result["shared_read" if shared_read else "shared_write"] += transferred
                 duration = 4 + rows + transferred // dma_beat
+                if stream == LD and not program.shared:
+                    activity[member, LD].append((time[flow], time[flow] + duration))
             elif stream == MXU:
                 m, n, block = target.mxu_shape
                 if opcode == VALUES["MXU_CFG"]:
@@ -77,6 +94,7 @@ def measure(target, programs, sizes, *, weights=None):
                     result[f"mxu_{kind}_runs"] += 1
                     result[f"mxu_{kind}_steps"] += steps
                     duration = steps + 2
+                    activity[member, MXU].append((time[flow], time[flow] + duration))
             elif stream == VPU:
                 length, wide = payload >> 6 & 65535, payload >> 22 & 1
                 duration = 1 + (length * (4 if wide else 2) + 31) // 32
@@ -88,6 +106,11 @@ def measure(target, programs, sizes, *, weights=None):
         if not progressed:
             raise ValueError("instruction timing dependencies did not resolve")
     result["critical_path"] = max(time.values(), default=0)
+    for member in programs:
+        loads, runs = activity[member, LD], activity[member, MXU]
+        result["load_time"] += sum(end - start for start, end in loads)
+        result["mxu_time"] += sum(end - start for start, end in runs)
+        result["load_mxu_overlap"] += overlap(loads, runs)
     return result
 
 
@@ -95,7 +118,8 @@ COLUMNS = ("hbm_read", "hbm_write", "shared_read", "shared_write", "dma_descript
            "program_bytes", "global_sync", "critical_path", "zero_dma_bytes", "zero_dma_descriptors",
            "mxu_cfg", "mxu_run", "mxu_run_macs",
            "mxu_matmul_runs", "mxu_conv_runs", "mxu_depthwise_runs",
-           "mxu_matmul_steps", "mxu_conv_steps", "mxu_depthwise_steps")
+           "mxu_matmul_steps", "mxu_conv_steps", "mxu_depthwise_steps",
+           "load_time", "mxu_time", "load_mxu_overlap")
 
 
 def analyze(loaded, configs, names, spatial):

@@ -71,7 +71,8 @@ def bind_variant(machine, bindings, variant, selected, lease, event_base=0):
 
 
 def check_bundle(model_name, source, package, samples, *, expected_target, counts=None, masks=None,
-                 capacities=None, shared_base=None, resources=None, seed=0, spatial_reduction=False, limits=None):
+                 capacities=None, shared_base=None, resources=None, seed=0, spatial_reduction=False, limits=None,
+                 audit_only=False):
     adapter = MODELS[model_name]
     checkpoint_limits = getattr(adapter, "CHECKPOINT_MAX_ERRORS", {})
     manifest = adapter.read_manifest(source)
@@ -81,6 +82,10 @@ def check_bundle(model_name, source, package, samples, *, expected_target, count
         raise ValueError("bundle SRAM limits differ from the selected profile")
     target = compiled_limits.effective_target(physical)
     weights, programs, relocations = (payloads[name] for name in ("weights.bin", "programs.bin", "relocations.bin"))
+    cache = bundle.get("kv_cache")
+    if cache and not audit_only and (cache["prefix"] or cache["append"] != manifest["input_shape"][0]
+                                     or not cache.get("emit_logits", True)):
+        raise ValueError("use the Llama sequence Validator for partial or cache-only windows")
     tensors = bundle["tensors"]
     src, dst = tensors[bundle["input"]], tensors[bundle["output"]]
     input_buffer = bytearray(src["rows"] * src["pitch"])
@@ -125,6 +130,9 @@ def check_bundle(model_name, source, package, samples, *, expected_target, count
                 group, shared = bind_variant(machine, bindings, variant, selected, lease, event_base)
                 tensor = tensors[segment["output"]]
                 inputs = [(WEIGHTS, 0, len(weights))]
+                if cache and cache["prefix"]:
+                    history_bytes = cache["prefix"] * cache["pitch"]
+                    inputs.extend((WORK, offset, offset + history_bytes) for offset in cache["offsets"].values())
                 resident = set(variant.get("resident_tensors", ()))
                 prefixes = variant.get("resident_prefix_rows", {})
                 names = [name for name in segment.get("stage_outputs", (segment["output"],)) if name not in resident]
@@ -150,16 +158,24 @@ def check_bundle(model_name, source, package, samples, *, expected_target, count
                              for mask, capacity, base, event in schedule)
         active = ",".join(hex(mask) for mask in sorted(active_masks))
         print(f"{model_name} masks {requested}: audited {len(stages)} segments (active: {active})", flush=True)
-        run_samples(machine, adapter, source, manifest, tensors, src, dst, stages, samples,
-                    input_buffer, work, output, checkpoint_limits, seed)
+        if not audit_only:
+            run_samples(machine, adapter, source, manifest, tensors, src, dst, stages, samples,
+                        input_buffer, work, output, checkpoint_limits, seed,
+                        validation_layers=bundle.get("validation_layers"))
 
 
 def run_samples(machine, adapter, source, manifest, tensors, src, dst, stages, samples,
-                input_buffer, work, output, checkpoint_limits, seed):
+                input_buffer, work, output, checkpoint_limits, seed, *, validation_layers=None):
     for sample in samples:
         raw = export.read_sample(source, manifest, "inputs", sample)
         input_buffer[:] = export.pack_input(adapter, raw, src)
-        checkpoints = adapter.reference_checkpoints(source, manifest, raw)
+        if validation_layers is not None:
+            checkpoints, reference = adapter.validator_reference(source, manifest, raw)
+        else:
+            checkpoints = (adapter.sample_checkpoints(source, manifest, sample)
+                           if hasattr(adapter, "sample_checkpoints")
+                           else adapter.reference_checkpoints(source, manifest, raw))
+            reference = export.reference(export.read_sample(source, manifest, "reference", sample))
         work[:] = b"\x00\x7e" * (len(work) // 2)
         output[:] = b"\x00\x7e" * (len(output) // 2)
         for index, (name, outputs, group, shared, prefixes) in enumerate(stages):
@@ -188,9 +204,8 @@ def run_samples(machine, adapter, source, manifest, tensors, src, dst, stages, s
         if checkpoints:
             raise ValueError(f"missing checkpoints: {', '.join(checkpoints)}")
         logits = struct.unpack_from(f"<{dst['cols']}e", output)
-        reference = export.reference(export.read_sample(source, manifest, "reference", sample))
-        mae = sum(abs(a - b) for a, b in zip(logits, reference, strict=True)) / len(logits)
-        max_error = max(abs(a - b) for a, b in zip(logits, reference, strict=True))
+        mae = sum(abs(a - float(b)) for a, b in zip(logits, reference, strict=True)) / len(logits)
+        max_error = max(abs(a - float(b)) for a, b in zip(logits, reference, strict=True))
         top1 = max(range(len(logits)), key=logits.__getitem__)
         ref_top1 = max(range(len(reference)), key=reference.__getitem__)
         print(f"sample {sample}: top-1 {top1} (reference {ref_top1}), MAE {mae:.6g}, max {max_error:.6g}", flush=True)
@@ -225,6 +240,7 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--spatial-reduction", action="store_true")
     parser.add_argument("--limits", type=Path)
+    parser.add_argument("--audit-only", action="store_true")
     args = parser.parse_args()
     profile = args.bundle.parent.parent / "resources.json"
     limits = args.limits or (profile if profile.is_file() else None)
@@ -232,7 +248,7 @@ def main():
                  counts=args.core_counts, masks=args.core_masks, capacities=args.shared_spm_mib,
                  shared_base=args.shared_spm_base, resources=args.resources, seed=args.seed,
                  spatial_reduction=args.spatial_reduction, limits=Limits.load(limits) if limits else None,
-                 expected_target=Target.load(args.target))
+                 expected_target=Target.load(args.target), audit_only=args.audit_only)
 
 
 if __name__ == "__main__":

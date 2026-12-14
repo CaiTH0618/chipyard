@@ -222,3 +222,70 @@ make -C tests/vcu128_cnpu_mxu_run segment BUILD="$run" SEED=42 \
 既有固定种子对照结果记录在 `build/cnpu_software/mxu_run_v2/segment-summary-seed42.json`。此前的矩阵 `MXU_RUN` 路径融合为 3,584,151 周期；首次合入空间 MXU 后为 2,112,494 周期；合并 ReLU6 后为 1,322,749 周期；同一 MXU 的未融合包为 1,911,161 周期。当前代码仍可用 `FUSION=off` 生成未融合包，需用另一个 `BUILD_DIR` 保存。
 
 接口收敛后，同条件下完整回放为 1,336,378 周期，比此前的融合基线多 13,629 周期（约 1.03%）。输出逐字节相同，ACK 通过。六组 MatMul 微基准的周期未变。
+
+## Llama 3.2 1B 单模型
+
+Llama 使用经校验的 Base 交接包，默认从 `CNPU_DATA_ROOT/llama_3_2_1b` 读取。
+每核使用 128 KiB 私有 SPM。默认预填充包覆盖 1–4 核与
+0、0.25、0.5、0.75、1 MiB Shared SPM 的组合。脚本对话使用四核和 1 MiB。
+在已加载项目环境的仓库根目录运行下列命令。
+
+```bash
+limits="$PWD/build/cnpu_software/resources.json"
+make -C software/cnpu_software llama-compile llama-validator SRAM_LIMITS="$limits"
+make -C software/cnpu_software llama-dialogue SRAM_LIMITS="$limits"
+make -C software/cnpu_software llama-scripted-app SRAM_LIMITS="$limits"
+```
+
+- `llama-compile` 编译完整 16 层的 32-token 初始窗口，并静态审计各资源配置的指令和地址。
+  模型包在 `build/cnpu_software/models/llama_3_2_1b/`。可用
+  `online-app ONLINE_SOLO=llama_3_2_1b` 构建只跑预填充的 CFOS 应用。
+- `llama-validator` 执行第 0 层、最终 RMSNorm 和完整的 128,256 词表投影。
+  它与单层独立参考值比对，不拿 16 层 logits 验收单层。
+- `llama-dialogue` 在同一个 Validator 会话中运行
+  `benchmarks/llama/dialogue.json`，每次生成 logits 时与从头执行的单层参考比较。
+  `LLAMA_SCENARIO` 可指定另一份配置。目录 `build/cnpu_software/llama/dialogue/`
+  保存输出文本和每轮前后的缓存长度。
+- `llama-scripted-app` 将同一配置编译成完整 16 层的分步窗口。以
+  Transformers FP32 参考预先建立 token 路径。Rocket 在一次 CFOS 运行中保留
+  KV cache。超过 32 token 的用户输入分窗追加，只有最后一个输入窗口计算 logits。
+  生成 logits 的窗口比较实际和预设 Top-1，偏离时停止。每个窗口仍占一个 32 位
+  输出槽，中间输入窗口填 `0xffffffff`。该应用用于可重现的脚本回放。
+
+脚本应用的 ELF、输入和计划位于 `build/cnpu_software/llama/scripted/`。
+通过 CFOS 的 `run --dry-run` 检查装载布局时，传入该目录的 `app.elf`
+和 `input.bin`，使用 `--harts 1`，并将 `plan.json` 中的 `output_bytes`
+传给 `--output-bytes`。
+
+编译窗口用 `--kv-window PREFIX TOKENS` 指定绝对前缀长度和本次追加长度。
+用 `--kv-only` 生成只追加 KV 的窗口，省去末端 RMSNorm 和词表投影。
+上下文支持 2,048 个 token。完整配置预留 64 MiB HBM 存放 FP16 K/V，每层 K/V
+各有独立的分区。超过私有 SPM 可容纳的历史长度时，注意力分块读取历史，
+同组 Q heads 和最多四个相邻查询共用每个 K/V 分块。每个查询按其有效因果前缀
+归一化，并用 FP32 累积上下文。
+
+线性层在两个私有 SPM 权重缓冲之间交替预取。能放下的输入在私有 SPM 中跨输出块常驻，
+其余输入按 K 分块并在一个输出带内复用。每个权重块覆盖整个 token 窗口，
+跨 K 分块的部分和保留为 FP32，最终再写出 FP16。
+Shared SPM 配额较小时，编译器可只放入归一化和 SwiGLU 输出的前若干行。
+当 gate 已驻留时，SwiGLU 可在 gate 的空间中写回，由下投影直接读取。
+
+在 `software/cnpu_software` 下运行 `python3 -m offline.analyze`，传入模型包、
+`--target` 和 `--resources 4:0 4:0.25 4:0.5 4:0.75 4:1`，可比较配额对流量的影响。
+`load_mxu_overlap / mxu_time` 是同核 DMA 读与 MXU 计算的重叠占比，
+由无争用的指令耗时模型计算。实板周期还会受 HBM 和 SPM 端口争用影响。
+
+Verilator 复用相同场景配置来决定每轮的 token 数，在四核 RTL 上依次回放
+KV 追加和分组注意力，逐字节检查缓存和末位置注意力输出。Make 入口在 Host
+用真实首层权重计算 Q/K/V，再交给 RTL。去掉追踪脚本的 `--data` 可以使用
+确定性 Q/K/V 张量覆盖同一条 RTL 路径。模型从输入到 logits 的数值覆盖由
+`llama-validator` 和 `llama-dialogue` 提供。
+
+```bash
+make -C tests/vcu128_cnpu_mxu_run llama-cache \
+  TARGET_JSON="$PWD/build/cnpu_software/target.json" \
+  LLAMA_RESPONSES="$PWD/build/cnpu_software/llama/dialogue/dialogue.json"
+```
+
+传入 Validator 的对话输出后，Verilator 在其对应位置追加生成 token，
+并逐一检查预填充与单 token 解码需要的注意力结果。

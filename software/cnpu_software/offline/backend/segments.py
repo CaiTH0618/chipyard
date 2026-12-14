@@ -30,6 +30,16 @@ def place_activations(stages, tensors, target, external, capacity):
                 continue
             size = tensor.size(target)
             lifetimes[name] = i, last
+            if name == stage.name and getattr(stage, "reuse_input_storage", False):
+                for src in stage.inputs:
+                    source = placements.get(src)
+                    if source is not None and source.size(target) == size and ends[src] == i:
+                        live.remove((source.offset, source.offset + size, i))
+                        live.append((source.offset, source.offset + size, last))
+                        placements[name] = replace(tensor, region=SHARED_BUS, offset=source.offset)
+                        break
+                if name in placements:
+                    continue
             offset = 0
             for start, stop, _ in sorted(live):
                 if offset + size <= start:
@@ -46,12 +56,12 @@ def place_activations(stages, tensors, target, external, capacity):
     consumers = Counter(name for stage in stages for name in stage.inputs)
     for stage in stages:
         partial = stage.name + ".partial"
-        if partial not in tensors:
-            continue
-        src = stage.inputs[0]
-        names = [partial]
-        if src in producer and producer[src].kind == "layer_norm" and consumers[src] == 1:
-            names.insert(0, src)
+        names = [stage.name] if getattr(stage, "reuse_output_rows", False) else []
+        if partial in tensors:
+            names.append(partial)
+            src = stage.inputs[0]
+            if src in producer and producer[src].kind == "layer_norm" and consumers[src] == 1:
+                names.insert(0, src)
         for name in names:
             if name in placements or name not in lifetimes:
                 continue

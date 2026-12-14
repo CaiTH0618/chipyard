@@ -19,7 +19,15 @@ CFOS := $(CHIPYARD_ROOT)/software/cfos
 FDT := $(CHIPYARD_ROOT)/toolchains/riscv-tools/riscv-isa-sim/fdt
 ONLINE_SAMPLES ?= 0 0
 ONLINE_PAIR ?= pointnet mobilenet_v2
+ONLINE_SOLO ?=
+ONLINE_SAMPLE ?= 0
 ONLINE_MODELS ?= $(BUILD_DIR)/models
+LLAMA := llama_3_2_1b
+LLAMA_VALIDATOR ?= $(BUILD_DIR)/llama/validator
+LLAMA_CHECKPOINT ?= $(HOME)/proj/SimpleNNs/checkpoints/$(LLAMA)
+LLAMA_SCENARIO ?= benchmarks/llama/dialogue.json
+LLAMA_PYTHON ?= $(HOME)/proj/SimpleNNs/.venv/bin/python
+LLAMA_FLAGS := --model $(LLAMA) --data "$(CNPU_DATA_ROOT)/$(LLAMA)" --target "$(TARGET_JSON)" $(SRAM_ARGS)
 ONLINE_CORE_RATIO ?=
 ONLINE_REPEAT ?= 0
 ONLINE_WARMUP_ITERS ?= 1
@@ -40,6 +48,9 @@ help:
 	    'make compile     Compile MODEL (default: pointnet)' \
 	    'make check-model Audit MODEL and interpret SAMPLES (default: 0)' \
 	    'make online-app Build the CFOS context experiment' \
+	    'make llama-compile Compile the full Llama prefill across the SRAM resource matrix' \
+	    'make llama-validator Compile and check a real-weight single-layer Llama' \
+	    'make llama-dialogue Run the configured dialogue in the single-layer Validator' \
 	    'make static-apps Build all nine static-partition batches' \
 	    'make mem-bw-app Build the synthetic CFOS memory bandwidth experiment' \
 	    'make check       Run offline CNPU inference regressions'
@@ -80,7 +91,7 @@ check-model: target
 online-pack: target
 	$(PYTHON) -B -m online.host --build "$(BUILD_DIR)" pack --data "$(CNPU_DATA_ROOT)" \
 	    --target "$(TARGET_JSON)" --models "$(ONLINE_MODELS)" $(SRAM_ARGS) \
-	    --pair $(ONLINE_PAIR) --samples $(ONLINE_SAMPLES) \
+	    $(if $(ONLINE_SOLO),--solo $(ONLINE_SOLO) --sample $(ONLINE_SAMPLE),--pair $(ONLINE_PAIR) --samples $(ONLINE_SAMPLES)) \
 	    --warmup-iters $(ONLINE_WARMUP_ITERS) --min-iters $(ONLINE_MIN_ITERS) --repeat "$(ONLINE_REPEAT)" \
 	    $(if $(ONLINE_CORE_RATIO),--core-ratio "$(ONLINE_CORE_RATIO)") $(if $(ONLINE_CASES),--cases $(ONLINE_CASES))
 
@@ -118,3 +129,35 @@ mem-bw-app: target
 	$(MAKE) -C "$(CFOS)" app BUILD="$(MEM_BW)/sdk" APP_ELF="$(MEM_BW)/experiment.elf" \
 	    APP_SRCS="$(MEM_BW_SRC)/experiment.c firmware/string.c $(addprefix $(FDT)/,fdt.c fdt_ro.c fdt_addresses.c)" \
 	    APP_FLAGS="-I$(MEM_BW) -I$(CHIPYARD_ROOT)/generators/cnpu/software/include -Ifirmware -isystem $(FDT) -Wno-sign-compare"
+
+
+.PHONY: llama-compile llama-validator llama-dialogue
+llama-compile: target
+	$(PYTHON) -B -m offline.compile $(LLAMA_FLAGS) --kv-window 0 32 \
+	    --output "$(BUILD_DIR)/models/$(LLAMA)"
+	$(PYTHON) -B -m offline.check $(LLAMA_FLAGS) --bundle "$(BUILD_DIR)/models/$(LLAMA)" \
+	    --core-counts $(or $(CORE_COUNTS),1 2 3 4) \
+	    --shared-spm-mib $(or $(SHARED_SPM_MIB),0 0.25 0.5 0.75 1) --audit-only
+
+llama-validator: target
+	$(PYTHON) -B -m offline.compile $(LLAMA_FLAGS) --full-resources-only --validation-layer \
+	    --kv-window 0 32 --output "$(LLAMA_VALIDATOR)"
+	$(PYTHON) -B -m offline.check $(LLAMA_FLAGS) --bundle "$(LLAMA_VALIDATOR)" \
+	    --core-counts 4 --shared-spm-mib 1 --samples $(SAMPLES)
+
+llama-dialogue: target
+	HF_HUB_OFFLINE=1 "$(LLAMA_PYTHON)" -B -m offline.llama_sequence \
+	    --data "$(CNPU_DATA_ROOT)/$(LLAMA)" --checkpoint "$(LLAMA_CHECKPOINT)" \
+	    --target "$(TARGET_JSON)" --limits "$(if $(SRAM_LIMITS),$(abspath $(SRAM_LIMITS)),$(BUILD_DIR)/resources.json)" \
+	    --scenario "$(LLAMA_SCENARIO)" --build "$(BUILD_DIR)/llama/dialogue"
+
+LLAMA_SCRIPT_BUILD ?= $(abspath $(BUILD_DIR)/llama/scripted)
+.PHONY: llama-scripted-app
+llama-scripted-app: target
+	HF_HUB_OFFLINE=1 "$(LLAMA_PYTHON)" -B -m online.host.llama \
+	    --data "$(CNPU_DATA_ROOT)/$(LLAMA)" --checkpoint "$(LLAMA_CHECKPOINT)" \
+	    --target "$(TARGET_JSON)" --limits "$(if $(SRAM_LIMITS),$(abspath $(SRAM_LIMITS)),$(BUILD_DIR)/resources.json)" \
+	    --scenario "$(LLAMA_SCENARIO)" --build "$(LLAMA_SCRIPT_BUILD)"
+	$(MAKE) -C "$(CFOS)" app BUILD="$(LLAMA_SCRIPT_BUILD)/sdk" APP_ELF="$(LLAMA_SCRIPT_BUILD)/app.elf" \
+	    APP_SRCS="$(ONLINE_ROCKET)/llama.c $(ONLINE_ROCKET)/runtime.c $(LLAMA_SCRIPT_BUILD)/assets.S firmware/string.c" \
+	    APP_FLAGS="-I$(LLAMA_SCRIPT_BUILD) -I$(CHIPYARD_ROOT)/generators/cnpu/software/include -Ifirmware"

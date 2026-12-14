@@ -219,3 +219,42 @@ def emit(program, weights, src, dst, partial, tile, *, up, down):
                         partial.dma_rows(program, ST, first, count, accum, col=4 * col, size=4 * columns)
                     program.post(ST)
                     stored += 1
+
+
+def swiglu(program, weights, gate, up, dst, tile):
+    """Apply the SiLU lookup table to the gate and multiply by the up projection."""
+    target = program.target
+    beat = target.dma_beat
+    table = attention.function_table(-128, -4, lambda x: x / (1 + math.exp(-x)),
+                                     flags=0x28, below=0x8000)
+    table = table.ljust(align(len(table), beat), b"\0")
+    table_at = weights(table)
+    width = 2 * (tile.col_stop - tile.col_start)
+    row_limit = (target.spad_bytes - len(table)) // (2 * width)
+    if not row_limit:
+        raise ValueError("SwiGLU tile exceeds private Scratchpad")
+    lanes = target.vpu_reg_bytes // 2
+    for ticket, row in enumerate(range(tile.row_start, tile.row_stop, row_limit), 1):
+        count = min(row_limit, tile.row_stop - row)
+        span = count * width
+        program.wait(LD, ST, ticket - 1)
+        if ticket == 1:
+            program.dma(LD, WEIGHTS, table_at, 0, len(table))
+        gate.dma_rows(program, LD, row, count, len(table), col=2 * tile.col_start, size=width)
+        up.dma_rows(program, LD, row, count, len(table) + span, col=2 * tile.col_start, size=width)
+        program.post(LD)
+        program.wait(VPU, LD, ticket)
+        if ticket == 1:
+            program.vector(VALUES["VFLUT_LOAD"], 0, 0, 0)
+        for offset in range(0, span, 2 * lanes):
+            vl = min(lanes, (span - offset) // 2)
+            local = len(table) + offset
+            program.vector(VALUES["VLD"], 0, vl, local)
+            program.vector(VALUES["VLD"], 1, vl, local + span)
+            program.vector(VALUES["VFLUT"], 0, vl, 0)
+            program.vector(VALUES["VMUL"], 0, vl, 1 << 6)
+            program.vector(VALUES["VST"], 0, vl, local)
+        program.post(VPU)
+        program.wait(ST, VPU, ticket)
+        dst.dma_rows(program, ST, row, count, len(table), col=2 * tile.col_start, size=width)
+        program.post(ST)

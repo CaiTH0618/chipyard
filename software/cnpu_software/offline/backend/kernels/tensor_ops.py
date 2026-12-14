@@ -87,22 +87,26 @@ def maxpool(program, src, dst, hw, tile):
         program.post(ST)
 
 
-def normalize(program, weights, src, dst, tile, gamma, beta, epsilon):
+def normalize(program, weights, src, dst, tile, gamma, beta, epsilon, *, center=True):
     target = program.target
     pitch = src.pitch(target)
     beat = target.dma_beat
-    data = beat + 2 * pitch
+    affine = gamma.ljust(pitch, b"\0")
+    if beta is not None:
+        affine += beta.ljust(pitch, b"\0")
+    data = beat + len(affine)
     chunk = (target.spad_bytes - data) // pitch
     if not chunk:
         raise ValueError("normalization row exceeds private Scratchpad")
-    affine = weights(gamma.ljust(pitch, b"\0") + beta.ljust(pitch, b"\0"))
+    affine_offset = weights(affine)
+    flags = int(center) | (2 if beta is not None else 0)
     for ticket, first in enumerate(range(tile.row_start, tile.row_stop, chunk), 1):
         count = min(chunk, tile.row_stop - first)
         descriptor = struct.pack("<IIIIHHIfHH", data, data, beat, beat + pitch,
-                                 src.cols, count, pitch, epsilon, 3, 0)
+                                 src.cols, count, pitch, epsilon, flags, 0)
         program.wait(LD, ST, ticket - 1)
         if ticket == 1:
-            program.dma(LD, WEIGHTS, affine, beat, 2 * pitch)
+            program.dma(LD, WEIGHTS, affine_offset, beat, len(affine))
         program.dma(LD, WEIGHTS, weights(descriptor.ljust(beat, b"\0")), 0, beat)
         src.dma_rows(program, LD, first, count, data)
         program.post(LD)

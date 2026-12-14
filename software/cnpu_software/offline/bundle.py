@@ -1,6 +1,7 @@
 """Load current model packages for both offline and online use."""
 import hashlib
 import json
+import mmap
 
 from .backend.program import read_header
 from .backend.resources import Limits
@@ -8,6 +9,14 @@ from .backend.target import Target
 
 BUNDLE_KIND = "cnpu-model"
 PAYLOADS = ("weights.bin", "programs.bin", "relocations.bin")
+
+
+def file_digest(path):
+    result = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
+            result.update(chunk)
+    return result.hexdigest()
 
 
 def program_images(programs, records):
@@ -41,7 +50,14 @@ def load_bundle(path, *, expected_target, model=None, source=None):
         raise ValueError("model package targets different CNPU hardware; recompile for the current target")
     limits = Limits.from_bundle(bundle)
     limits.effective_target(physical)
-    payloads = {name: (path / name).read_bytes() for name in PAYLOADS}
+    payloads = {}
+    for name in PAYLOADS:
+        file = path / name
+        if name == "weights.bin" and file.stat().st_size >= 256 * 1024 * 1024:
+            with file.open("rb") as stream:
+                payloads[name] = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+        else:
+            payloads[name] = file.read_bytes()
     for name, data in payloads.items():
         if hashlib.sha256(data).hexdigest() != bundle["sha256"][name]:
             raise ValueError(f"{name}: package checksum mismatch")

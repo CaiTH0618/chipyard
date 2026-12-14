@@ -17,49 +17,72 @@ from .backend.schedule import prefer_shared, stage_inputs
 from .backend.segments import compose, partition_stages, place_activations
 from .backend.target import Target, align
 from .backend.tiling import partition
-from .bundle import BUNDLE_KIND, PAYLOADS
+from .bundle import BUNDLE_KIND, PAYLOADS, file_digest
 from .models import MODELS
 
 
-def compile_bundle(model_name, source, target, output, *, fuse=True, layout="resident", limits=None):
+def compile_bundle(model_name, source, target, output, *, fuse=True, layout="resident", limits=None,
+                   configurations=None, validation_layers=None, window=None):
     limits = limits if limits is not None else Limits()
     physical = target
     target = limits.effective_target(physical)
     capacities = limits.shared_spm_lease_sizes_bytes
     adapter = MODELS[model_name]
     manifest = adapter.read_manifest(source)
-    stages = adapter.lower(source, manifest, fuse=fuse)
+    features = {}
+    if validation_layers is not None:
+        features["validation_layers"] = validation_layers
+    if window is not None:
+        features["window"] = window
+    stages = adapter.lower(source, manifest, fuse=fuse, **features)
+    requested = configurations or {cores: capacities for cores in range(1, target.cores + 1)}
+    if any(not 1 <= cores <= target.cores or not leases or not set(leases) <= set(capacities)
+           for cores, leases in requested.items()):
+        raise ValueError("unsupported compilation resource configuration")
+    if (configurations is not None or window is not None) and layout == "short":
+        raise ValueError("selected configurations and KV windows require resident or HBM layout")
     rows, channels = adapter.input_geometry(manifest)
+    if window is not None:
+        rows = window.rows
     input_name = manifest["graph_input"]
-    output_name = manifest["graph_output"]
+    cache_only = window is not None and not window.emit_logits
+    output_name = stages[-1].name if cache_only else manifest["graph_output"]
     tensors = {input_name: Tensor(rows, channels, INPUT)}
-    weights_data = bytearray()
     weight_offsets = {}
-
-    def weight(data):
-        data = bytes(data)
-        if data not in weight_offsets:
-            offset = align(len(weights_data), max(target.dma_beat, target.mxu_beats[1]))
-            weights_data.extend(bytes(offset - len(weights_data)))
-            weights_data.extend(data)
-            weight_offsets[data] = offset
-        return weight_offsets[data]
+    packed_weight_blocks = {}
 
     segments = []
     images = []
     image_ids = {}
     bindings = []
     binding_ids = {}
-    work_bytes = 0
+    cache = window.cache(validation_layers or adapter.LAYERS) if window else {}
+    cache_bytes = len(cache) * adapter.CACHE_TOKENS * adapter.CACHE_PITCH if window else 0
     temporaries = {stage.name + ".partial": Tensor(stage.rows, stage.temporary_cols, WORK)
                    for stage in stages if getattr(stage, "temporary_cols", 0)}
     # Each temporary is private to one stage, so all stages can reuse the same HBM span.
     tensors.update(temporaries)
-    work_bytes = max((tensor.size(target) for tensor in temporaries.values()), default=0)
+    if cache and temporaries:
+        raise ValueError("cache-enabled plans require explicit placement for stage temporaries")
+    work_bytes = cache_bytes + max((tensor.size(target) for tensor in temporaries.values()), default=0)
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".compile-", dir=output.parent) as tmp:
         staging = Path(tmp)
-        with (staging / "programs.bin").open("wb") as programs, (staging / "relocations.bin").open("wb") as relocs:
+        with ((staging / "programs.bin").open("wb") as programs,
+              (staging / "relocations.bin").open("wb") as relocs,
+              (staging / "weights.bin").open("wb") as weights_data):
+            def weight(data, *, packed=False):
+                key = hashlib.sha256(data).digest()
+                if key not in weight_offsets:
+                    offset = align(weights_data.tell(), max(target.dma_beat, target.mxu_beats[1]))
+                    weights_data.write(bytes(offset - weights_data.tell()))
+                    weights_data.write(data)
+                    weight_offsets[key] = offset
+                offset = weight_offsets[key]
+                if packed and offset not in packed_weight_blocks:
+                    packed_weight_blocks[offset] = {"offset": offset, "bytes": len(data), "sha256": key.hex()}
+                return offset
+
             def store(program):
                 image, relocations = program.seal()
                 peak = private_end(image, target, shared=program.shared)
@@ -77,11 +100,15 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
                 return binding_ids[key]
 
             if layout != "short":
-                parts = partition_stages(stages, adapter.SEGMENT_CUTS)
+                cuts = {stage.name for stage in stages[:-1]}
+                parts = partition_stages(stages, (name for name in adapter.SEGMENT_CUTS if name in cuts))
                 for stage in stages:
-                    region = OUTPUT if stage.name == output_name else WORK
-                    dst = Tensor(stage.rows, stage.cols, region, work_bytes if region == WORK else 0)
-                    if region == WORK:
+                    region = OUTPUT if stage.name == output_name and not cache_only else WORK
+                    if stage.name in cache:
+                        dst = Tensor(stage.rows, stage.cols, WORK, cache[stage.name] + window.prefix * adapter.CACHE_PITCH)
+                    else:
+                        dst = Tensor(stage.rows, stage.cols, region, work_bytes if region == WORK else 0)
+                    if region == WORK and stage.name not in cache:
                         work_bytes += dst.size(target)
                     tensors[stage.name] = dst
                 last_use = {name: i for i, part in enumerate(parts) for stage in part for name in stage.inputs}
@@ -90,11 +117,11 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
                     inside = set(outputs)
                     upstream = sorted({src for stage in part for src in stage.inputs if src not in inside})
                     live_out = [name for name in outputs if last_use.get(name, -1) > i or name == output_name]
-                    external = set(live_out) | adapter.CHECKPOINTS
+                    external = set(live_out) | adapter.CHECKPOINTS | cache.keys()
                     variants = []
-                    for cores in range(1, target.cores + 1):
+                    for cores, leases in requested.items():
                         plans = {}
-                        for capacity in capacities:
+                        for capacity in leases:
                             placed, peak = place_activations(part, tensors, target, external, capacity if layout == "resident" else 0)
                             key = tuple(placed.items())
                             if key not in plans:
@@ -199,7 +226,6 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
                     if scratch in temporaries:
                         segments[-1]["temporaries"] = [scratch]
                     tensors[stage.name] = dst
-        (staging / "weights.bin").write_bytes(weights_data)
         bundle = {
             "kind": BUNDLE_KIND, "model": model_name,
             "source_manifest_sha256": hashlib.sha256((source / "manifest.json").read_bytes()).hexdigest(),
@@ -207,12 +233,22 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
             "resources_sha256": limits.digest(),
             "work_bytes": work_bytes, "neighbor_fusion": fuse, "segment_layout": layout,
             "input": input_name, "output": output_name, "layout": "row_major_fp16",
-            "sha256": {name: hashlib.sha256((staging / name).read_bytes()).hexdigest()
+            "sha256": {name: file_digest(staging / name)
                         for name in PAYLOADS},
             "tensors": {name: {**asdict(tensor), "pitch": tensor.pitch(target)}
                         for name, tensor in tensors.items()},
             "segments": segments, "images": images, "bindings": bindings,
         }
+        if validation_layers is not None:
+            bundle["validation_layers"] = validation_layers
+        if packed_weight_blocks:
+            bundle["weight_blocks"] = [packed_weight_blocks[offset] for offset in sorted(packed_weight_blocks)]
+        if window is not None:
+            bundle["kv_cache"] = {"capacity": adapter.CACHE_TOKENS, "pitch": adapter.CACHE_PITCH,
+                                  "bytes": cache_bytes, "offsets": cache, "prefix": window.prefix,
+                                  "append": window.rows}
+            if cache_only:
+                bundle["kv_cache"]["emit_logits"] = False
         (staging / "bundle.json").write_text(json.dumps(bundle, indent=2) + "\n")
         output.mkdir(exist_ok=True)
         for name in (*PAYLOADS, "bundle.json"):
@@ -229,11 +265,25 @@ def main():
     parser.add_argument("--no-neighbor-fusion", action="store_true")
     parser.add_argument("--segment-layout", choices=("short", "hbm", "resident"), default="resident")
     parser.add_argument("--limits", type=Path)
+    parser.add_argument("--full-resources-only", action="store_true")
+    parser.add_argument("--validation-layer", action="store_true")
+    parser.add_argument("--kv-window", nargs=2, type=int, metavar=("PREFIX", "TOKENS"))
+    parser.add_argument("--kv-only", action="store_true", help="append KV without evaluating the vocabulary head")
     args = parser.parse_args()
     profile = args.output.parent.parent / "resources.json"
     limits = Limits.load(args.limits or (profile if profile.is_file() else None))
-    bundle = compile_bundle(args.model, args.data, Target.load(args.target), args.output,
-                            fuse=not args.no_neighbor_fusion, layout=args.segment_layout, limits=limits)
+    target = Target.load(args.target)
+    selected = {target.cores: (limits.shared_spm_pool_bytes,)} if args.full_resources_only else None
+    window = None
+    if args.kv_only and args.kv_window is None:
+        parser.error("--kv-only requires --kv-window")
+    if args.kv_window is not None:
+        if args.model != "llama_3_2_1b" or args.segment_layout == "short":
+            parser.error("--kv-window requires Llama and a segmented layout")
+        window = MODELS[args.model].Window(*args.kv_window, emit_logits=not args.kv_only)
+    bundle = compile_bundle(args.model, args.data, target, args.output,
+                            fuse=not args.no_neighbor_fusion, layout=args.segment_layout, limits=limits, configurations=selected,
+                            validation_layers=1 if args.validation_layer else None, window=window)
     print(f"{args.model}: {len(bundle['segments'])} segments, {len(bundle['images'])} unique images in {args.output}")
 
 
