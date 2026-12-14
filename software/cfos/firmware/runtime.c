@@ -3,6 +3,8 @@
 
 static volatile struct mailbox *const mb = (void *)CFOS_MAILBOX_ADDR;
 
+static volatile struct console *const console = (void *)(CFOS_MAILBOX_ADDR + CFOS_CONSOLE_OFFSET);
+
 static uint64_t acquire(volatile const uint64_t *word)
 {
     uint64_t value = *word;
@@ -176,6 +178,10 @@ static unsigned boot(const void *dtb)
             break;
         pause_poll();
     }
+    console->run = 0;
+    console->seq = 0;
+    console->ack = 0;
+    publish(&console->version, CFOS_CONSOLE_VERSION);
     publish(&mb->boot.state, READY);
     return count;
 }
@@ -185,6 +191,52 @@ static int in_memory(uint64_t addr, uint64_t size)
     if (!size)
         return !addr;
     return addr >= CFOS_APP_BASE && addr < CFOS_APP_END && size <= CFOS_APP_END - addr;
+}
+
+/* The trap frame passes saved a0-a7. True returns directly from cfos_invoke. */
+int cfos_syscall(unsigned hart, uint64_t regs[8])
+{
+    uint64_t op = regs[7], address = regs[0], count = regs[1];
+    if (op == CFOS_SYS_EXIT)
+        return 1;
+    regs[0] = (uint64_t)-38; /* ENOSYS */
+    if (op != CFOS_SYS_READ && op != CFOS_SYS_WRITE)
+        return 0;
+    uint64_t run = acquire(&console->run);
+    if (hart || !run || run != mb->runtime.launch || mb->command.harts != 1)
+        return 0;
+
+    struct command c = mb->command;
+    uint64_t cap = op == CFOS_SYS_READ ? c.input_size : c.output_size;
+    uintptr_t buffer = op == CFOS_SYS_READ ? c.input : c.output;
+    if (!count) {
+        regs[0] = 0;
+        return 0;
+    }
+    if (count > cap)
+        count = cap;
+    if (!count || !in_memory(address, count) || !in_memory(buffer, count)) {
+        regs[0] = (uint64_t)-14; /* EFAULT */
+        return 0;
+    }
+    if (op == CFOS_SYS_WRITE)
+        memmove((void *)buffer, (void *)(uintptr_t)address, count);
+    uint64_t seq = console->seq + 1;
+    console->kind = op;
+    console->count = count;
+    publish(&console->seq, seq);
+    while (acquire(&console->ack) != seq)
+        pause_poll();
+
+    uint64_t size = console->size;
+    if (size > count || (op == CFOS_SYS_WRITE && !size)) {
+        regs[0] = (uint64_t)-5; /* EIO */
+        return 0;
+    }
+    if (op == CFOS_SYS_READ && size)
+        memmove((void *)(uintptr_t)address, (void *)buffer, size);
+    regs[0] = size;
+    return 0;
 }
 
 static int overlaps(uint64_t a, uint64_t size_a, uint64_t b, uint64_t size_b)

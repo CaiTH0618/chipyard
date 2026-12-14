@@ -109,10 +109,12 @@ def append_aligned(blob, data=b""):
     return offset
 
 
-def dynamic_limits(image, binder, beat, *, shared=False, weight_spans=None):
+def dynamic_limits(image, binder, beat, *, shared=False, weight_spans=None, hbm_limits=None):
     """Derive the largest byte and event touched under independently bound bases."""
     dynamic = {kind: dict(binder.groups[kind][0]) for kind in (SHARED_BUS, SHARED_LOCAL, EVENT)
                if kind in binder.groups}
+    hbm_addends = ({kind: dict(group[0]) for kind, group in binder.groups.items() if kind in hbm_limits}
+                   if hbm_limits is not None else {})
     count, directory = read_header(image)
     sites, event_sites = set(), set()
     shared_end = 0
@@ -125,7 +127,8 @@ def dynamic_limits(image, binder, beat, *, shared=False, weight_spans=None):
                 event_sites.add(pc + 1)
             if not VALUES["DMA_COPY_FIRST"] <= op <= VALUES["DMA_COPY_LAST"]:
                 continue
-            if weight_spans is not None and binder.hbm_sites.get(offset) == WEIGHTS:
+            region = binder.hbm_sites.get(offset)
+            if region in hbm_addends or (weight_spans is not None and region == WEIGHTS):
                 _, _, size = DMA_BASE.unpack_from(image, offset)
                 span = size
                 for dim in range(op - VALUES["DMA_COPY_FIRST"]):
@@ -133,7 +136,12 @@ def dynamic_limits(image, binder, beat, *, shared=False, weight_spans=None):
                     if not n:
                         raise ValueError("invalid weight DMA dimension")
                     span += (n - 1) * beat * bus
-                weight_spans[offset] = span
+                if region in hbm_addends:
+                    addend = hbm_addends[region][offset]
+                    if not size or size % beat or addend % beat or addend + span > hbm_limits[region]:
+                        raise ValueError("DMA exceeds an interactive HBM allocation")
+                if weight_spans is not None and region == WEIGHTS:
+                    weight_spans[offset] = span
             if shared != (offset + 8 in dynamic.get(SHARED_LOCAL, {})):
                 raise ValueError("DMA descriptor has an inconsistent SharedSPM local relocation")
             if shared and offset in dynamic.get(SHARED_BUS, {}):

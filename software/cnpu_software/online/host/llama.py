@@ -24,9 +24,59 @@ from .wire import WIRE, write_header
 
 
 NO_TOKEN = (1 << 32) - 1
+DIAGNOSTIC = struct.Struct("<QQQII")
 
 
-def pack(build, source, target, steps):
+def append_segments(bundle, payloads, target, lease, segments, groups, bindings,
+                    image_data, relocations, relocate_weight, *, share_templates=False, hbm_limits=None):
+    index = {}
+    templates = {}
+
+    def bind(binding_index):
+        if binding_index in index:
+            return index[binding_index]
+        metadata = bundle["bindings"][binding_index]
+        image = bundle["images"][metadata["image"]]
+        offset, image_size = image["offset"], image["bytes"]
+        data = bytearray(payloads["programs.bin"][offset:offset + image_size])
+        binder = ImageBinder(data, payloads["relocations.bin"], metadata["relocations"])
+        weight_spans = {}
+        shared_end, events = dynamic_limits(data, binder, target.dma_beat,
+                                             weight_spans=weight_spans, hbm_limits=hbm_limits)
+        image_at = templates.get(metadata["image"])
+        if image_at is None:
+            image_at = align(len(image_data), 64)
+            image_data.extend(bytes(image_at - len(image_data)))
+            image_data.extend(data)
+            if share_templates:
+                templates[metadata["image"]] = image_at
+        start = len(groups)
+        for symbol, (entries, _) in binder.groups.items():
+            addends = []
+            group_offset = len(relocations)
+            for site, addend in entries:
+                if symbol == WEIGHTS:
+                    addend = relocate_weight(data, site, addend, weight_spans[site])
+                addends.append(addend)
+                relocations.extend(RELOCATION.pack(site, symbol, 0, addend))
+            groups.append((group_offset, len(entries), symbol, 0, max(addends)))
+        result = len(bindings)
+        bindings.append((image_at, image_size, start, len(groups) - start, 0,
+                         shared_end, events, metadata["private_spad_end"]))
+        index[binding_index] = result
+        return result
+
+    for segment in bundle["segments"]:
+        variant = choose_variant(segment, target.cores, lease)
+        if variant["dma_required"] or len(variant["roles"]) != target.cores:
+            raise ValueError("script requires four core images per segment")
+        cores = [bind(role["binding"]) for role in variant["roles"]]
+        segments.append((variant["event_count"], *cores))
+
+
+def pack(build, source, target, steps, *, diagnostics=False):
+    if target.cores != 4:
+        raise ValueError("scripted Llama requires the four-core CNPU target")
     manifest = llama.read_manifest(source)
     record = manifest["input_preprocessing"]["embedding_weight"]
     embedding = np.memmap(source / record["file"], "<f2", "r", shape=tuple(record["shape"]))
@@ -56,6 +106,10 @@ def pack(build, source, target, steps):
             if bundle.get("validation_layers") or "kv_cache" not in bundle:
                 raise ValueError("scripted CFOS execution requires full-model KV windows")
             cache = bundle["kv_cache"]
+            if diagnostics and (cache["capacity"] != llama.CACHE_TOKENS or cache["pitch"] != llama.CACHE_PITCH
+                                or cache["offsets"] != llama.Window(0, 1).cache(llama.LAYERS)
+                                or bundle["work_bytes"] < 2 * llama.LAYERS * llama.CACHE_TOKENS * llama.CACHE_PITCH):
+                raise ValueError("invalid Llama cache layout for board diagnostics")
             if layout is None:
                 layout = limits.digest(), cache["capacity"], cache["offsets"], cache["pitch"]
                 lease = limits.shared_spm_pool_bytes
@@ -87,63 +141,30 @@ def pack(build, source, target, steps):
                 raise ValueError("invalid packed weight block")
             destinations = {}
 
-            index = {}
+            def relocate_weight(data, site, addend, length):
+                if not 0 <= addend < addend + length <= len(weight_data):
+                    raise ValueError("weight DMA exceeds its package")
+                block_index = bisect_right(starts, addend) - 1
+                if block_index >= 0 and addend < ends[block_index]:
+                    if addend + length > ends[block_index]:
+                        raise ValueError("weight DMA crosses a packed weight block")
+                    if block_index not in destinations:
+                        key = block_keys[block_index]
+                        block = weight_data[starts[block_index]:ends[block_index]]
+                        if hashlib.sha256(block).digest() != key:
+                            raise ValueError("packed weight checksum mismatch")
+                        destinations[block_index] = append_weight(block, key)
+                    addend += destinations[block_index] - starts[block_index]
+                else:
+                    _, _, row_size = DMA_BASE.unpack_from(data, site)
+                    if row_size != length:
+                        raise ValueError("strided weight DMA requires a packed weight block")
+                    block = weight_data[addend:addend + length]
+                    addend = append_weight(block, hashlib.sha256(block).digest())
+                return addend
 
-            def bind(binding_index):
-                if binding_index in index:
-                    return index[binding_index]
-                metadata = bundle["bindings"][binding_index]
-                image = bundle["images"][metadata["image"]]
-                offset, image_size = image["offset"], image["bytes"]
-                data = bytearray(payloads["programs.bin"][offset:offset + image_size])
-                binder = ImageBinder(data, payloads["relocations.bin"], metadata["relocations"])
-                weight_spans = {}
-                shared_end, events = dynamic_limits(data, binder, target.dma_beat,
-                                                     weight_spans=weight_spans)
-                image_at = align(len(image_data), 64)
-                image_data.extend(bytes(image_at - len(image_data)))
-                image_data.extend(data)
-                start = len(groups)
-                for symbol, (entries, _) in binder.groups.items():
-                    addends = []
-                    group_offset = len(relocations)
-                    for site, addend in entries:
-                        if symbol == WEIGHTS:
-                            length = weight_spans[site]
-                            if not 0 <= addend < addend + length <= len(weight_data):
-                                raise ValueError("weight DMA exceeds its package")
-                            block_index = bisect_right(starts, addend) - 1
-                            if block_index >= 0 and addend < ends[block_index]:
-                                if addend + length > ends[block_index]:
-                                    raise ValueError("weight DMA crosses a packed weight block")
-                                if block_index not in destinations:
-                                    key = block_keys[block_index]
-                                    block = weight_data[starts[block_index]:ends[block_index]]
-                                    if hashlib.sha256(block).digest() != key:
-                                        raise ValueError("packed weight checksum mismatch")
-                                    destinations[block_index] = append_weight(block, key)
-                                addend += destinations[block_index] - starts[block_index]
-                            else:
-                                _, _, row_size = DMA_BASE.unpack_from(data, site)
-                                if row_size != length:
-                                    raise ValueError("strided weight DMA requires a packed weight block")
-                                block = weight_data[addend:addend + length]
-                                addend = append_weight(block, hashlib.sha256(block).digest())
-                        addends.append(addend)
-                        relocations.extend(RELOCATION.pack(site, symbol, 0, addend))
-                    groups.append((group_offset, len(entries), symbol, 0, max(addends)))
-                result = len(bindings)
-                bindings.append((image_at, image_size, start, len(groups) - start, 0,
-                                 shared_end, events, metadata["private_spad_end"]))
-                index[binding_index] = result
-                return result
-
-            for segment in bundle["segments"]:
-                variant = choose_variant(segment, target.cores, lease)
-                if variant["dma_required"] or len(variant["roles"]) != target.cores:
-                    raise ValueError("script requires four core images per segment")
-                cores = [bind(role["binding"]) for role in variant["roles"]]
-                segments.append((variant["event_count"], *cores))
+            append_segments(bundle, payloads, target, lease, segments, groups, bindings,
+                            image_data, relocations, relocate_weight)
 
     if not windows:
         raise ValueError("empty scripted conversation")
@@ -163,26 +184,30 @@ def pack(build, source, target, steps):
         path = json.dumps(str((build / (name + ".bin")).resolve()))
         assets.append(f'.section {section},"{flags}",@progbits\n.balign 64\n.global {name}\n{name}:\n.incbin {path}\n')
     (build / "assets.S").write_text("".join(assets))
-    output_size = 4 * len(windows)
-    defines = {"WORK_BYTES": max_work, "LEASE_BYTES": lease,
+    scored = sum(window[3] != NO_TOKEN for window in windows)
+    output_size = (len(windows) * DIAGNOSTIC.size + scored * llama.VOCAB * 2
+                   if diagnostics else 4 * len(windows))
+    defines = {"WORK_BYTES": max_work, "LEASE_BYTES": lease, "CACHE_PITCH": layout[3],
+               "KV_PLANES": len(layout[2]),
                "PRIVATE_SPM_BYTES": limits.private_spad_bytes_per_core,
                "SEGMENT_COUNT": len(segments), "KV_TOKENS": layout[1],
                "INPUT_BYTES": len(input_data), "OUTPUT_BYTES": output_size, "WINDOW_COUNT": len(windows),
-               "BINDING_COUNT": len(bindings), "RELOCATION_BYTES": len(relocations),
-               "VOCAB": llama.VOCAB, "INPUT_PITCH": 2 * llama.HIDDEN,
+               "BINDING_COUNT": len(bindings), "GROUP_COUNT": len(groups), "PROGRAM_BYTES": len(image_data), "RELOCATION_BYTES": len(relocations),
+               "VOCAB": llama.VOCAB, "INPUT_PITCH": 2 * llama.HIDDEN, "DIAGNOSTICS": int(diagnostics),
                "TARGET_MMIO_BASE": target.mmio_base, "SHARED_BASE": target.shared_spm_base}
     (build / "assets.h").write_text("".join(f"#define {key} {value}u\n" for key, value in defines.items())
                                     + f"#define TARGET_CONTRACT_TAG UINT64_C({target.contract_tag:#x})\n")
     write_c_header(build / "cnpu_contract.h")
     write_header(build / "cnpu_wire.h")
     (build / "plan.json").write_text(json.dumps({
-        "input_bytes": len(input_data), "output_bytes": output_size, "windows": steps,
+        "input_bytes": len(input_data), "output_bytes": output_size,
+        "diagnostics": diagnostics, "windows": steps,
         "weights_bytes": payload_file.stat().st_size, "weights_sha256": file_digest(payload_file),
     }, indent=2) + "\n")
     print(f"{len(windows)} windows, {len(segments)} segments, {payload_file.stat().st_size} weight bytes")
 
 
-def prepare(source, checkpoint, target, limits, scenario, build):
+def prepare(source, checkpoint, target, limits, scenario, build, *, diagnostics=False):
     import torch
     from transformers import AutoTokenizer, LlamaForCausalLM
 
@@ -206,6 +231,8 @@ def prepare(source, checkpoint, target, limits, scenario, build):
             with torch.inference_mode():
                 result = model(input_ids=torch.tensor([history + ids]), use_cache=False, logits_to_keep=1)
                 next_token = int(result.logits[0, -1].argmax())
+                if diagnostics:
+                    np.save(build / f"reference_{len(steps)}.npy", result.logits[0, -1].numpy())
         compile_bundle("llama_3_2_1b", source, target, bundle, limits=limits,
                        configurations=configurations, window=window)
         steps.append({"bundle": str(bundle.resolve()), "token_ids": ids, "next_token": next_token})
@@ -229,16 +256,18 @@ def main():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--limits", type=Path)
     parser.add_argument("--build", type=Path, required=True)
+    parser.add_argument("--diagnostics", action="store_true")
     args = parser.parse_args()
     target = Target.load(args.target)
     if args.scenario:
         if not args.checkpoint or not args.limits:
             parser.error("--scenario requires --checkpoint and --limits")
+        args.build.mkdir(parents=True, exist_ok=True)
         steps = prepare(args.data, args.checkpoint, target, Limits.load(args.limits),
-                        json.loads(args.scenario.read_text()), args.build)
+                        json.loads(args.scenario.read_text()), args.build, diagnostics=args.diagnostics)
     else:
         steps = json.loads(args.steps.read_text())
-    pack(args.build, args.data, target, steps)
+    pack(args.build, args.data, target, steps, diagnostics=args.diagnostics)
 
 
 if __name__ == "__main__":

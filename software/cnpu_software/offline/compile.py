@@ -22,7 +22,7 @@ from .models import MODELS
 
 
 def compile_bundle(model_name, source, target, output, *, fuse=True, layout="resident", limits=None,
-                   configurations=None, validation_layers=None, window=None):
+                   configurations=None, validation_layers=None, window=None, resident_weights=None):
     limits = limits if limits is not None else Limits()
     physical = target
     target = limits.effective_target(physical)
@@ -34,7 +34,13 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
         features["validation_layers"] = validation_layers
     if window is not None:
         features["window"] = window
-    stages = adapter.lower(source, manifest, fuse=fuse, **features)
+    if resident_weights is None:
+        stages = adapter.lower(source, manifest, fuse=fuse, **features)
+    else:
+        if (model_name != "llama_3_2_1b" or window is None or validation_layers is not None
+                or (source, physical, limits) != resident_weights.contract):
+            raise ValueError("resident weights require a matching full-model Llama window")
+        stages = list(resident_weights.lower(window))
     requested = configurations or {cores: capacities for cores in range(1, target.cores + 1)}
     if any(not 1 <= cores <= target.cores or not leases or not set(leases) <= set(capacities)
            for cores, leases in requested.items()):
@@ -68,16 +74,28 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".compile-", dir=output.parent) as tmp:
         staging = Path(tmp)
+        payload_names = PAYLOADS
+        weight_base = 0
+        weight_name = "weights.bin"
+        if resident_weights is not None:
+            weight_base = resident_weights.bytes
+            weight_name = "constants.bin"
+            payload_names = (weight_name, *PAYLOADS[1:])
         with ((staging / "programs.bin").open("wb") as programs,
               (staging / "relocations.bin").open("wb") as relocs,
-              (staging / "weights.bin").open("wb") as weights_data):
+              (staging / weight_name).open("wb") as weights_data):
             def weight(data, *, packed=False):
                 key = hashlib.sha256(data).digest()
+                if resident_weights is not None:
+                    if key in resident_weights.offsets:
+                        return resident_weights.offsets[key]
+                    if packed:
+                        raise ValueError("missing packed model weight")
                 if key not in weight_offsets:
                     offset = align(weights_data.tell(), max(target.dma_beat, target.mxu_beats[1]))
                     weights_data.write(bytes(offset - weights_data.tell()))
                     weights_data.write(data)
-                    weight_offsets[key] = offset
+                    weight_offsets[key] = weight_base + offset
                 offset = weight_offsets[key]
                 if packed and offset not in packed_weight_blocks:
                     packed_weight_blocks[offset] = {"offset": offset, "bytes": len(data), "sha256": key.hex()}
@@ -227,14 +245,14 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
                         segments[-1]["temporaries"] = [scratch]
                     tensors[stage.name] = dst
         bundle = {
-            "kind": BUNDLE_KIND, "model": model_name,
+            "kind": BUNDLE_KIND if resident_weights is None else "cnpu-llama-window", "model": model_name,
             "source_manifest_sha256": hashlib.sha256((source / "manifest.json").read_bytes()).hexdigest(),
             "checkpoint_sha256": manifest.get("checkpoint_sha256"), "target": asdict(physical), "resources": limits.record(),
             "resources_sha256": limits.digest(),
             "work_bytes": work_bytes, "neighbor_fusion": fuse, "segment_layout": layout,
             "input": input_name, "output": output_name, "layout": "row_major_fp16",
             "sha256": {name: file_digest(staging / name)
-                        for name in PAYLOADS},
+                        for name in payload_names},
             "tensors": {name: {**asdict(tensor), "pitch": tensor.pitch(target)}
                         for name, tensor in tensors.items()},
             "segments": segments, "images": images, "bindings": bindings,
@@ -243,6 +261,11 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
             bundle["validation_layers"] = validation_layers
         if packed_weight_blocks:
             bundle["weight_blocks"] = [packed_weight_blocks[offset] for offset in sorted(packed_weight_blocks)]
+        if resident_weights is not None:
+            if (staging / weight_name).stat().st_size > resident_weights.constant_capacity:
+                raise ValueError("Llama window constants exceed their reserved HBM space")
+            bundle["resident_weights"] = {"bytes": weight_base, "sha256": resident_weights.sha256,
+                                          "constant_capacity": resident_weights.constant_capacity}
         if window is not None:
             bundle["kv_cache"] = {"capacity": adapter.CACHE_TOKENS, "pitch": adapter.CACHE_PITCH,
                                   "bytes": cache_bytes, "offsets": cache, "prefix": window.prefix,
@@ -251,7 +274,7 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
                 bundle["kv_cache"]["emit_logits"] = False
         (staging / "bundle.json").write_text(json.dumps(bundle, indent=2) + "\n")
         output.mkdir(exist_ok=True)
-        for name in (*PAYLOADS, "bundle.json"):
+        for name in (*payload_names, "bundle.json"):
             (staging / name).replace(output / name)
     return bundle
 

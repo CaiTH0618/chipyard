@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import unittest
 
 from cfos import COMMAND, HOST, LINE, Session
+from console import open_console
 from elf_load import allocate, parse
 from platform_layout import DEFAULT, ROOT, Layout
 from xdma import transfer
@@ -138,7 +139,7 @@ class FirmwareTest(unittest.TestCase):
         path = cls.tmp / "profile.json"
         # Emulate the same compact layout at the start of QEMU's shared RAM.
         layout = Layout.read(DEFAULT)
-        cls.layout = replace(layout, resident_base=layout.memory_base,
+        cls.layout = replace(layout, resident_base=0x80000000, memory_base=0x80000000, memory_size=256 << 20,
                              dtb_base=0x1000, dtb_size=0x8FFFF000)
         path.write_text(json.dumps(vars(cls.layout)))
         cls.build = cls.tmp / "build"
@@ -150,6 +151,27 @@ class FirmwareTest(unittest.TestCase):
                                output=directory / "output", timeout=5, mem_bw_bytes_per_kcycle=0)
         with (self.build / image).open("rb") as stream:
             return session.submit(stream, parse(stream, self.layout), args, io.BytesIO(input_byte))
+
+    def test_interactive_run_then_legacy(self):
+        with contextlib.ExitStack() as stack:
+            directory = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=self.tmp)))
+            board = EmulatedBoard(stack, self.layout, directory / "ram", self.build / "cfos.elf", 2)
+            session = Session(board, self.layout)
+            boot = session.boot(self.build / "cfos.elf", 10)
+            with (self.build / "console.elf").open("rb") as stream:
+                with open_console(session, stream, parse(stream, self.layout), 16, 5) as channel:
+                    self.assertEqual(channel.request(), (2, 16))
+                    for part in (b"hello", b"", "第二轮".encode(), bytes(range(16))):
+                        channel.send(part)
+                        self.assertEqual(channel.receive(len(part)), part)
+                    # Short Host consumption must be visible to the application.
+                    channel.send(b"abcdefgh")
+                    self.assertEqual(channel.receive(3), b"abc")
+                    self.assertEqual(channel.receive(5), b"defgh")
+                    self.assertEqual(channel.finish(), 0)
+            self.assertEqual(self.run_image(session, "cpu-a.elf", 1, directory), 0)
+            self.assertEqual(session.ready().session, boot.session)
+            self.assertEqual(session.ready().done, 2)
 
     def test_same_runtime_on_two_and_four_harts(self):
         for count in (2, 4):

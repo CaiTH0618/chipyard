@@ -1,3 +1,4 @@
+#include <stdint.h>
 #include "string.h"
 
 void *memchr(const void *s, int c, size_t n)
@@ -49,4 +50,20 @@ size_t strnlen(const char *s, size_t n)
 {
     const char *end = memchr(s, 0, n);
     return end ? (size_t)(end - s) : n;
+}
+
+void *memmove(void *dest, const void *source, size_t n)
+{
+    unsigned char *to = dest;
+    const unsigned char *from = source;
+    if ((uintptr_t)to <= (uintptr_t)from) {
+        for (size_t i = 0; i < n; ++i)
+            to[i] = from[i];
+    } else {
+        while (n) {
+            --n;
+            to[n] = from[n];
+        }
+    }
+    return dest;
 }

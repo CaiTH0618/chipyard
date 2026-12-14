@@ -20,6 +20,8 @@ MAGIC = 0x31534F4643594843
 LINE = struct.Struct("<8Q")
 QWORD = struct.Struct("<Q")
 HART = struct.Struct("<3Qq4Q")
+CONSOLE = 4608
+CONSOLE_VERSION = 1
 CONFIG, BOOT, COMMAND, HOST, RUNTIME, HARTS = (n * LINE.size for n in range(6))
 BOOTING, READY, BOOT_ERROR = range(3)
 COMPLETED, REJECTED = (1, 2)
@@ -123,7 +125,7 @@ class Session:
                 parse(stream, self.layout, runtime=True).load(stream, self.board)
             session = secrets.randbits(64) or 1
             config = LINE.pack(MAGIC, ABI, self.layout.layout_id, session, 0, 0, 0, 0)
-            mailbox = config.ljust(HARTS + self.layout.hart_limit * HART.size, b"\0")
+            mailbox = config.ljust(CONSOLE + 3 * LINE.size, b"\0")
             self.write(0, mailbox)
             if self.read(0, len(mailbox)) != mailbox:
                 raise RuntimeError("mailbox initialization readback failed")
@@ -207,48 +209,61 @@ class Session:
                   f"read_limit_cycles={read_limited}, write_limit_cycles={write_limited}")
         return int(any(codes))
 
+    def launch(self, stream, image, args, inputs, *, console=False):
+        """Stage and launch with the caller holding board.lock()."""
+        header = self.ready()
+        self.check_faults(self.harts())
+        if header.submitted != header.done:
+            raise RuntimeError(f"run {header.submitted} still pending; use status or collect")
+        rate = args.mem_bw_bytes_per_kcycle
+        if rate and not header.membw_max:
+            raise RuntimeError("session does not advertise MemBWController; boot matching RTL and CFOS")
+        if rate > header.membw_max:
+            raise ValueError(f"memory bandwidth limit exceeds {header.membw_max} B/kcycle")
+        harts = args.harts if args.harts is not None else header.online
+        if not 1 <= harts <= header.online:
+            raise ValueError(f"requested {harts} harts but only {header.online} are online")
+        input_size = 0 if inputs is None else inputs.seek(0, 2)
+        command = allocate(image, self.layout, harts=harts, stack_size=args.stack_bytes,
+                           input_size=args.output_bytes if console else input_size,
+                           output_size=args.output_bytes)
+        seq = header.submitted + 1
+        if seq >= 2**64:
+            raise RuntimeError("run IDs exhausted; start a new board session")
+        version, = QWORD.unpack(self.read(CONSOLE, QWORD.size))
+        if console and (version != CONSOLE_VERSION or harts != 1 or inputs is not None
+                        or not args.output_bytes):
+            raise ValueError("console needs compatible CFOS, one hart and bidirectional buffers")
+        self.marker(HOST, seq)
+        image.load(stream, self.board)
+        _, stacks, stack_size, input_addr, _, out_addr, out_size, _ = command
+        clear(self.board, stacks, stack_size * harts)
+        clear(self.board, out_addr, out_size)
+        if inputs is not None:
+            inputs.seek(0)
+            for offset in range(0, input_size, CHUNK):
+                count = min(CHUNK, input_size - offset)
+                data = inputs.read(count)
+                if len(data) != count:
+                    raise ValueError("input file shrank while loading")
+                self.board.write(input_addr + offset, data)
+        self.write(COMMAND, LINE.pack(*command))
+        if version == CONSOLE_VERSION:
+            self.write(CONSOLE + QWORD.size,
+                       QWORD.pack(seq if console else 0) + bytes(3 * LINE.size - 2 * QWORD.size))
+        self.marker(HOST + 2 * QWORD.size, rate)
+        current = self.ready()
+        self.check_faults(self.harts())
+        if current.session != header.session or current.staging != seq or current.submitted != header.submitted:
+            raise RuntimeError("board or mailbox changed during staging")
+        print(f"submitting run {seq} on {harts}/{header.online} harts", flush=True)
+        self.marker(HOST + QWORD.size, seq)
+        return header.session, seq, command
+
     def submit(self, stream, image, args, inputs):
         with self.board.lock():
-            header = self.ready()
-            self.check_faults(self.harts())
-            if header.submitted != header.done:
-                raise RuntimeError(f"run {header.submitted} still pending; use status or collect")
-            rate = args.mem_bw_bytes_per_kcycle
-            if rate and not header.membw_max:
-                raise RuntimeError("session does not advertise MemBWController; boot matching RTL and CFOS")
-            if rate > header.membw_max:
-                raise ValueError(f"memory bandwidth limit exceeds {header.membw_max} B/kcycle")
-            harts = args.harts if args.harts is not None else header.online
-            if not 1 <= harts <= header.online:
-                raise ValueError(f"requested {harts} harts but only {header.online} are online")
-            input_size = 0 if inputs is None else inputs.seek(0, 2)
-            command = allocate(image, self.layout, harts=harts, stack_size=args.stack_bytes,
-                               input_size=input_size, output_size=args.output_bytes)
-            seq = header.submitted + 1
-            if seq >= 2**64:
-                raise RuntimeError("run IDs exhausted; start a new board session")
-            self.marker(HOST, seq)
-            image.load(stream, self.board)
-            _, stacks, stack_size, input_addr, _, out_addr, out_size, _ = command
-            clear(self.board, stacks, stack_size * harts)
-            clear(self.board, out_addr, out_size)
-            if inputs is not None:
-                inputs.seek(0)
-                for offset in range(0, input_size, CHUNK):
-                    count = min(CHUNK, input_size - offset)
-                    data = inputs.read(count)
-                    if len(data) != count:
-                        raise ValueError("input file shrank while loading")
-                    self.board.write(input_addr + offset, data)
-            self.write(COMMAND, LINE.pack(*command))
-            self.marker(HOST + 2 * QWORD.size, rate)
-            current = self.ready()
-            self.check_faults(self.harts())
-            if current.session != header.session or current.staging != seq or current.submitted != header.submitted:
-                raise RuntimeError("board or mailbox changed during staging")
-            print(f"submitting run {seq} on {harts}/{header.online} harts", flush=True)
-            self.marker(HOST + QWORD.size, seq)
-            return self.collect(seq, args.output, args.timeout, expected=header.session)
+            session, seq, _ = self.launch(stream, image, args, inputs)
+            return self.collect(seq, args.output, args.timeout, expected=session)
 
 
 def number(text):
@@ -284,6 +299,10 @@ def main(argv=None):
     run.add_argument("--mem-bw-bytes-per-kcycle", type=memory_rate, default=0, metavar="RATE",
                      help="total read+write bytes per 1000 memory-bus cycles (default: off)")
     run.add_argument("--dry-run", action="store_true", help="validate ELF and layout without accessing hardware")
+    console = sub.add_parser("console", help="run one interactive CFOS application")
+    console.add_argument("elf", type=Path)
+    console.add_argument("--buffer-bytes", type=number, default=65536)
+    console.add_argument("--dry-run", action="store_true")
     collect = sub.add_parser("collect", help="retrieve the current run within this board session")
     collect.add_argument("run_id", type=number)
     collect.add_argument("--output", type=Path)
@@ -308,6 +327,16 @@ def main(argv=None):
                                     output_size=args.output_bytes)
                     print(f"ELF valid, entry={plan[0]:#x}, planned harts={harts}")
                     return 0
+            if args.operation == "console":
+                if not 0 < args.buffer_bytes <= 16 * 1024 * 1024:
+                    p.error("console buffer must be between 1 byte and 16 MiB")
+                stream = stack.enter_context(args.elf.open("rb"))
+                image = parse(stream, layout)
+                if args.dry_run:
+                    plan = allocate(image, layout, harts=1, stack_size=16384,
+                                    input_size=args.buffer_bytes, output_size=args.buffer_bytes)
+                    print(f"ELF valid, entry={plan[0]:#x}, inbox={plan[3]:#x}, outbox={plan[5]:#x}")
+                    return 0
             board = XDMA(stack, args.device, read_only=args.operation in {"collect", "status"})
             session = Session(board, layout)
             if args.operation == "boot":
@@ -317,6 +346,10 @@ def main(argv=None):
                 return 0
             if args.operation == "run":
                 return session.submit(stream, image, args, inputs)
+            if args.operation == "console":
+                from console import run_terminal
+
+                return run_terminal(session, stream, image, args.buffer_bytes, args.timeout)
             if args.operation == "collect":
                 with board.lock():
                     expected = session.ready().session if args.session is None else args.session

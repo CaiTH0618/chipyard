@@ -257,6 +257,87 @@ make -C software/cnpu_software llama-scripted-app SRAM_LIMITS="$limits"
 和 `input.bin`，使用 `--harts 1`，并将 `plan.json` 中的 `output_bytes`
 传给 `--output-bytes`。
 
+### 四核 FPGA 验收
+
+按 [上板流程](../../CHIPYARD_TO_FPGA.md#用-cfos-跑实验) 确认 8 GiB HBM
+和 CFOS `READY`。下面的场景覆盖跨 32-token 分窗、两轮各三步单 token 追加。
+诊断 ELF 回传每个评分窗口的 FP16 logits、Rocket 周期和已提交的 KV 长度，
+并在每个窗口前后对 16 层已提交的 K/V 行计算校验值。
+
+```bash
+root="$PWD"
+build="$root/build/cnpu_software"
+fpga="$build/llama/fpga/diagnostics"
+cfos="$root/software/cfos"
+scenario=benchmarks/llama/fpga_dialogue.json
+
+make -C software/cnpu_software llama-scripted-app LLAMA_SCENARIO="$scenario" \
+  LLAMA_DIAGNOSTICS=1 LLAMA_SCRIPT_BUILD="$fpga" SRAM_LIMITS="$build/resources.json"
+output_bytes=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["output_bytes"])' "$fpga/plan.json")
+run_args=(run "$fpga/app.elf" --harts 1 --input "$fpga/input.bin" --output-bytes "$output_bytes")
+"$cfos/.venv/bin/python" "$cfos/cfos.py" "${run_args[@]}" --dry-run &&
+  "$cfos/.venv/bin/python" "$cfos/cfos.py" --timeout 300 "${run_args[@]}" --output "$fpga/board.bin"
+
+cd "$root/software/cnpu_software"
+llama_python="$HOME/proj/SimpleNNs/.venv/bin/python"
+report_args=(--scenario "$scenario" --build "$fpga"
+  --data "${CNPU_DATA_ROOT:-$HOME/proj/SimpleNNs/for_npu}/llama_3_2_1b"
+  --checkpoint "$HOME/proj/SimpleNNs/checkpoints/llama_3_2_1b")
+HF_HUB_OFFLINE=1 "$llama_python" -B -m online.host.llama_report interpret "${report_args[@]}" \
+  --target "$build/target.json" --limits "$build/resources.json"
+HF_HUB_OFFLINE=1 "$llama_python" -B -m online.host.llama_report compare "${report_args[@]}"
+```
+
+`board_report.json` 保存从板端 token 解码的文字、KV 校验和两套数值比较。
+`interpreter.json` 记录解释执行使用的常驻权重、逐窗口程序和常量大小、编译耗时，
+以及重置有效 KV 长度后的首次应答复现。常驻权重窗口在解释器内验证，
+FPGA 当前使用上面的脚本回放 ELF。
+
+现有 CFOS 会话中的 XDMA 双向 HBM 通信可单独检查。探针在一次实验内发送
+四个带序号的请求并检查 Rocket 回包。以下命令在仓库根目录运行。
+
+```bash
+probe="$PWD/build/cnpu_software/llama/fpga/probe"
+mkdir -p "$probe"
+make -C software/cfos app BUILD="$probe/sdk" APP_ELF="$probe/probe.elf" \
+  APP_SRCS="$PWD/software/cnpu_software/benchmarks/llama/xdma_probe.c" &&
+software/cfos/.venv/bin/python -B software/cnpu_software/benchmarks/llama/xdma_probe.py "$probe/probe.elf"
+```
+
+### 实时对话应用
+
+`make llama-chat-app` 构建交互 ELF 及权重布局清单。默认目录为
+`build/cnpu_software/llama/interactive/`，可用 `LLAMA_CHAT_BUILD` 指定。
+该应用使用 CFOS console 协议，在一次运行中保留完整 16 层的权重与 HBM KV cache。
+Host 负责分词、按需编译窗口和文字解码。窗口包上传去重后的指令模板和重定位，
+Rocket 为四个核准备独立的绑定实例。终端和 JSON 输入都按原文编码，
+保留空格和标点。终端按 Enter 提交文本，首轮或重置后只加一次 BOS token。
+可用 `--trace-input` 查看送入模型的原文、token ID 和追加前的 KV 长度。
+
+- 传入 `--scenario` 从 JSON 读取用户文字，后续 token 由应用返回值决定。
+- 省略 `--scenario` 从终端逐轮接收输入，`/reset` 将有效 KV 长度归零，
+  `/exit` 或终端 EOF 结束会话。
+- 上面的 `llama-scripted-app` 仍提供按固定参考 token 路径进行的独立数值回放。
+
+在与 tokenizer 相同的 Python 环境中提供 CFOS 的 `pyelftools` 依赖。
+以下命令供板卡和新版 CFOS 已就绪时使用。离线可对交互 ELF 执行
+`cfos.py console app.elf --buffer-bytes 1048576 --dry-run`。
+
+```bash
+root="$PWD"
+build="$root/build/cnpu_software"
+cd "$root/software/cnpu_software"
+HF_HUB_OFFLINE=1 "$HOME/proj/SimpleNNs/.venv/bin/python" -B -m online.host.llama_chat chat \
+  --data "${CNPU_DATA_ROOT:-$HOME/proj/SimpleNNs/for_npu}/llama_3_2_1b" \
+  --checkpoint "$HOME/proj/SimpleNNs/checkpoints/llama_3_2_1b" \
+  --target "$build/target.json" --limits "$build/resources.json" \
+  --build "$build/llama/interactive"
+```
+
+交互完成后，`chat_report.json` 保存实际文本、每窗 KV 位置、程序准备耗时、
+交换耗时和 Rocket 周期。QEMU 通道测试用真实 Rocket 应用和 Llama 窗口，
+以模拟 CNPU 完成状态测试 JSON 和终端路径。模型数值由离线解释器独立验证。
+
 编译窗口用 `--kv-window PREFIX TOKENS` 指定绝对前缀长度和本次追加长度。
 用 `--kv-only` 生成只追加 KV 的窗口，省去末端 RMSNorm 和词表投影。
 上下文支持 2,048 个 token。完整配置预留 64 MiB HBM 存放 FP16 K/V，每层 K/V

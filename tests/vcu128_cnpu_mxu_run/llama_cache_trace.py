@@ -185,6 +185,7 @@ def replay(destination, scenario, target, limits, tokenizer, *, last_query_only=
             reg("CTX_RUN_MASK_BASE", mask)
             reg("CTX_TOKEN", token)
             reg("CTX_COMMAND", REG["JOB_START"], flags=0x2a)
+            reg("CTX_RESULT", 0, flags=0)
             reg("CTX_STATUS", REG["JOB_DONE"], flags=0x50)
             reg("CTX_ACTIVE_TOKEN", token, flags=0)
             reg("CTX_FAULT_CAUSE", 0, flags=0)

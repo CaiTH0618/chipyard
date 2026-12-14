@@ -5,6 +5,19 @@
 #include "platform.h"
 #include <stddef.h>
 
+#define CFOS_CONSOLE_VERSION 1
+#define CFOS_CONSOLE_OFFSET 4608
+
+struct console {
+    uint64_t version, run, config_pad[6];
+    uint64_t seq, kind, count, request_pad[5];
+    uint64_t ack, size, response_pad[6];
+};
+
+_Static_assert(sizeof(struct console) == 192, "console mailbox layout");
+_Static_assert(CFOS_CONSOLE_OFFSET + sizeof(struct console) <= CFOS_STACK_BASE - CFOS_MAILBOX_ADDR,
+               "console overlaps resident stacks");
+
 #define CFOS_MAGIC UINT64_C(0x31534f4643594843)
 
 enum { BOOTING, READY, BOOT_ERROR };
@@ -46,6 +59,6 @@ struct mailbox {
 
 _Static_assert(offsetof(struct mailbox, hart) == 320, "mailbox header ABI");
 _Static_assert(sizeof(struct hart_status) == 64, "hart ABI");
-_Static_assert(sizeof(struct mailbox) <= CFOS_STACK_BASE - CFOS_MAILBOX_ADDR, "mailbox space");
+_Static_assert(sizeof(struct mailbox) <= CFOS_CONSOLE_OFFSET, "console overlaps mailbox");
 
 #endif

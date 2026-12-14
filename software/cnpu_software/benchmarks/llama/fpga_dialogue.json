@@ -1,0 +1,9 @@
+{
+  "turns": [
+    {
+      "user": "The laboratory records the temperature every morning. The sensors are calibrated before each experiment. The laboratory records the temperature every morning. The sensors are calibrated before each experiment. The laboratory records the temperature every morning. The sensors are calibrated before each experiment. The laboratory records the temperature every morning. The sensors are calibrated before each experiment. What is recorded?",
+      "max_new_tokens": 3
+    },
+    {"user": "Where did they record it?", "max_new_tokens": 3}
+  ]
+}

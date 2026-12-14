@@ -51,6 +51,7 @@ help:
 	    'make llama-compile Compile the full Llama prefill across the SRAM resource matrix' \
 	    'make llama-validator Compile and check a real-weight single-layer Llama' \
 	    'make llama-dialogue Run the configured dialogue in the single-layer Validator' \
+	    'make llama-chat-app Build the interactive Llama CFOS application' \
 	    'make static-apps Build all nine static-partition batches' \
 	    'make mem-bw-app Build the synthetic CFOS memory bandwidth experiment' \
 	    'make check       Run offline CNPU inference regressions'
@@ -152,12 +153,23 @@ llama-dialogue: target
 	    --scenario "$(LLAMA_SCENARIO)" --build "$(BUILD_DIR)/llama/dialogue"
 
 LLAMA_SCRIPT_BUILD ?= $(abspath $(BUILD_DIR)/llama/scripted)
+LLAMA_DIAGNOSTICS ?= 0
 .PHONY: llama-scripted-app
 llama-scripted-app: target
 	HF_HUB_OFFLINE=1 "$(LLAMA_PYTHON)" -B -m online.host.llama \
 	    --data "$(CNPU_DATA_ROOT)/$(LLAMA)" --checkpoint "$(LLAMA_CHECKPOINT)" \
 	    --target "$(TARGET_JSON)" --limits "$(if $(SRAM_LIMITS),$(abspath $(SRAM_LIMITS)),$(BUILD_DIR)/resources.json)" \
-	    --scenario "$(LLAMA_SCENARIO)" --build "$(LLAMA_SCRIPT_BUILD)"
+	    --scenario "$(LLAMA_SCENARIO)" --build "$(LLAMA_SCRIPT_BUILD)" $(if $(filter 1,$(LLAMA_DIAGNOSTICS)),--diagnostics)
 	$(MAKE) -C "$(CFOS)" app BUILD="$(LLAMA_SCRIPT_BUILD)/sdk" APP_ELF="$(LLAMA_SCRIPT_BUILD)/app.elf" \
-	    APP_SRCS="$(ONLINE_ROCKET)/llama.c $(ONLINE_ROCKET)/runtime.c $(LLAMA_SCRIPT_BUILD)/assets.S firmware/string.c" \
+	    APP_SRCS="$(ONLINE_ROCKET)/llama.c $(ONLINE_ROCKET)/llama_session.c $(ONLINE_ROCKET)/llama_bind.c $(ONLINE_ROCKET)/runtime.c $(LLAMA_SCRIPT_BUILD)/assets.S firmware/string.c" \
 	    APP_FLAGS="-I$(LLAMA_SCRIPT_BUILD) -I$(CHIPYARD_ROOT)/generators/cnpu/software/include -Ifirmware"
+
+LLAMA_CHAT_BUILD ?= $(abspath $(BUILD_DIR)/llama/interactive)
+.PHONY: llama-chat-app
+llama-chat-app: target
+	HF_HUB_OFFLINE=1 "$(LLAMA_PYTHON)" -B -m online.host.llama_chat prepare \
+	    --data "$(CNPU_DATA_ROOT)/$(LLAMA)" --target "$(TARGET_JSON)" --build "$(LLAMA_CHAT_BUILD)" \
+	    --limits "$(if $(SRAM_LIMITS),$(abspath $(SRAM_LIMITS)),$(BUILD_DIR)/resources.json)"
+	$(MAKE) -C "$(CFOS)" app BUILD="$(LLAMA_CHAT_BUILD)/sdk" APP_ELF="$(LLAMA_CHAT_BUILD)/app.elf" \
+	    APP_SRCS="$(ONLINE_ROCKET)/llama_chat.c $(ONLINE_ROCKET)/llama_session.c $(ONLINE_ROCKET)/llama_bind.c $(ONLINE_ROCKET)/runtime.c $(LLAMA_CHAT_BUILD)/assets.S firmware/string.c" \
+	    APP_FLAGS="-I$(LLAMA_CHAT_BUILD) -I$(CHIPYARD_ROOT)/generators/cnpu/software/include -Ifirmware"

@@ -117,6 +117,35 @@ acknowledged the round, including harts that skipped the experiment. This
 allows the Host to reuse the same addresses without one hart still using the
 old descriptor. A Host timeout leaves the request intact.
 
+## Interactive experiments
+
+Build the SDK echo example with `make examples`. The new runtime advertises a
+separately versioned console channel while retaining the batch ELF ABI.
+`cfos.py console build/console.elf` starts one application hart and keeps
+the same experiment active across multiple terminal reads and writes.
+Use `--dry-run` to validate the ELF, stack and both HBM buffers offline.
+
+Applications call `cfos_read(buffer, capacity)` and `cfos_write(buffer, size)`.
+Positive results give the number of bytes transferred. Read returns zero on
+EOF, which a terminal sends with Ctrl-D. Negative results indicate errors.
+Applications may either return from `cfos_entry` or call `cfos_exit(status)`.
+Console I/O is available to rank 0 of a one-hart interactive experiment.
+The runtime saves the trap registers on a separate portion of each hart's
+resident stack and resumes the application after a successful read or write.
+Actual faults and dirty exits retain the session quarantine behavior.
+
+The Host holds the board lock for the complete interactive run. CFOS publishes
+each I/O request in BRAM and exchanges bytes through HBM buffers allocated
+outside the ELF and stack. The Host acknowledges each request after finishing
+its transfer. An interrupted or timed-out Host may leave a run pending.
+Subsequent submissions still require a completed run.
+
+To test without an FPGA, set `CFOS_QEMU` to a RISC-V system QEMU with shared guest
+RAM support and run `make check PYTHON=.venv/bin/python`. The interactive test
+checks repeated reads and writes, partial consumption, EOF, normal exit and a
+batch application immediately afterward in the same virtual session. The tests
+also run the existing multi-hart and fault-isolation cases.
+
 ## VCU128 memory layout
 
 `profiles/vcu128.json` is the default for the 8 GiB HBM window with SRAM-resident CFOS.

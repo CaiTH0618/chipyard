@@ -15,7 +15,7 @@ from offline.backend.kernels.streamed_matmul import PackedWeight, emit
 from offline.backend.program import INPUT, LD, OUTPUT, WEIGHTS, WORK, Program
 from offline.backend.resources import Limits
 from offline.backend.tiling import Tile
-from offline.llama_sequence import drive_dialogue
+from offline.llama_sequence import Dialogue, drive_dialogue
 from offline.models.llama_3_2_1b import CACHE_PITCH, CACHE_TOKENS, TOKENS, Window
 from offline.sim.interpreter import Interpreter
 from online.host.llama import NO_TOKEN, pack
@@ -94,6 +94,47 @@ class TestLlamaCache(unittest.TestCase):
         self.assertEqual(calls, [(32, False), (32, False), (1, True), (1, True),
                                  (32, False), (32, True), (1, True)])
         self.assertEqual([turn["token_ids"] for turn in transcript], [[7], [7]])
+
+    def test_incremental_turn_commits_the_emitted_token_and_resets_bos(self):
+        encoded = []
+        traced = []
+
+        class Tokenizer:
+            bos_token_id = 128000
+
+            def encode(self, text, **kwargs):
+                encoded.append((text, kwargs))
+                return [17, 19]
+
+            def decode(self, tokens, **kwargs):
+                return str(tokens)
+
+        candidates = iter([707, 99, 99, 707, 99])
+        windows = []
+
+        def append(tokens, *, emit_logits):
+            windows.append(tokens)
+            self.assertTrue(emit_logits)
+            return next(candidates)
+
+        dialogue = Dialogue(Tokenizer(), append, eos=99,
+                            trace_input=lambda text, tokens, prefix: traced.append((text, tokens, prefix)))
+        first = dialogue.turn(" prompt! ", 1)
+        second = dialogue.turn("next", 2)
+        self.assertEqual(first["token_ids"], [707])
+        self.assertEqual(first["input_token_ids"], [128000, 17, 19])
+        self.assertEqual(second["input_token_ids"], [17, 19])
+        self.assertEqual(second["token_ids"], [])
+        self.assertEqual((second["cache_before"], second["cache_after"]), (4, 6))
+        reset = []
+        dialogue.reset(lambda: reset.append(True))
+        self.assertEqual(dialogue.turn(" prompt! ", 1), first)
+        self.assertEqual(reset, [True])
+        self.assertEqual(encoded, [(text, {"add_special_tokens": False})
+                                   for text in (" prompt! ", "next", " prompt! ")])
+        self.assertEqual(traced, [(" prompt! ", [128000, 17, 19], 0),
+                                  ("next", [17, 19], 4), (" prompt! ", [128000, 17, 19], 0)])
+        self.assertEqual(windows, [[128000, 17, 19], [707], [17, 19], [128000, 17, 19], [707]])
 
     def test_streamed_projection_reads_each_weight_once(self):
         generator = np.random.default_rng(109)

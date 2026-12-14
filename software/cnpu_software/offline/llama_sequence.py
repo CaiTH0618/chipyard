@@ -104,35 +104,68 @@ def scripted_dialogue(source, physical, limits, build, tokenizer, turns):
     return drive_dialogue(tokenizer, turns, append, eos=config["eos_token_id"])
 
 
+class DialogueInputError(ValueError):
+    """A turn was rejected before appending any tokens."""
+
+
+def replay_prompt(user):
+    return f"User: {user}\nAssistant:"
+
+
+class Dialogue:
+    """Incremental greedy turns shared by scripted and interactive frontends."""
+
+    def __init__(self, tokenizer, append, *, eos, format_prompt=None, trace_input=None):
+        self.tokenizer = tokenizer
+        self.append = append
+        self.eos = eos
+        self.format_prompt = format_prompt
+        self.trace_input = trace_input
+        self.committed = 0
+
+    def turn(self, user, count):
+        if (not isinstance(user, str) or not user or type(count) is not int or count <= 0
+                or (self.format_prompt is not None and not user.strip())):
+            raise DialogueInputError("each turn needs user text and a positive token limit")
+        prompt = self.format_prompt(user) if self.format_prompt is not None else user
+        tokens = self.tokenizer.encode(prompt, add_special_tokens=False)
+        if not self.committed:
+            tokens.insert(0, self.tokenizer.bos_token_id)
+        before = self.committed
+        if not tokens or self.committed + len(tokens) + count > llama.CACHE_TOKENS:
+            raise DialogueInputError("dialogue exceeds the KV context limit or contains an empty token input")
+        if self.trace_input is not None:
+            self.trace_input(prompt, tokens, before)
+        for start in range(0, len(tokens), llama.TOKENS):
+            part = tokens[start:start + llama.TOKENS]
+            candidate = self.append(part, emit_logits=start + len(part) == len(tokens))
+            self.committed += len(part)
+        response = []
+        for _ in range(count):
+            if type(candidate) is not int or not 0 <= candidate < llama.VOCAB:
+                raise ValueError("invalid generated token")
+            if candidate == self.eos:
+                break
+            response.append(candidate)
+            candidate = self.append([candidate], emit_logits=True)
+            self.committed += 1
+        turn = {"user": user, "assistant": self.tokenizer.decode(response, skip_special_tokens=True),
+                "token_ids": response, "cache_before": before, "cache_after": self.committed}
+        if self.format_prompt is None:
+            turn["input_token_ids"] = tokens
+        return turn
+
+    def reset(self, reset_cache):
+        reset_cache()
+        self.committed = 0
+
+
 def drive_dialogue(tokenizer, turns, append, *, eos):
     """Submit each turn and commit each emitted non-EOS token."""
     if not isinstance(turns, list) or len(turns) < 2:
         raise ValueError("the scenario must contain at least two turns")
-    transcript, committed = [], 0
-    for entry in turns:
-        user, count = entry["user"], entry["max_new_tokens"]
-        if not isinstance(user, str) or not user.strip() or type(count) is not int or count <= 0:
-            raise ValueError("each turn needs user text and a positive token limit")
-        tokens = tokenizer.encode(f"User: {user}\nAssistant:", add_special_tokens=False)
-        if not committed:
-            tokens.insert(0, tokenizer.bos_token_id)
-        before = committed
-        if not tokens or committed + len(tokens) + count > llama.CACHE_TOKENS:
-            raise ValueError("dialogue exceeds the KV context limit or contains an empty token input")
-        for start in range(0, len(tokens), llama.TOKENS):
-            part = tokens[start:start + llama.TOKENS]
-            candidate = append(part, emit_logits=start + len(part) == len(tokens))
-            committed += len(part)
-        response = []
-        for _ in range(count):
-            if candidate == eos:
-                break
-            response.append(candidate)
-            candidate = append([candidate], emit_logits=True)
-            committed += 1
-        transcript.append({"user": user, "assistant": tokenizer.decode(response, skip_special_tokens=True),
-                           "token_ids": response, "cache_before": before, "cache_after": committed})
-    return transcript
+    dialogue = Dialogue(tokenizer, append, eos=eos, format_prompt=replay_prompt)
+    return [dialogue.turn(entry["user"], entry["max_new_tokens"]) for entry in turns]
 
 
 def main():

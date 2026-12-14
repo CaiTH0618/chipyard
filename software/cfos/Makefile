@@ -16,7 +16,7 @@ LINK = $(CFOS_LDFLAGS) -Wl,-L,$(BUILD)
 
 .PHONY: all examples app check clean FORCE
 all: $(BUILD)/cfos.elf
-examples: $(addprefix $(BUILD)/,cpu-a.elf cpu-b.elf trap.elf)
+examples: $(addprefix $(BUILD)/,cpu-a.elf cpu-b.elf trap.elf console.elf)
 
 # Keep one profile per build directory. Regenerate only when its contents change.
 $(BUILD)/platform.h $(BUILD)/platform.ld &: platform_layout.py $(PROFILE) FORCE
@@ -33,13 +33,17 @@ $(BUILD)/trap.elf: examples/trap.c
 $(BUILD)/cpu-a.elf $(BUILD)/cpu-b.elf $(BUILD)/trap.elf: sdk/entry.S sdk/linker.ld include/cfos.h $(PLATFORM) sdk/flags.mk Makefile
 	$(CC) $(CPPFLAGS) $(CFOS_CFLAGS) $(APP_FLAGS) $(LINK) -T sdk/linker.ld sdk/entry.S $(filter %.c,$^) -o $@
 
+$(BUILD)/console.elf: examples/console.c sdk/syscall.S sdk/entry.S sdk/linker.ld include/cfos.h $(PLATFORM) sdk/flags.mk Makefile
+	$(CC) $(CPPFLAGS) $(CFOS_CFLAGS) $(LINK) -T sdk/linker.ld \
+		sdk/entry.S sdk/syscall.S examples/console.c -o $@
+
 app: $(PLATFORM)
 	@test -n "$(strip $(APP_SRCS))" || { echo "Set APP_SRCS to the experiment sources" >&2; exit 1; }
 	$(CC) $(CPPFLAGS) $(CFOS_CFLAGS) $(APP_FLAGS) $(LINK) -T sdk/linker.ld \
-		sdk/entry.S $(APP_SRCS) $(APP_LIBS) -o $(APP_ELF)
+		sdk/entry.S sdk/syscall.S $(APP_SRCS) $(APP_LIBS) -o $(APP_ELF)
 
 check: all examples
 	CFOS_TEST_BUILD="$(abspath $(BUILD))" CFOS_TEST_PROFILE="$(abspath $(PROFILE))" $(PYTHON) -m unittest discover -s tests -v
 
 clean:
-	rm -f -- $(addprefix $(BUILD)/,cfos.elf cpu-a.elf cpu-b.elf trap.elf platform.h platform.ld)
+	rm -f -- $(addprefix $(BUILD)/,cfos.elf cpu-a.elf cpu-b.elf trap.elf console.elf platform.h platform.ld)
