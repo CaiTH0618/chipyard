@@ -48,6 +48,7 @@ help:
 	    'make compile     Compile MODEL (default: pointnet)' \
 	    'make check-model Audit MODEL and interpret SAMPLES (default: 0)' \
 	    'make online-app Build the CFOS context experiment' \
+	    'make serve-app  Build the resident CNPU service' \
 	    'make llama-compile Compile the full Llama prefill across the SRAM resource matrix' \
 	    'make llama-validator Compile and check a real-weight single-layer Llama' \
 	    'make llama-dialogue Run the configured dialogue in the single-layer Validator' \
@@ -99,7 +100,7 @@ online-pack: target
 online-app: online-pack
 	$(MAKE) -C "$(CFOS)" app BUILD="$(ONLINE)/sdk" APP_ELF="$(ONLINE)/app.elf" \
 	    APP_LIBS="-Wl,--undefined=cnpu_plan" \
-	    APP_SRCS="$(ONLINE_ROCKET)/experiment.c $(ONLINE_ROCKET)/runtime.c $(ONLINE)/assets.S firmware/string.c $(addprefix $(FDT)/,fdt.c fdt_ro.c fdt_addresses.c)" \
+	    APP_SRCS="$(ONLINE_ROCKET)/experiment.c $(ONLINE_ROCKET)/experiment_main.c $(ONLINE_ROCKET)/runtime.c $(ONLINE)/assets.S firmware/string.c $(addprefix $(FDT)/,fdt.c fdt_ro.c fdt_addresses.c)" \
 	    APP_FLAGS="-I$(ONLINE) -I$(CHIPYARD_ROOT)/generators/cnpu/software/include -Ifirmware -isystem $(FDT) -Wno-sign-compare"
 
 static-apps: target
@@ -173,3 +174,16 @@ llama-chat-app: target
 	$(MAKE) -C "$(CFOS)" app BUILD="$(LLAMA_CHAT_BUILD)/sdk" APP_ELF="$(LLAMA_CHAT_BUILD)/app.elf" \
 	    APP_SRCS="$(ONLINE_ROCKET)/llama_chat.c $(ONLINE_ROCKET)/llama_session.c $(ONLINE_ROCKET)/llama_bind.c $(ONLINE_ROCKET)/runtime.c $(LLAMA_CHAT_BUILD)/assets.S firmware/string.c" \
 	    APP_FLAGS="-I$(LLAMA_CHAT_BUILD) -I$(CHIPYARD_ROOT)/generators/cnpu/software/include -Ifirmware"
+
+SERVE_LLAMA ?= 1
+.PHONY: serve-app serve-elf
+serve-app: target
+	$(PYTHON) -B -m online.host.serve pack --build "$(BUILD_DIR)/serve" --models "$(ONLINE_MODELS)" \
+	    --target "$(TARGET_JSON)" --data "$(CNPU_DATA_ROOT)" $(SRAM_ARGS) $(if $(filter 0,$(SERVE_LLAMA)),--vision-only)
+	$(MAKE) serve-elf
+
+serve-elf:
+	$(MAKE) -C "$(CFOS)" app BUILD="$(BUILD_DIR)/serve/sdk" APP_ELF="$(BUILD_DIR)/serve/online/app.elf" \
+	    APP_LIBS="-Wl,--undefined=cnpu_plan" \
+	    APP_SRCS="$(ONLINE_ROCKET)/serve.c $(ONLINE_ROCKET)/serve_llama.c $(ONLINE_ROCKET)/llama_bind.c $(ONLINE_ROCKET)/membw.c $(ONLINE_ROCKET)/experiment.c $(ONLINE_ROCKET)/runtime.c $(BUILD_DIR)/serve/online/assets.S firmware/string.c $(addprefix $(FDT)/,fdt.c fdt_ro.c fdt_addresses.c)" \
+	    APP_FLAGS="-DCNPU_SERVE -DLEASE_BYTES=1048576 -DVOCAB=128256 -I$(BUILD_DIR)/serve/online -I$(CHIPYARD_ROOT)/generators/cnpu/software/include -Ifirmware -isystem $(FDT) -Wno-sign-compare"

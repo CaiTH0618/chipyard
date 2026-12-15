@@ -39,3 +39,21 @@ int llama_bind(const struct llama_assets *assets, const struct llama_segment *se
         return 2;
     return 0;
 }
+
+uint32_t llama_greedy(const uint16_t *logits)
+{
+    uint32_t best_id = NONE;
+    int best = -32768;
+    for (uint32_t id = 0; id < VOCAB; ++id) {
+        uint16_t value = logits[id];
+        int magnitude = value & 0x7fff;
+        if (magnitude >= 0x7c00)
+            return NONE;
+        int key = value & 0x8000 ? -magnitude : magnitude;
+        if (key > best) {
+            best_id = id;
+            best = key;
+        }
+    }
+    return best_id;
+}

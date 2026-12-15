@@ -86,6 +86,15 @@ class WindowPackets:
         self.windows = ResidentWindows(source, target, limits, run_build)
         if (self.windows.bytes, self.windows.sha256) != (manifest["weight_bytes"], manifest["weight_sha256"]):
             raise ValueError("canonical weight layout differs from ELF")
+        self.load_embedding(source)
+
+    @classmethod
+    def from_windows(cls, windows):
+        packets = cls.__new__(cls)
+        packets.windows = windows
+        return packets
+
+    def load_embedding(self, source):
         embedding = self.windows.manifest["input_preprocessing"]["embedding_weight"]
         self.embedding = np.memmap(source / embedding["file"], "<f2", "r", shape=tuple(embedding["shape"]))
         if hashlib.sha256(self.embedding).hexdigest() != embedding["sha256"]:

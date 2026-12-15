@@ -47,3 +47,26 @@ def write_header(path):
             lines.append(f"    {c_type} {field}{suffix};")
         lines.extend(("};", f'_Static_assert(sizeof(struct {name}) == {WIRE[name].size}, "{name} wire layout");'))
     path.write_text("\n".join((*lines, "#endif", "")))
+
+SERVE_MAGIC = 0x35565253
+SERVE_READY, SERVE_INFER, SERVE_TEST, SERVE_STOP, SERVE_SET_BW, SERVE_LLAMA, SERVE_REWIND, SERVE_PAIR = range(8)
+SERVE_INHERIT = (1 << 32) - 1
+SERVE_CAPS = struct.Struct("<4I")
+SERVE_BW_STATE = struct.Struct("<3I")
+SERVE_PROFILE = struct.Struct("<I")
+SERVE_BW_REPORT = struct.Struct("<4I5Q")
+SERVE_MESSAGE = struct.Struct("<5I")
+SERVE_PAIR_STATS = struct.Struct("<4Q")
+
+
+def write_serve_header(path, input_sizes):
+    fields = {
+        "SERVE_MAGIC": SERVE_MAGIC, "SERVE_INFER": SERVE_INFER,
+        "SERVE_TEST": SERVE_TEST, "SERVE_STOP": SERVE_STOP,
+        "SERVE_LLAMA": SERVE_LLAMA, "SERVE_REWIND": SERVE_REWIND, "SERVE_PAIR": SERVE_PAIR,
+        "SERVE_SET_BW": SERVE_SET_BW, "SERVE_INHERIT": f"{SERVE_INHERIT}u",
+        "SERVE_INPUT_SIZES": "{" + ", ".join(map(str, input_sizes)) + "}",
+    }
+    path.write_text("".join(f"#define {key} {value}\n" for key, value in fields.items())
+                    + "struct serve_message { uint32_t magic, op, id, value, bytes; };\n"
+                    + f'_Static_assert(sizeof(struct serve_message) == {SERVE_MESSAGE.size}, "serve protocol");\n')

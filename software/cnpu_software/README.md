@@ -370,3 +370,107 @@ make -C tests/vcu128_cnpu_mxu_run llama-cache \
 
 传入 Validator 的对话输出后，Verilator 在其对应位置追加生成 token，
 并逐一检查预填充与单 token 解码需要的注意力结果。
+
+## CNPU 常驻服务
+
+在 Chipyard 环境中构建 `make -C software/cnpu_software serve-app`。该入口使用已有的
+PointNet 和 MobileNetV2 模型包，产物位于 `build/cnpu_software/serve/online/`。
+Host Python 需要 NumPy 和 CFOS 的 `pyelftools`，板端需要支持 console 的 CFOS。
+从 `software/cnpu_software` 启动服务，其他终端使用同一目录或传入同一个绝对
+`--socket` 路径。
+
+```sh
+python3 -B -m online.host.serve start --build ../../build/cnpu_software/serve \
+  --data "$HOME/proj/SimpleNNs/for_npu"
+python3 -B -m online.host.serve infer pointnet 0
+python3 -B -m online.host.serve infer mobilenet_v2 0
+python3 -B -m online.host.serve status
+python3 -B -m online.host.serve test
+python3 -B -m online.host.serve wait 3
+python3 -B -m online.host.serve stop
+```
+
+用 `test` 返回的 ID 替换 `wait` 示例中的数字。首版 CLI 由同一个受信任的 Unix
+用户操作。输入以样本 ID 指定，默认在线按 FIFO 串行执行。固定测试包含一组
+`2:2`、各 512 KiB SharedSPM 的双模型场景，以及两个配额匹配的独跑场景。
+测试前受理的推理先完成，测试期间的状态查询来自 Host，测试后的推理随后执行。
+`stop` 等待已受理任务结束，再让同一 CFOS 会话回到就绪状态。
+
+### 在线 HBM 带宽
+
+管理 CLI 可用 `config set --hbm-rate 2560` 设置在线上限，用 `config set --hbm-rate off`
+关闭限速。单位为 B/kcycle，即每千个内存总线周期的字节数。既有请求全部完成、
+Rocket 写入并读回确认后，命令才返回生效版本。等待期间 `status` 显示原配置及待生效的变更。
+
+`test --hbm-rate off` 可以仅为本次独占测试关闭限速；省略该参数时测试沿用
+开始时的在线上限。测试结束后先恢复在线上限，再放行后续请求。报告中的 `hbm`
+统计覆盖整份实验计划，包含热身和排空；旧场景的稳态统计口径照常使用。
+每个测试的实际限速值见报告的 `hbm.rate`，恢复值见 `hbm.restored_rate`。
+CFOS 退出日志里的 `cap` 字段显示启动 ELF 时传给 CFOS 的配置。
+
+### 在线 SRAM 档位
+
+`serve-app` 在同一个 ELF 中预装 `default`（每核 128 KiB，SharedSPM 池 1 MiB）、
+`shared-512k`（每核 128 KiB，池 512 KiB）和 `private-256k`（每核 256 KiB，
+池 1 MiB）。`status` 列出已装载的档位。构建时从模型导出数据编译 256 KiB 变体，
+并复用默认模型包中的 SharedSPM 变体。
+
+```sh
+python3 -B -m online.host.serve config set --sram-profile shared-512k --hbm-rate 2560
+python3 -B -m online.host.serve test --sram-profile private-256k --hbm-rate off
+```
+
+组合设置在前序完整请求结束后一次生效。只指定一个字段时沿用另一个字段。
+测试结果的 `sram` 记录测试档位、软件限额和恢复档位；各场景仍记录实际租约。
+测试结束后恢复在线 SRAM 和带宽配置，再放行后续请求。
+
+### 混合对话服务与调度
+
+`serve-app` 同时装载视觉模型和 Llama 3.2 1B。Host 的 Python 环境需提供
+`transformers`，启动时用 `--checkpoint` 指定与导出一致的 tokenizer。
+服务预装 64 token 上下文内的单 token 窗口程序，以及用于首段的 32 token 窗口。
+运行时 Host 发送输入嵌入，Rocket 从预装程序中选择窗口。
+
+```sh
+python3 -B -m online.host.serve chat --session 0 --max-tokens 4 'The capital of France is'
+python3 -B -m online.host.serve reset 0
+python3 -B -m online.host.serve config set --policy sjf
+```
+
+两个会话槽编号为 0 和 1，分别保留自己的 KV 状态。上下文预算包含历史、输入和
+本轮生成上限。Llama 在线执行使用 `default` SRAM 档位，独占视觉测试仍可临时使用其他
+已装载档位。SJF 在同一批次中选择预计耗时最短的请求，测试、配置变更和同一会话顺序
+仍是派发约束。返回结果带有排队耗时和服务耗时，Llama 另报告首 token 生成耗时。
+
+仅部署视觉模型时，可以用 `make serve-app SERVE_LLAMA=0` 构建。该构建保留三个
+在线 SRAM 档位，也可以切换 FIFO/SJF。
+
+
+### 在线视觉双路
+
+`config set --vision-execution dual` 启用在线视觉双路，`serial` 恢复默认的串行执行。
+管理窗口可在同一条命令里设置 FIFO/SJF、SRAM 档位和 HBM 带宽。前序请求完成后，
+整组设置一起生效。输入样本的用法和测试命令照常。
+
+```sh
+python3 -B -m online.host.serve config set --policy sjf --vision-execution dual
+python3 -B -m online.host.serve status
+```
+
+派发时，如果按当前策略排在最前的两个请求分别属于 PointNet 和 MobileNetV2，
+Host 将它们一起交给两个 CNPU 上下文。每路用两核和当前 SharedSPM 池的一半。
+其他情况使用单个四核上下文，Llama 一次执行一整轮。Host 在开始派发时检查现有
+队列，单个请求可以立即执行。两路各完成一次后一起回传，较早完成的一路会等另一
+路收尾。独占测试继续使用自己的固定实验计划，设备在两路都排空且释放租约后才
+进入测试或应用排队中的新设置。
+
+`status` 显示当前执行模式、待生效的配置和在途请求 ID。配对结果通过
+`result.pair.id` 关联；`result.pair.cycles` 记录从板端执行开始到释放租约的
+Rocket 周期数，`result.device_done_cycles` 记录本路最终段完成时的相对周期。
+`result.pair.overlap_observed` 表示 Rocket 观察到两个 CNPU 上下文同时处于运行状态。
+Host 的 `service_seconds` 包含输入准备、板端执行和结果传输。
+
+VCU128 实板验收中，视觉版在三个 SRAM 档位都观测到两路同时运行，并与同租约独跑
+得到逐字节相同的 logits。混合版在默认档通过 SJF 双路派发和独占测试分界；同一
+Llama 会话跨测试续接时，KV 长度从 7 继续推进到 14，两轮生成 token 与参考一致。
+两次验收结束后，板卡回到同一个 CFOS 会话的 `READY`。

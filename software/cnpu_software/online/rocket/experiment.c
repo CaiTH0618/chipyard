@@ -7,6 +7,30 @@
 
 enum error { BAD_INPUT = 1, BAD_HARDWARE, BAD_PLAN, PATCH_FAILED, CONTEXT_REJECTED, CONTEXT_FAULT, CONTEXT_TIMEOUT };
 
+#ifdef CNPU_SERVE
+#include "serve_profiles.h"
+static unsigned selected_profile;
+static struct patch_state profile_states[PROFILE_COUNT][BINDING_COUNT];
+#define current_assets (profiles[selected_profile])
+#define weights current_assets.weights
+#define programs current_assets.programs
+#define relocations current_assets.relocations
+#define patch_groups current_assets.patch_groups
+#define bindings current_assets.bindings
+#define models current_assets.models
+#define segments current_assets.segments
+#define configurations current_assets.configurations
+#define scenarios current_assets.scenarios
+#define states profile_states[selected_profile]
+#define asset_binding_count current_assets.binding_count
+#define asset_config_count current_assets.config_count
+#define asset_segment_count current_assets.segment_count
+#define asset_scenario_count current_assets.scenario_count
+#define asset_relocation_bytes current_assets.relocation_bytes
+#define asset_output_bytes current_assets.output_bytes
+#define asset_private_bytes current_assets.private_bytes
+#define asset_shared_bytes current_assets.shared_bytes
+#else
 extern const uint8_t weights[], relocations[];
 extern uint8_t programs[];
 extern const struct patch_group patch_groups[];
@@ -14,13 +38,22 @@ extern const struct binding bindings[];
 extern const struct model models[];
 extern const struct segment segments[];
 extern const struct configuration configurations[];
-_Alignas(64) static uint8_t current_logits[2][LOGITS_STRIDE];
 extern const struct scenario scenarios[];
+static struct patch_state states[BINDING_COUNT];
+#define asset_binding_count BINDING_COUNT
+#define asset_config_count CONFIG_COUNT
+#define asset_segment_count SEGMENT_COUNT
+#define asset_scenario_count SCENARIO_COUNT
+#define asset_relocation_bytes RELOCATION_BYTES
+#define asset_output_bytes OUTPUT_BYTES
+#define asset_private_bytes PRIVATE_SPM_BYTES
+#define asset_shared_bytes SHARED_POOL_BYTES
+#endif
+_Alignas(64) static uint8_t current_logits[2][LOGITS_STRIDE];
 
 _Alignas(64) static uint8_t work[WORK_BYTES];
 static uint32_t context_base, context_stride;
 static uint32_t next_token;
-static struct patch_state states[BINDING_COUNT];
 static uintptr_t mmio;
 static uint64_t shared_base;
 static const uint64_t segment_timeout = UINT64_C(2000000000);
@@ -103,22 +136,30 @@ static int matches_hardware(uintptr_t base)
         && read_reg(CNPU_CONTRACT_HI_OFFSET) == (uint32_t)(TARGET_CONTRACT_TAG >> 32);
 }
 
-static int commit(unsigned i, const struct stream *stream)
+static int lease(unsigned i, unsigned mask, unsigned offset, unsigned size,
+                 unsigned event_base, unsigned events)
 {
     uintptr_t ctx = context(i);
-    const struct configuration *config = stream ? &configurations[stream->config] : NULL;
-    if (stream && (stream->lease_offset > SHARED_POOL_BYTES
-                   || config->lease_bytes > SHARED_POOL_BYTES - stream->lease_offset))
-        return 0;
-    write_reg(ctx + CNPU_CTX_LEASE_MASK(0), stream ? stream->mask : 0);
-    write_reg(ctx + CNPU_CTX_SPM_OFFSET, stream ? stream->lease_offset : 0);
-    write_reg(ctx + CNPU_CTX_SPM_BYTES, config ? config->lease_bytes : 0);
-    write_reg(ctx + CNPU_CTX_EVENT_BASE, stream ? stream->event_base : 0);
-    write_reg(ctx + CNPU_CTX_EVENT_COUNT, config ? config->event_count : 0);
+    write_reg(ctx + CNPU_CTX_LEASE_MASK(0), mask);
+    write_reg(ctx + CNPU_CTX_SPM_OFFSET, offset);
+    write_reg(ctx + CNPU_CTX_SPM_BYTES, size);
+    write_reg(ctx + CNPU_CTX_EVENT_BASE, event_base);
+    write_reg(ctx + CNPU_CTX_EVENT_COUNT, events);
     fence();
     write_reg(ctx + CNPU_CTX_COMMAND, CNPU_CTX_COMMIT_LEASE);
     fence();
     return !read_reg(ctx + CNPU_CTX_RESULT);
+}
+
+static int commit(unsigned i, const struct stream *stream)
+{
+    const struct configuration *config = stream ? &configurations[stream->config] : NULL;
+    if (stream && (stream->lease_offset > asset_shared_bytes
+                   || config->lease_bytes > asset_shared_bytes - stream->lease_offset))
+        return 0;
+    return lease(i, stream ? stream->mask : 0, stream ? stream->lease_offset : 0,
+                 config ? config->lease_bytes : 0, stream ? stream->event_base : 0,
+                 config ? config->event_count : 0);
 }
 
 struct flight {
@@ -189,7 +230,7 @@ static int valid_phase(const struct stream streams[2])
                 return 0;
             continue;
         }
-        if (stream->config >= CONFIG_COUNT || !stream->mask || stream->mask >= 16
+        if (stream->config >= asset_config_count || !stream->mask || stream->mask >= 16
                 || (stream->mask & used))
             return 0;
         used |= stream->mask;
@@ -198,9 +239,9 @@ static int valid_phase(const struct stream streams[2])
         for (unsigned mask = stream->mask; mask; mask &= mask - 1)
             ++cores;
         if (config->model != i || cores != config->core_count || !config->count
-                || config->start > SEGMENT_COUNT || config->count > SEGMENT_COUNT - config->start
-                || stream->lease_offset > SHARED_POOL_BYTES || (stream->lease_offset & 31)
-                || config->lease_bytes > SHARED_POOL_BYTES - stream->lease_offset
+                || config->start > asset_segment_count || config->count > asset_segment_count - config->start
+                || stream->lease_offset > asset_shared_bytes || (stream->lease_offset & 31)
+                || config->lease_bytes > asset_shared_bytes - stream->lease_offset
                 || stream->event_base > GLOBAL_EVENTS || config->event_count > GLOBAL_EVENTS - stream->event_base)
             return 0;
         lease[i] = config->lease_bytes;
@@ -213,16 +254,16 @@ static int valid_phase(const struct stream streams[2])
 static int update(unsigned id, unsigned model, const uint64_t values[SYMBOLS], unsigned phases,
                   const struct configuration *config, struct image *image)
 {
-    if (id >= BINDING_COUNT || bindings[id].model != model)
+    if (id >= asset_binding_count || bindings[id].model != model)
         return -1;
     const struct binding *b = &bindings[id];
-    if (b->private_end > PRIVATE_SPM_BYTES)
+    if (b->private_end > asset_private_bytes)
         return -1;
     if (config && (b->shared_end > config->lease_bytes || b->event_need > config->event_count))
         return -1;
     *image = (struct image){programs + b->offset, b->bytes};
     return patch_image(*image, patch_groups + b->group, b->groups, relocations,
-                       RELOCATION_BYTES, &states[id], values, phases);
+                       asset_relocation_bytes, &states[id], values, phases);
 }
 
 static int prepare(unsigned i, const struct stream *stream, const struct cursor *cursor,
@@ -279,7 +320,7 @@ static void accumulate(struct window_report *out, const struct segment_timing *t
 }
 
 static int run_scenario(struct report *report, struct scenario_report *out, const struct scenario *scenario,
-                        const struct cfos_args *args)
+                        const struct cfos_args *args, struct pair_stats *pair)
 {
     const struct stream *streams = scenario->phase[0];
     if (!valid_phase(streams) || !scenario->min_iters || scenario->switch_after >= scenario->min_iters)
@@ -293,7 +334,7 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
             continue;
         }
         uint32_t offset = scenario->output[i];
-        if (offset > OUTPUT_BYTES || models[i].logits_bytes > OUTPUT_BYTES - offset
+        if (offset > asset_output_bytes || models[i].logits_bytes > asset_output_bytes - offset
                 || models[i].logits_bytes > models[i].output_bytes || models[i].output_bytes > LOGITS_STRIDE)
             return BAD_PLAN;
         if (scenario->switch_after && (scenario->phase[1][i].config == NONE
@@ -319,6 +360,12 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
             out->phase[0].window_cycles = phase_start - window_start;
             request_switch = 0;
         }
+        // Bracket the second status read with the first context still running.
+        if (pair && !pair->overlap_observed && jobs[0].active && jobs[1].active
+                && read_reg(context(0) + CNPU_CTX_STATUS) == CNPU_JOB_BUSY
+                && read_reg(context(1) + CNPU_CTX_STATUS) == CNPU_JOB_BUSY
+                && read_reg(context(0) + CNPU_CTX_STATUS) == CNPU_JOB_BUSY)
+            pair->overlap_observed = 1;
         uint32_t terminal = read_reg(CNPU_CTX_TERMINAL_MASK_OFFSET);
         for (unsigned i = 0; i < 2; ++i) {
             struct flight *job = &jobs[i];
@@ -414,6 +461,11 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
                 for (unsigned i = 0; i < 2; ++i)
                     if (streams[i].config != NONE && !commit(i, NULL))
                         return CFOS_EXIT_DIRTY;
+                if (pair) {
+                    pair->elapsed_cycles = cycle() - window_start;
+                    for (unsigned i = 0; i < 2; ++i)
+                        pair->done_cycles[i] = out->window.stream[i].first_done_cycle;
+                }
                 report->failed_phase = error ? (unsigned)(timed ? switching + 1 : 0) : 0;
                 return error;
             }
@@ -422,7 +474,7 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
 
         unsigned blocked = 0;
         for (unsigned i = 0; i < 2 && !error; ++i) {
-            if (jobs[i].active || streams[i].config == NONE)
+            if (jobs[i].active || streams[i].config == NONE || (pair && out->window.stream[i].completed_iters))
                 continue;
             struct flight job = {.timed = timed, .phase = switching};
             const struct stream *next = &scenario->phase[switching][i];
@@ -455,16 +507,30 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
     }
 }
 
-int cfos_entry(const struct cfos_args *args)
+#ifndef CNPU_SERVE
+static
+#endif
+int experiment_prepare(struct report *report)
 {
-    if (args->rank || args->active_harts != 1 || !args->input || !args->output
-            || args->input_size != INPUT_BYTES || args->output_size != OUTPUT_BYTES
-            || ((uintptr_t)args->input | (uintptr_t)args->output) & 31)
-        return BAD_INPUT;
+    uint64_t start = cycle();
+    for (unsigned id = 0; id < asset_binding_count; ++id) {
+        unsigned model = bindings[id].model;
+        const uint64_t values[SYMBOLS] = {
+            [WEIGHTS] = (uintptr_t)weights + models[model].weight,
+            [WORK] = (uintptr_t)work + models[model].work,
+        };
+        struct image image;
+        int patched = update(id, model, values, LOAD, NULL, &image);
+        if (patched < 0)
+            return report->error = PATCH_FAILED;
+        report->load_writes += patched;
+    }
+    report->load_cycles = cycle() - start;
+    return 0;
+}
 
-    struct report *report = args->output;
-    *report = (struct report){.magic = REPORT_MAGIC, .run_id = args->run_id, .failed_case = NONE};
-    struct scenario_report *cases = (void *)(report + 1);
+int experiment_init(const struct cfos_args *args, struct report *report)
+{
     mmio = locate(args->dtb);
     if (!matches_hardware(mmio))
         return report->error = BAD_HARDWARE;
@@ -481,23 +547,17 @@ int cfos_entry(const struct cfos_args *args)
     if (shared_base != SHARED_BASE)
         return report->error = BAD_HARDWARE;
 
+    return experiment_prepare(report);
+}
+
+int experiment_run(const struct cfos_args *args)
+{
+    struct report *report = args->output;
+    struct scenario_report *cases = (void *)(report + 1);
     uint64_t start = cycle();
-    for (unsigned id = 0; id < BINDING_COUNT; ++id) {
-        unsigned model = bindings[id].model;
-        const uint64_t values[SYMBOLS] = {
-            [WEIGHTS] = (uintptr_t)weights + models[model].weight,
-            [WORK] = (uintptr_t)work + models[model].work,
-        };
-        struct image image;
-        int patched = update(id, model, values, LOAD, NULL, &image);
-        if (patched < 0)
-            return report->error = PATCH_FAILED;
-        report->load_writes += patched;
-    }
-    report->load_cycles = cycle() - start;
-    for (unsigned i = 0; i < SCENARIO_COUNT; ++i) {
+    for (unsigned i = 0; i < asset_scenario_count; ++i) {
         cases[i] = (struct scenario_report){0};
-        int error = run_scenario(report, &cases[i], &scenarios[i], args);
+        int error = run_scenario(report, &cases[i], &scenarios[i], args, NULL);
         if (error) {
             report->failed_case = i;
             if (!report->error)
@@ -510,3 +570,72 @@ int cfos_entry(const struct cfos_args *args)
     report->total_cycles = cycle() - start;
     return 0;
 }
+
+#ifdef CNPU_SERVE
+int experiment_select(unsigned profile)
+{
+    if (profile >= PROFILE_COUNT)
+        return BAD_PLAN;
+    for (unsigned i = 0; i < 2; ++i)
+        if (read_reg(context(i) + CNPU_CTX_STATUS) != CNPU_JOB_IDLE)
+            return CFOS_EXIT_DIRTY;
+    selected_profile = profile;
+    return 0;
+}
+
+int experiment_infer(const struct cfos_args *args, unsigned model)
+{
+    if (model >= MODEL_COUNT)
+        return BAD_INPUT;
+    struct scenario scenario = {
+        .phase = {{{.config = NONE}, {.config = NONE}}},
+        .min_iters = 1,
+    };
+    scenario.phase[0][model] = (struct stream){.config = current_assets.configs[model], .mask = 15};
+    struct report report = {0};
+    struct scenario_report timing = {0};
+    return run_scenario(&report, &timing, &scenario, args, NULL);
+}
+
+int experiment_pair(const struct cfos_args *args, struct pair_stats *stats)
+{
+    if (current_assets.pair_case >= asset_scenario_count)
+        return BAD_PLAN;
+    struct scenario scenario = scenarios[current_assets.pair_case];
+    scenario.warmup_iters = scenario.switch_after = 0;
+    scenario.min_iters = 1;
+    struct report report = {0};
+    struct scenario_report timing = {0};
+    return run_scenario(&report, &timing, &scenario, args, stats);
+}
+#endif
+
+#ifdef CNPU_SERVE
+int experiment_llama_segment(const struct image core[4], unsigned events)
+{
+    if (!lease(0, 15, 0, 1u << 20, 0, events))
+        return CONTEXT_REJECTED;
+    struct flight job = {.timing.mask = 15};
+    struct report report = {0};
+    int error = launch(0, &job, core, (struct image){0});
+    if (!error) {
+        while (!(read_reg(CNPU_CTX_TERMINAL_MASK_OFFSET) & 1)) {
+            uint64_t elapsed = cycle() - job.submitted;
+            if (job.aborting && elapsed > cleanup_timeout)
+                return CFOS_EXIT_DIRTY;
+            if (!job.aborting && elapsed > segment_timeout) {
+                write_reg(context(0) + CNPU_CTX_COMMAND, CNPU_CTX_ABORT);
+                fence();
+                job.aborting = 1;
+                job.submitted = cycle();
+            }
+        }
+        error = finish(0, &job, &report, cycle());
+        if (!error && job.aborting)
+            error = CONTEXT_TIMEOUT;
+    }
+    if (error == CFOS_EXIT_DIRTY || !lease(0, 0, 0, 0, 0, 0))
+        return CFOS_EXIT_DIRTY;
+    return error;
+}
+#endif

@@ -170,7 +170,7 @@ def dynamic_limits(image, binder, beat, *, shared=False, weight_spans=None, hbm_
 
 
 def pack_assets(build, model_root, data_root, samples, target, case_names=None, warmup_iters=1, min_iters=10, limits=None,
-                core_ratio=None, repeat=0, *, pair=DEFAULT_PAIR, solo=None):
+                core_ratio=None, repeat=0, *, pair=DEFAULT_PAIR, solo=None, serve=False):
     names = (solo,) if solo is not None else resolve_pair(pair)
     slots = names if solo is None else (*names, None)
     if solo is not None and (solo not in MODELS or core_ratio is not None or repeat):
@@ -182,8 +182,17 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
     directory.mkdir(parents=True, exist_ok=True)
     profile = build / "resources.json"
     limits = Limits.load(limits or (profile if profile.is_file() else None))
-    cases = (default_cases(limits, core_ratio, repeat, pair=names) if solo is None else
-             {f"solo_{solo}": [{solo: ((1 << target.cores) - 1, 0, limits.shared_spm_pool_bytes, 0)}]})
+    if serve:
+        half = limits.shared_spm_pool_bytes // 2
+        masks = RATIOS["2:2"]
+        resources = {name: (mask, i * half, half, i * (target.global_events // 2))
+                     for i, (name, mask) in enumerate(zip(names, masks, strict=True))}
+        cases = {f"solo_2_2_{name}": [{name: item}] for name, item in resources.items()}
+        pair_case = f"pair_2_2_{half / MIB:g}_{half / MIB:g}"
+        cases[pair_case] = [resources]
+    else:
+        cases = (default_cases(limits, core_ratio, repeat, pair=names) if solo is None else
+                 {f"solo_{solo}": [{solo: ((1 << target.cores) - 1, 0, limits.shared_spm_pool_bytes, 0)}]})
     if case_names:
         selected = {name: cases[name] for name in case_names}
         required = {(name, resource) for phases in selected.values() if len(phases[0]) == 2
@@ -200,6 +209,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
     bindings, patch_groups, scenario_rows, scenarios = [], [], [], []
     segment_rows, config_rows, configs = [], [], {}
     work_bytes = 0
+    input_sizes = []
     effective = limits.effective_target(target)
     for name in names:
         sample = samples[name]
@@ -210,7 +220,10 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         if bundle.get("validation_layers") or cache and (cache["prefix"] or cache["append"] != 32
                                                          or not cache.get("emit_logits", True)):
             raise ValueError("online inference requires a full model with a complete initial prefill")
-        if compiled_limits != limits:
+        if compiled_limits != limits and not (
+                serve and compiled_limits.private_spad_bytes_per_core == limits.private_spad_bytes_per_core
+                and limits.shared_spm_pool_bytes <= compiled_limits.shared_spm_pool_bytes
+                and set(limits.shared_spm_lease_sizes_bytes) <= set(compiled_limits.shared_spm_lease_sizes_bytes)):
             raise ValueError(f"{name}: bundle SRAM limits differ from the selected profile")
         adapter = MODELS[name]
         manifest = adapter.read_manifest(source)
@@ -226,6 +239,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
                 raise ValueError("model weight offset exceeds the application wire format")
             destination.write(bytes(weight - offset))
             shutil.copyfileobj(weights, destination, length=8 * 1024 * 1024)
+        input_sizes.append(len(packed))
         input_offset = append_aligned(input_data, packed)
         work_bytes = work + bundle["work_bytes"]
         model_rows.append((weight, work, input_offset, dst["pitch"] * dst["rows"], 2 * dst["cols"]))
@@ -343,6 +357,12 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
                           "switch_after": switch_after, "phases": phase_meta})
         scenario_rows.append((*phase_rows, warmup_iters, min_iters, switch_after))
 
+    if serve:
+        for info in model_info:
+            bundle, _ = model_data[info["name"]]
+            info["serve_input"] = bundle["tensors"][bundle["input"]]
+        online_configs = [configuration(name, target.cores, limits.shared_spm_pool_bytes) for name in names]
+
     requested_traffic = {name: set() for name in names}
     for model, _, _, count, lease_bytes, _ in config_rows:
         requested_traffic[names[model]].add((count, lease_bytes))
@@ -406,8 +426,15 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         "packed_sha256": {"weights": file_digest(weights_path),
                           **{key: hashlib.sha256(data).hexdigest() for key, (data, _) in payloads.items()}},
     }
+    if serve:
+        metadata["serve_assets"] = {"defines": defines, "configs": online_configs, "input_sizes": input_sizes,
+                                    "pair_case": next(i for i, case in enumerate(scenarios) if case["name"] == pair_case)}
     plan = (json.dumps(metadata, indent=2) + "\n").encode()
     lines.append(f'.section .rodata.cnpu_plan,"a",@progbits\n.global cnpu_plan\ncnpu_plan:\n.ascii "{app_marker(plan)}"\n')
+    if serve:
+        source = json.dumps(str((directory / "input.bin").resolve()))
+        lines.append(f'.section .rodata.cnpu,"a",@progbits\n.balign 64\n.global serve_test_input\n'
+                     f'serve_test_input:\n.incbin {source}\n')
     (directory / "assets.S").write_text("".join(lines))
     (directory / "plan.json").write_bytes(plan)
 

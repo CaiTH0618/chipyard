@@ -87,24 +87,6 @@ int llama_segment(const struct llama_assets *assets, const struct llama_segment 
     return !timeout && status == CNPU_JOB_DONE ? 0 : 4;
 }
 
-uint32_t llama_greedy(const uint16_t *logits)
-{
-    uint32_t best_id = NONE;
-    int best = -32768;
-    for (uint32_t id = 0; id < VOCAB; ++id) {
-        uint16_t value = logits[id];
-        int magnitude = value & 0x7fff;
-        if (magnitude >= 0x7c00)
-            return NONE;
-        int key = value & 0x8000 ? -magnitude : magnitude;
-        if (key > best) {
-            best_id = id;
-            best = key;
-        }
-    }
-    return best_id;
-}
-
 int llama_start(uint64_t *shared)
 {
     const uint64_t tag = (uint64_t)read(CNPU_CONTRACT_HI_OFFSET) << 32 | read(CNPU_CONTRACT_LO_OFFSET);
