@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[4]
 CFOS = ROOT / "software/cfos"
 DEFAULT_BUILD = ROOT / "build/cnpu_software"
 DEFAULT_PAIR = ("pointnet", "mobilenet_v2")
+SERVE_MODELS = (*DEFAULT_PAIR, "resnet50", "vit_b_16")
 RATIOS = {"1:3": (0x1, 0xe), "2:2": (0x5, 0xa), "3:1": (0xb, 0x4)}
 NONE = (1 << 32) - 1
 REPORT = WIRE["report"]
@@ -176,6 +177,8 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
     if solo is not None and (solo not in MODELS or core_ratio is not None or repeat):
         raise ValueError("invalid single-model experiment")
     samples = dict(zip(names if solo is not None else pair, samples, strict=True))
+    if serve:
+        names = (*names, *(name for name in SERVE_MODELS if name not in names))
     if not 0 <= warmup_iters <= NONE or not 1 <= min_iters <= NONE:
         raise ValueError("invalid warmup or minimum iteration count")
     directory = build / "online"
@@ -186,10 +189,9 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         half = limits.shared_spm_pool_bytes // 2
         masks = RATIOS["2:2"]
         resources = {name: (mask, i * half, half, i * (target.global_events // 2))
-                     for i, (name, mask) in enumerate(zip(names, masks, strict=True))}
+                     for i, (name, mask) in enumerate(zip(slots, masks, strict=True))}
         cases = {f"solo_2_2_{name}": [{name: item}] for name, item in resources.items()}
-        pair_case = f"pair_2_2_{half / MIB:g}_{half / MIB:g}"
-        cases[pair_case] = [resources]
+        cases[f"pair_2_2_{half / MIB:g}_{half / MIB:g}"] = [resources]
     else:
         cases = (default_cases(limits, core_ratio, repeat, pair=names) if solo is None else
                  {f"solo_{solo}": [{solo: ((1 << target.cores) - 1, 0, limits.shared_spm_pool_bytes, 0)}]})
@@ -212,7 +214,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
     input_sizes = []
     effective = limits.effective_target(target)
     for name in names:
-        sample = samples[name]
+        sample = samples.get(name, 0)
         source = data_root / name
         loaded = load_bundle(model_root / name, model=name, source=source, expected_target=target)
         bundle, payloads, _, compiled_limits, digest = loaded
@@ -248,7 +250,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         model_data[name] = bundle, payloads
         loaded_models[name] = loaded
 
-    cached = {}
+    cached, templates = {}, {}
 
     def register(name, index, *, shared=False):
         key = name, index, shared
@@ -275,7 +277,10 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
             patch_groups.append((len(relocs), group["count"], group["kind"], 0, max_addend))
             relocs.extend(raw)
         cached[key] = len(bindings)
-        bindings.append((append_aligned(programs, source_image), len(source_image), start,
+        template = (name, binding["image"])
+        if not serve or template not in templates:
+            templates[template] = append_aligned(programs, source_image)
+        bindings.append((templates[template], len(source_image), start,
                          len(patch_groups) - start, names.index(name), shared_end, event_need, private))
         return cached[key]
 
@@ -363,10 +368,17 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
             info["serve_input"] = bundle["tensors"][bundle["input"]]
         online_configs = [configuration(name, target.cores, limits.shared_spm_pool_bytes) for name in names]
 
+        online_variants = {name: {} for name in names}
+        for name in names:
+            for cores in range(1, target.cores):
+                for quota in limits.shared_spm_lease_sizes_bytes:
+                    index = configuration(name, cores, quota)
+                    online_variants[name][f"{cores}:{quota}"] = [index, config_rows[index][-1]]
+
     requested_traffic = {name: set() for name in names}
     for model, _, _, count, lease_bytes, _ in config_rows:
         requested_traffic[names[model]].add((count, lease_bytes))
-    for name in names:
+    for name in slots if serve else names:
         traffic = []
         configs = sorted(requested_traffic[name])
         for cores, mib, segment, stats in analyze(loaded_models[name], configs, (), False):
@@ -403,6 +415,8 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         lines.append(f".section {section},@progbits\n.balign 64\n.global {symbol}\n{symbol}:\n"
                      f".incbin {json.dumps(str(filename.resolve()))}\n")
     defines = {"WORK_BYTES": work_bytes,
+               "PROGRAM_BYTES": len(programs),
+               "MAX_IMAGE_BYTES": max(align(row[1], 64) for row in bindings),
                "LOGITS_STRIDE": align(max(row[3] for row in model_rows), 64),
                "CONFIG_COUNT": len(config_rows), "SEGMENT_COUNT": len(segment_rows),
                "BINDING_COUNT": len(bindings), "MODEL_COUNT": len(names), "SCENARIO_COUNT": len(scenarios),
@@ -427,8 +441,9 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
                           **{key: hashlib.sha256(data).hexdigest() for key, (data, _) in payloads.items()}},
     }
     if serve:
+        metadata["experiment"]["pair"] = slots
         metadata["serve_assets"] = {"defines": defines, "configs": online_configs, "input_sizes": input_sizes,
-                                    "pair_case": next(i for i, case in enumerate(scenarios) if case["name"] == pair_case)}
+                                    "variants": online_variants}
     plan = (json.dumps(metadata, indent=2) + "\n").encode()
     lines.append(f'.section .rodata.cnpu_plan,"a",@progbits\n.global cnpu_plan\ncnpu_plan:\n.ascii "{app_marker(plan)}"\n')
     if serve:
@@ -482,7 +497,8 @@ def compare_solo(window, streams, solos):
 
 
 def plan_pair(plan):
-    names = tuple(model["name"] for model in plan["models"])
+    pair = plan.get("experiment", {}).get("pair")
+    names = tuple(pair) if pair is not None else tuple(model["name"] for model in plan["models"])
     if len(names) != 2 or len(set(names)) != 2:
         raise ValueError("experiment plan must name two distinct model slots")
     return names

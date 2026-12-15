@@ -9,8 +9,11 @@ enum error { BAD_INPUT = 1, BAD_HARDWARE, BAD_PLAN, PATCH_FAILED, CONTEXT_REJECT
 
 #ifdef CNPU_SERVE
 #include "serve_profiles.h"
+#include "serve_wire.h"
 static unsigned selected_profile;
-static struct patch_state profile_states[PROFILE_COUNT][BINDING_COUNT];
+_Alignas(64) static uint8_t online_images[10][MAX_IMAGE_BYTES];
+_Alignas(64) static uint8_t second_work[WORK_BYTES];
+void *memcpy(void *dst, const void *src, size_t bytes);
 #define current_assets (profiles[selected_profile])
 #define weights current_assets.weights
 #define programs current_assets.programs
@@ -21,7 +24,6 @@ static struct patch_state profile_states[PROFILE_COUNT][BINDING_COUNT];
 #define segments current_assets.segments
 #define configurations current_assets.configurations
 #define scenarios current_assets.scenarios
-#define states profile_states[selected_profile]
 #define asset_binding_count current_assets.binding_count
 #define asset_config_count current_assets.config_count
 #define asset_segment_count current_assets.segment_count
@@ -238,7 +240,7 @@ static int valid_phase(const struct stream streams[2])
         unsigned cores = 0;
         for (unsigned mask = stream->mask; mask; mask &= mask - 1)
             ++cores;
-        if (config->model != i || cores != config->core_count || !config->count
+        if (cores != config->core_count || !config->count
                 || config->start > asset_segment_count || config->count > asset_segment_count - config->start
                 || stream->lease_offset > asset_shared_bytes || (stream->lease_offset & 31)
                 || config->lease_bytes > asset_shared_bytes - stream->lease_offset
@@ -252,7 +254,7 @@ static int valid_phase(const struct stream streams[2])
 }
 
 static int update(unsigned id, unsigned model, const uint64_t values[SYMBOLS], unsigned phases,
-                  const struct configuration *config, struct image *image)
+                  const struct configuration *config, struct image *image, unsigned second)
 {
     if (id >= asset_binding_count || bindings[id].model != model)
         return -1;
@@ -261,20 +263,36 @@ static int update(unsigned id, unsigned model, const uint64_t values[SYMBOLS], u
         return -1;
     if (config && (b->shared_end > config->lease_bytes || b->event_need > config->event_count))
         return -1;
+#ifdef CNPU_SERVE
+    struct patch_state fresh = {0};
+    struct patch_state *patch = &fresh;
+    if (b->bytes > MAX_IMAGE_BYTES)
+        return -1;
+    *image = (struct image){online_images[second], b->bytes};
+    memcpy(image->data, programs + b->offset, b->bytes);
+    phases |= LOAD;
+#else
+    (void)second;
     *image = (struct image){programs + b->offset, b->bytes};
+    struct patch_state *patch = &states[id];
+#endif
     return patch_image(*image, patch_groups + b->group, b->groups, relocations,
-                       asset_relocation_bytes, &states[id], values, phases);
+                       asset_relocation_bytes, patch, values, phases);
 }
 
-static int prepare(unsigned i, const struct stream *stream, const struct cursor *cursor,
-                   const struct cfos_args *args, struct segment_timing *timing,
+static int prepare_bound(unsigned i, unsigned model, const struct stream *stream,
+                         const struct cursor *cursor, uintptr_t input, struct segment_timing *timing,
                    struct image core[4], struct image *shared)
 {
     uint64_t start = cycle();
     const struct configuration *config = &configurations[stream->config];
     const struct segment *segment = &segments[config->start + cursor->seg];
     const uint64_t values[SYMBOLS] = {
-        [INPUT] = (uintptr_t)args->input + models[i].input,
+#ifdef CNPU_SERVE
+        [WEIGHTS] = (uintptr_t)weights + models[model].weight,
+        [WORK] = (uintptr_t)(i ? second_work : work) + models[model].work,
+#endif
+        [INPUT] = input,
         [OUTPUT] = (uintptr_t)current_logits[i],
         [SHARED_BUS] = shared_base + stream->lease_offset,
         [SHARED_LOCAL] = stream->lease_offset,
@@ -284,14 +302,14 @@ static int prepare(unsigned i, const struct stream *stream, const struct cursor 
     for (unsigned phys = 0; phys < 4 && role < config->core_count && segment->roles[role] != NONE; ++phys) {
         if (!(stream->mask & (1u << phys)))
             continue;
-        int n = update(segment->roles[role++], i, values, REQUEST | DYNAMIC, config, &core[phys]);
+        int n = update(segment->roles[role++], model, values, REQUEST | DYNAMIC, config, &core[phys], i * 5 + phys);
         if (n < 0)
             return PATCH_FAILED;
         timing->patch_writes += n;
         timing->mask |= 1u << phys;
     }
     if (segment->shared != NONE) {
-        int n = update(segment->shared, i, values, REQUEST | DYNAMIC, config, shared);
+        int n = update(segment->shared, model, values, REQUEST | DYNAMIC, config, shared, i * 5 + 4);
         if (n < 0)
             return PATCH_FAILED;
         timing->patch_writes += n;
@@ -320,7 +338,7 @@ static void accumulate(struct window_report *out, const struct segment_timing *t
 }
 
 static int run_scenario(struct report *report, struct scenario_report *out, const struct scenario *scenario,
-                        const struct cfos_args *args, struct pair_stats *pair)
+                        const struct cfos_args *args)
 {
     const struct stream *streams = scenario->phase[0];
     if (!valid_phase(streams) || !scenario->min_iters || scenario->switch_after >= scenario->min_iters)
@@ -333,11 +351,14 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
                 return BAD_PLAN;
             continue;
         }
+        if (configurations[streams[i].config].model != i)
+            return BAD_PLAN;
         uint32_t offset = scenario->output[i];
         if (offset > asset_output_bytes || models[i].logits_bytes > asset_output_bytes - offset
                 || models[i].logits_bytes > models[i].output_bytes || models[i].output_bytes > LOGITS_STRIDE)
             return BAD_PLAN;
         if (scenario->switch_after && (scenario->phase[1][i].config == NONE
+                || configurations[scenario->phase[1][i].config].model != i
                 || configurations[streams[i].config].count != configurations[scenario->phase[1][i].config].count))
             return BAD_PLAN;
     }
@@ -360,12 +381,6 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
             out->phase[0].window_cycles = phase_start - window_start;
             request_switch = 0;
         }
-        // Bracket the second status read with the first context still running.
-        if (pair && !pair->overlap_observed && jobs[0].active && jobs[1].active
-                && read_reg(context(0) + CNPU_CTX_STATUS) == CNPU_JOB_BUSY
-                && read_reg(context(1) + CNPU_CTX_STATUS) == CNPU_JOB_BUSY
-                && read_reg(context(0) + CNPU_CTX_STATUS) == CNPU_JOB_BUSY)
-            pair->overlap_observed = 1;
         uint32_t terminal = read_reg(CNPU_CTX_TERMINAL_MASK_OFFSET);
         for (unsigned i = 0; i < 2; ++i) {
             struct flight *job = &jobs[i];
@@ -461,11 +476,6 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
                 for (unsigned i = 0; i < 2; ++i)
                     if (streams[i].config != NONE && !commit(i, NULL))
                         return CFOS_EXIT_DIRTY;
-                if (pair) {
-                    pair->elapsed_cycles = cycle() - window_start;
-                    for (unsigned i = 0; i < 2; ++i)
-                        pair->done_cycles[i] = out->window.stream[i].first_done_cycle;
-                }
                 report->failed_phase = error ? (unsigned)(timed ? switching + 1 : 0) : 0;
                 return error;
             }
@@ -474,7 +484,7 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
 
         unsigned blocked = 0;
         for (unsigned i = 0; i < 2 && !error; ++i) {
-            if (jobs[i].active || streams[i].config == NONE || (pair && out->window.stream[i].completed_iters))
+            if (jobs[i].active || streams[i].config == NONE)
                 continue;
             struct flight job = {.timed = timed, .phase = switching};
             const struct stream *next = &scenario->phase[switching][i];
@@ -490,7 +500,8 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
                 cursors[i].whole_phase = !cursors[i].seg;
             }
             struct image core[4] = {0}, shared = {0};
-            error = prepare(i, next, &cursors[i], args, &job.timing, core, &shared);
+            error = prepare_bound(i, i, next, &cursors[i], (uintptr_t)args->input + models[i].input,
+                                  &job.timing, core, &shared);
             if (!error)
                 error = launch(i, &job, core, shared);
             jobs[i] = job;
@@ -512,6 +523,9 @@ static
 #endif
 int experiment_prepare(struct report *report)
 {
+#ifdef CNPU_SERVE
+    (void)report;
+#else
     uint64_t start = cycle();
     for (unsigned id = 0; id < asset_binding_count; ++id) {
         unsigned model = bindings[id].model;
@@ -520,12 +534,13 @@ int experiment_prepare(struct report *report)
             [WORK] = (uintptr_t)work + models[model].work,
         };
         struct image image;
-        int patched = update(id, model, values, LOAD, NULL, &image);
+        int patched = update(id, model, values, LOAD, NULL, &image, 0);
         if (patched < 0)
             return report->error = PATCH_FAILED;
         report->load_writes += patched;
     }
     report->load_cycles = cycle() - start;
+#endif
     return 0;
 }
 
@@ -557,7 +572,7 @@ int experiment_run(const struct cfos_args *args)
     uint64_t start = cycle();
     for (unsigned i = 0; i < asset_scenario_count; ++i) {
         cases[i] = (struct scenario_report){0};
-        int error = run_scenario(report, &cases[i], &scenarios[i], args, NULL);
+        int error = run_scenario(report, &cases[i], &scenarios[i], args);
         if (error) {
             report->failed_case = i;
             if (!report->error)
@@ -583,30 +598,101 @@ int experiment_select(unsigned profile)
     return 0;
 }
 
-int experiment_infer(const struct cfos_args *args, unsigned model)
+static struct online_job {
+    struct flight flight;
+    struct cursor cursor;
+    struct stream stream;
+    uintptr_t input;
+    uint64_t started;
+    int occupied;
+} online_jobs[2];
+
+int experiment_placement(unsigned model, unsigned mask, unsigned bytes, unsigned offset,
+                         unsigned event, unsigned event_budget, struct stream *stream)
 {
-    if (model >= MODEL_COUNT)
-        return BAD_INPUT;
-    struct scenario scenario = {
-        .phase = {{{.config = NONE}, {.config = NONE}}},
-        .min_iters = 1,
-    };
-    scenario.phase[0][model] = (struct stream){.config = current_assets.configs[model], .mask = 15};
-    struct report report = {0};
-    struct scenario_report timing = {0};
-    return run_scenario(&report, &timing, &scenario, args, NULL);
+    unsigned cores = 0;
+    for (unsigned bits = mask; bits; bits &= bits - 1)
+        ++cores;
+    for (unsigned i = 0; i < asset_config_count; ++i) {
+        const struct configuration *c = &configurations[i];
+        if (c->model == model && c->core_count == cores && c->lease_bytes == bytes
+                && c->event_count <= event_budget) {
+            *stream = (struct stream){i, mask, bytes ? offset : 0, event};
+            return 1;
+        }
+    }
+    return 0;
 }
 
-int experiment_pair(const struct cfos_args *args, struct pair_stats *stats)
+int experiment_start(unsigned i, struct stream stream, const void *input, uint32_t bytes)
 {
-    if (current_assets.pair_case >= asset_scenario_count)
+    struct online_job *job = &online_jobs[i], *peer = &online_jobs[1 - i];
+    struct stream streams[2] = {{.config = NONE}, {.config = NONE}};
+    streams[i] = stream;
+    if (peer->occupied)
+        streams[1 - i] = peer->stream;
+    if (job->occupied || stream.config >= asset_config_count || !valid_phase(streams))
         return BAD_PLAN;
-    struct scenario scenario = scenarios[current_assets.pair_case];
-    scenario.warmup_iters = scenario.switch_after = 0;
-    scenario.min_iters = 1;
-    struct report report = {0};
-    struct scenario_report timing = {0};
-    return run_scenario(&report, &timing, &scenario, args, stats);
+    const unsigned sizes[] = SERVE_INPUT_SIZES;
+    unsigned model = configurations[stream.config].model;
+    if (model >= MODEL_COUNT || bytes != sizes[model])
+        return BAD_INPUT;
+    if (!commit(i, &stream))
+        return CONTEXT_REJECTED;
+    *job = (struct online_job){.stream = stream, .input = (uintptr_t)input, .occupied = 1};
+    return 0;
+}
+
+int experiment_step(unsigned i, uint8_t *output, struct online_result *result)
+{
+    struct online_job *job = &online_jobs[i];
+    const struct configuration *config = &configurations[job->stream.config];
+    struct flight *flight = &job->flight;
+    int error = 0;
+    if (flight->active) {
+        if (read_reg(CNPU_CTX_TERMINAL_MASK_OFFSET) & (1u << i)) {
+            struct report report = {0};
+            error = finish(i, flight, &report, cycle());
+            if (flight->aborting && error != CFOS_EXIT_DIRTY)
+                error = CONTEXT_TIMEOUT;
+            if (error || advance(&job->cursor, config->count))
+                goto done;
+        } else {
+            uint64_t elapsed = cycle() - flight->submitted;
+            if (flight->aborting && elapsed > cleanup_timeout)
+                return CFOS_EXIT_DIRTY;
+            if (!flight->aborting && elapsed > segment_timeout) {
+                write_reg(context(i) + CNPU_CTX_COMMAND, CNPU_CTX_ABORT);
+                fence();
+                flight->aborting = 1;
+                flight->submitted = cycle();
+            }
+            return 0;
+        }
+    }
+    *flight = (struct flight){0};
+    struct image core[4] = {0}, shared = {0};
+    error = prepare_bound(i, config->model, &job->stream, &job->cursor, job->input,
+                          &flight->timing, core, &shared);
+    if (!error)
+        error = launch(i, flight, core, shared);
+    if (!error) {
+        if (!job->started)
+            job->started = flight->submitted;
+        return 0;
+    }
+
+done:
+    if (error == CFOS_EXIT_DIRTY || !commit(i, NULL))
+        return CFOS_EXIT_DIRTY;
+    job->occupied = 0;
+    result->status = error;
+    result->started = job->started;
+    result->done = cycle();
+    result->bytes = error ? 0 : models[config->model].logits_bytes;
+    if (result->bytes)
+        memcpy(output, current_logits[i], result->bytes);
+    return 1;
 }
 #endif
 

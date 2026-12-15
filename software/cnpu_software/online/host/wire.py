@@ -48,25 +48,37 @@ def write_header(path):
         lines.extend(("};", f'_Static_assert(sizeof(struct {name}) == {WIRE[name].size}, "{name} wire layout");'))
     path.write_text("\n".join((*lines, "#endif", "")))
 
-SERVE_MAGIC = 0x35565253
-SERVE_READY, SERVE_INFER, SERVE_TEST, SERVE_STOP, SERVE_SET_BW, SERVE_LLAMA, SERVE_REWIND, SERVE_PAIR = range(8)
+SERVE_MAGIC = 0x37565253
+SERVE_READY, SERVE_INFER, SERVE_TEST, SERVE_STOP, SERVE_SET, SERVE_CHAT, SERVE_RESET = range(7)
 SERVE_INHERIT = (1 << 32) - 1
-SERVE_CAPS = struct.Struct("<4I")
-SERVE_BW_STATE = struct.Struct("<3I")
-SERVE_PROFILE = struct.Struct("<I")
 SERVE_BW_REPORT = struct.Struct("<4I5Q")
 SERVE_MESSAGE = struct.Struct("<5I")
-SERVE_PAIR_STATS = struct.Struct("<4Q")
+SERVE_MAIL = struct.Struct("<3Q4I")
+SERVE_STATE = struct.Struct("<12I")
+ONLINE_COMMAND = struct.Struct("<11I")
+ONLINE_RESULT = struct.Struct("<6I2Q")
+REQUEST_SLOTS = 8
 
 
 def write_serve_header(path, input_sizes):
     fields = {
         "SERVE_MAGIC": SERVE_MAGIC, "SERVE_INFER": SERVE_INFER,
         "SERVE_TEST": SERVE_TEST, "SERVE_STOP": SERVE_STOP,
-        "SERVE_LLAMA": SERVE_LLAMA, "SERVE_REWIND": SERVE_REWIND, "SERVE_PAIR": SERVE_PAIR,
-        "SERVE_SET_BW": SERVE_SET_BW, "SERVE_INHERIT": f"{SERVE_INHERIT}u",
+        "SERVE_CHAT": SERVE_CHAT, "SERVE_RESET": SERVE_RESET, "SERVE_SET": SERVE_SET,
+        "SERVE_INHERIT": f"{SERVE_INHERIT}u", "REQUEST_SLOTS": REQUEST_SLOTS,
         "SERVE_INPUT_SIZES": "{" + ", ".join(map(str, input_sizes)) + "}",
     }
     path.write_text("".join(f"#define {key} {value}\n" for key, value in fields.items())
-                    + "struct serve_message { uint32_t magic, op, id, value, bytes; };\n"
-                    + f'_Static_assert(sizeof(struct serve_message) == {SERVE_MESSAGE.size}, "serve protocol");\n')
+                    + """struct serve_message { uint32_t magic, op, id, value, bytes; };
+struct online_command {
+    uint32_t id, ready, op, model, bytes, profile, rate, policy, dual, masks, split;
+};
+struct online_result {
+    uint32_t id, status, bytes, context, order, reserved;
+    uint64_t started, done;
+};
+struct serve_state {
+    uint32_t pause, rate, profile, version, policy, dual, masks, split;
+    uint32_t active[2], queued, test;
+};
+""")

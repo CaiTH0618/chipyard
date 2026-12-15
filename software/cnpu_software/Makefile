@@ -185,5 +185,5 @@ serve-app: target
 serve-elf:
 	$(MAKE) -C "$(CFOS)" app BUILD="$(BUILD_DIR)/serve/sdk" APP_ELF="$(BUILD_DIR)/serve/online/app.elf" \
 	    APP_LIBS="-Wl,--undefined=cnpu_plan" \
-	    APP_SRCS="$(ONLINE_ROCKET)/serve.c $(ONLINE_ROCKET)/serve_llama.c $(ONLINE_ROCKET)/llama_bind.c $(ONLINE_ROCKET)/membw.c $(ONLINE_ROCKET)/experiment.c $(ONLINE_ROCKET)/runtime.c $(BUILD_DIR)/serve/online/assets.S firmware/string.c $(addprefix $(FDT)/,fdt.c fdt_ro.c fdt_addresses.c)" \
+	    APP_SRCS="$(ONLINE_ROCKET)/serve.c $(ONLINE_ROCKET)/serve_scheduler.c $(ONLINE_ROCKET)/serve_llama.c $(ONLINE_ROCKET)/llama_bind.c $(ONLINE_ROCKET)/membw.c $(ONLINE_ROCKET)/experiment.c $(ONLINE_ROCKET)/runtime.c $(BUILD_DIR)/serve/online/assets.S firmware/string.c $(addprefix $(FDT)/,fdt.c fdt_ro.c fdt_addresses.c)" \
 	    APP_FLAGS="-DCNPU_SERVE -DLEASE_BYTES=1048576 -DVOCAB=128256 -I$(BUILD_DIR)/serve/online -I$(CHIPYARD_ROOT)/generators/cnpu/software/include -Ifirmware -isystem $(FDT) -Wno-sign-compare"

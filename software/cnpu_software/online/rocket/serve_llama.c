@@ -6,6 +6,9 @@
 
 #if SERVE_HAS_LLAMA
 
+struct serve_llama_request { uint32_t prefix, rows, score; };
+struct serve_llama_reply { uint32_t prefix, token; };
+
 struct resident_window {
     uint32_t prefix, rows, score, segments, bindings, groups, relocation_bytes, program_bytes,
              constant_bytes, tables, relocations, programs, constants;
@@ -13,18 +16,14 @@ struct resident_window {
 #include "serve_llama_assets.h"
 
 extern const uint8_t llama_windows[];
-extern uint8_t llama_weights[];
+extern uint8_t *const llama_weights_address;
+#define llama_weights llama_weights_address
 _Alignas(64) static uint8_t work[SERVE_LLAMA_SESSIONS][SERVE_LLAMA_WORK];
 _Alignas(64) static uint8_t input[32 * 4096];
 _Alignas(64) static uint16_t logits[128256];
 _Alignas(64) static uint8_t scratch[4][12u << 20];
 static struct patch_group groups[4096];
 static unsigned committed[SERVE_LLAMA_SESSIONS];
-
-void *serve_llama_input(void)
-{
-    return input;
-}
 
 int serve_llama_rewind(unsigned session, unsigned prefix)
 {
@@ -34,7 +33,7 @@ int serve_llama_rewind(unsigned session, unsigned prefix)
     return 0;
 }
 
-int serve_llama_window(unsigned session, const struct serve_llama_request *request,
+static int serve_llama_window(unsigned session, const struct serve_llama_request *request,
                        struct serve_llama_reply *reply)
 {
     if (session >= SERVE_LLAMA_SESSIONS || request->prefix != committed[session]
@@ -82,6 +81,56 @@ int serve_llama_window(unsigned session, const struct serve_llama_request *reque
         return 10;
     committed[session] += request->rows;
     *reply = (struct serve_llama_reply){committed[session], token};
+    return 0;
+}
+extern const uint8_t *const llama_embedding_address;
+#define llama_embedding llama_embedding_address
+
+static int run_tokens(unsigned session, const uint32_t *tokens, unsigned rows, unsigned score,
+                      struct serve_llama_reply *reply)
+{
+    for (unsigned i = 0; i < rows; ++i)
+        memcpy(input + i * 4096u, llama_embedding + tokens[i] * 4096u, 4096u);
+    const struct serve_llama_request request = {committed[session], rows, score};
+    return serve_llama_window(session, &request, reply);
+}
+
+int serve_llama_turn(unsigned session, const uint32_t *packet, unsigned count,
+                     uint32_t *output, uint32_t *bytes)
+{
+    if (session >= SERVE_LLAMA_SESSIONS || count < 2 || count > SERVE_LLAMA_CONTEXT + 1)
+        return 10;
+    unsigned budget = packet[0], before = committed[session], rows = count - 1 + !before;
+    if (!budget || budget > SERVE_LLAMA_CONTEXT || before + rows + budget > SERVE_LLAMA_CONTEXT)
+        return 10;
+    uint32_t tokens[SERVE_LLAMA_CONTEXT];
+    if (!before)
+        tokens[0] = SERVE_LLAMA_BOS;
+    for (unsigned i = 1; i < count; ++i) {
+        if (packet[i] >= VOCAB)
+            return 10;
+        tokens[i - !!before] = packet[i];
+    }
+    struct serve_llama_reply reply;
+    unsigned offset = 0, produced = 0;
+    int error = 0;
+    if (!before && rows >= 32) {
+        error = run_tokens(session, tokens, 32, rows == 32, &reply);
+        offset = 32;
+    }
+    for (; !error && offset < rows; ++offset)
+        error = run_tokens(session, tokens + offset, 1, offset + 1 == rows, &reply);
+    while (!error && produced < budget && reply.token != SERVE_LLAMA_EOS) {
+        output[2 + produced++] = reply.token;
+        error = run_tokens(session, &reply.token, 1, 1, &reply);
+    }
+    if (error) {
+        committed[session] = before;
+        return error;
+    }
+    output[0] = before;
+    output[1] = committed[session];
+    *bytes = (2 + produced) * sizeof(uint32_t);
     return 0;
 }
 #endif

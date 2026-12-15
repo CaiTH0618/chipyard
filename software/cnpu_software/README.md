@@ -374,7 +374,7 @@ make -C tests/vcu128_cnpu_mxu_run llama-cache \
 ## CNPU 常驻服务
 
 在 Chipyard 环境中构建 `make -C software/cnpu_software serve-app`。该入口使用已有的
-PointNet 和 MobileNetV2 模型包，产物位于 `build/cnpu_software/serve/online/`。
+PointNet、MobileNetV2、ResNet50 和 ViT-B/16 模型包，产物位于 `build/cnpu_software/serve/online/`。
 Host Python 需要 NumPy 和 CFOS 的 `pyelftools`，板端需要支持 console 的 CFOS。
 从 `software/cnpu_software` 启动服务，其他终端使用同一目录或传入同一个绝对
 `--socket` 路径。
@@ -384,16 +384,21 @@ python3 -B -m online.host.serve start --build ../../build/cnpu_software/serve \
   --data "$HOME/proj/SimpleNNs/for_npu"
 python3 -B -m online.host.serve infer pointnet 0
 python3 -B -m online.host.serve infer mobilenet_v2 0
+python3 -B -m online.host.serve infer resnet50 0
+python3 -B -m online.host.serve infer vit_b_16 0
 python3 -B -m online.host.serve status
 python3 -B -m online.host.serve test
 python3 -B -m online.host.serve wait 3
 python3 -B -m online.host.serve stop
 ```
 
-用 `test` 返回的 ID 替换 `wait` 示例中的数字。首版 CLI 由同一个受信任的 Unix
+`status` 的 `models` 字段列出服务已注册的模型。用 `test` 返回的 ID 替换 `wait` 示例中的数字。首版 CLI 由同一个受信任的 Unix
 用户操作。输入以样本 ID 指定，默认在线按 FIFO 串行执行。固定测试包含一组
 `2:2`、各 512 KiB SharedSPM 的双模型场景，以及两个配额匹配的独跑场景。
-测试前受理的推理先完成，测试期间的状态查询来自 Host，测试后的推理随后执行。
+Host 按受理顺序转发请求和输入，以请求 ID 路由回复。Rocket 维护请求队列并决定
+执行顺序、上下文、程序变体及租约。两个上下文共享一个请求入口。测试前的请求
+全部结束后，Rocket 通知 Host 停止 HBM 传输并等待确认。测试期间查询使用最近的
+Rocket 状态快照，计时结束后通过 CFOS 控制路径恢复传输。
 `stop` 等待已受理任务结束，再让同一 CFOS 会话回到就绪状态。
 
 ### 在线 HBM 带宽
@@ -426,10 +431,11 @@ python3 -B -m online.host.serve test --sram-profile private-256k --hbm-rate off
 
 ### 混合对话服务与调度
 
-`serve-app` 同时装载视觉模型和 Llama 3.2 1B。Host 的 Python 环境需提供
+`serve-app` 同时装载四个视觉模型和 Llama 3.2 1B。Host 的 Python 环境需提供
 `transformers`，启动时用 `--checkpoint` 指定与导出一致的 tokenizer。
 服务预装 64 token 上下文内的单 token 窗口程序，以及用于首段的 32 token 窗口。
-运行时 Host 发送输入嵌入，Rocket 从预装程序中选择窗口。
+CLI 将文本编码为 token，并通过 Host 提交整轮请求。Rocket 从驻留嵌入表取数，
+执行分窗和生成循环，并在整轮成功时提交 KV 位置。CLI 将返回的 token 解码成文字。
 
 ```sh
 python3 -B -m online.host.serve chat --session 0 --max-tokens 4 'The capital of France is'
@@ -440,37 +446,38 @@ python3 -B -m online.host.serve config set --policy sjf
 两个会话槽编号为 0 和 1，分别保留自己的 KV 状态。上下文预算包含历史、输入和
 本轮生成上限。Llama 在线执行使用 `default` SRAM 档位，独占视觉测试仍可临时使用其他
 已装载档位。SJF 在同一批次中选择预计耗时最短的请求，测试、配置变更和同一会话顺序
-仍是派发约束。返回结果带有排队耗时和服务耗时，Llama 另报告首 token 生成耗时。
+仍是派发约束。结果包含 Rocket 派发序号，以及从 Host 受理到收到结果的耗时。
+视觉结果同时记录板端的启动和结束周期。
 
 仅部署视觉模型时，可以用 `make serve-app SERVE_LLAMA=0` 构建。该构建保留三个
 在线 SRAM 档位，也可以切换 FIFO/SJF。
 
 
-### 在线视觉双路
+### 在线视觉上下文
 
-`config set --vision-execution dual` 启用在线视觉双路，`serial` 恢复默认的串行执行。
-管理窗口可在同一条命令里设置 FIFO/SJF、SRAM 档位和 HBM 带宽。前序请求完成后，
-整组设置一起生效。输入样本的用法和测试命令照常。
+默认串行执行。启用双路后，两个上下文分别接收和完成请求。一路结束后立即回传，
+并可在另一路仍运行时接新请求。两个上下文可以运行同一种视觉模型。各上下文
+独立持有本次请求的输入、输出、工作区、可写程序镜像和资源租约。
 
 ```sh
-python3 -B -m online.host.serve config set --policy sjf --vision-execution dual
+python3 -B -m online.host.serve config set --policy sjf --vision-execution dual \
+  --core-ratio 1:3 --shared-split-kib 256
 python3 -B -m online.host.serve status
 ```
 
-派发时，如果按当前策略排在最前的两个请求分别属于 PointNet 和 MobileNetV2，
-Host 将它们一起交给两个 CNPU 上下文。每路用两核和当前 SharedSPM 池的一半。
-其他情况使用单个四核上下文，Llama 一次执行一整轮。Host 在开始派发时检查现有
-队列，单个请求可以立即执行。两路各完成一次后一起回传，较早完成的一路会等另一
-路收尾。独占测试继续使用自己的固定实验计划，设备在两路都排空且释放租约后才
-进入测试或应用排队中的新设置。
+`--core-ratio` 提供 `1:3`、`2:2` 和 `3:1` 三种预设，默认 `2:2`。
+也可用 `--core-masks 0x1 0x4` 提供任意一对合法、互斥的非空四核掩码，未分配的核可留空。
+`--shared-split-kib` 为上下文 0 的 SharedSPM 配额，上下文 1 使用当前软件池的其余
+容量。用 `equal` 恢复等分。配置在完整请求边界生效。FIFO/SJF 排在首位的请求
+如果需要等待资源则继续排队，配额下没有可用在线变体时走原四核路径。Llama 和固定
+测试在两个在线上下文排空后运行。测试结束后先恢复在线配置再派发。
 
-`status` 显示当前执行模式、待生效的配置和在途请求 ID。配对结果通过
-`result.pair.id` 关联；`result.pair.cycles` 记录从板端执行开始到释放租约的
-Rocket 周期数，`result.device_done_cycles` 记录本路最终段完成时的相对周期。
-`result.pair.overlap_observed` 表示 Rocket 观察到两个 CNPU 上下文同时处于运行状态。
-Host 的 `service_seconds` 包含输入准备、板端执行和结果传输。
+`status` 显示在途请求 ID、上下文编号和当前资源设置。在线结果中的
+`device_started_cycle` 与 `device_done_cycle` 是 Rocket 周期计数，可比较两个
+上下文的真实执行时序。切换到本版本时，Host 和 Rocket ELF 应使用同一版本。
 
-VCU128 实板验收中，视觉版在三个 SRAM 档位都观测到两路同时运行，并与同租约独跑
-得到逐字节相同的 logits。混合版在默认档通过 SJF 双路派发和独占测试分界；同一
-Llama 会话跨测试续接时，KV 长度从 7 继续推进到 14，两轮生成 token 与参考一致。
-两次验收结束后，板卡回到同一个 CFOS 会话的 `READY`。
+VCU128 视觉版实测覆盖了三种核配比预设、`1:1` 和 `1:2` 显式掩码、
+对称及非对称 SharedSPM 划分和三个 SRAM 档位。
+两个上下文都能在对侧忙时接入新请求、回传结果后再接下一条。同模型并发的 logits
+与独跑结果逐字节一致，独占测试前后按请求边界交接。
+混合版在同一服务中通过 SJF 双路、两侧补单、独占测试和 Llama 跨测试 KV 续接。

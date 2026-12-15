@@ -34,17 +34,13 @@ static inline void complete(struct stream_report *out, int *whole, uint64_t now)
     *whole = 1;
 }
 
-struct pair_stats {
-    uint64_t elapsed_cycles, done_cycles[2], overlap_observed;
-};
-
 struct cfos_args;
 int experiment_init(const struct cfos_args *args, struct report *report);
 int experiment_run(const struct cfos_args *args);
 #ifdef CNPU_SERVE
 struct experiment_assets {
     const uint8_t *weights;
-    uint8_t *programs;
+    const uint8_t *programs;
     const uint8_t *relocations;
     const struct patch_group *patch_groups;
     const struct binding *bindings;
@@ -55,14 +51,17 @@ struct experiment_assets {
     const uint8_t *test_input;
     unsigned binding_count, config_count, segment_count, scenario_count;
     unsigned relocation_bytes, output_bytes, private_bytes, shared_bytes;
-    unsigned configs[2], pair_case;
+    const unsigned *configs;
 };
 extern const struct experiment_assets profiles[];
 int experiment_select(unsigned profile);
-int experiment_pair(const struct cfos_args *args, struct pair_stats *stats);
+struct online_result;
+int experiment_placement(unsigned model, unsigned mask, unsigned bytes, unsigned offset,
+                         unsigned event, unsigned event_budget, struct stream *stream);
+int experiment_start(unsigned i, struct stream stream, const void *input, uint32_t bytes);
+int experiment_step(unsigned i, uint8_t *output, struct online_result *result);
 int experiment_prepare(struct report *report);
 int experiment_llama_segment(const struct image core[4], unsigned events);
 #endif
-int experiment_infer(const struct cfos_args *args, unsigned model);
 
 #endif

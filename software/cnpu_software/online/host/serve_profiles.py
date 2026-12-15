@@ -4,7 +4,7 @@ import json
 from offline.backend.contract import write_c_header
 from offline.backend.resources import KIB, Limits
 from offline.compile import compile_bundle
-from .runner import DEFAULT_PAIR, app_marker, pack_assets
+from .runner import DEFAULT_PAIR, SERVE_MODELS, app_marker, pack_assets
 from .wire import write_header, write_serve_header
 
 PROFILES = ("default", "shared-512k", "private-256k")
@@ -20,9 +20,9 @@ def pack_profiles(build, models, data, target, limits=None, *, with_llama=True):
     reduced = Limits(128 * KIB, half, (0, half // 2, half))
     expanded = Limits(256 * KIB, base.shared_spm_pool_bytes, base.shared_spm_lease_sizes_bytes)
     private_models = build / "private-models"
-    for name in DEFAULT_PAIR:
+    for name in SERVE_MODELS:
         compile_bundle(name, data / name, target, private_models / name, limits=expanded,
-                       configurations={2: (half,), 4: (2 * half,)})
+                       configurations={n: expanded.shared_spm_lease_sizes_bytes for n in range(1, 5)})
     plans, assets = [], []
     for name, root, profile in zip(PROFILES, (models, models, private_models), (base, reduced, expanded), strict=True):
         stage = build / name
@@ -73,10 +73,10 @@ def merge_profiles(directory, target_tag, plans, assets, *, data=None, target=No
                     continue
                 weight_blocks[digest] = name
             names.append(name)
-            header.append(f"extern {'const ' if symbol != 'programs' else ''}{kind} {name}[];\n")
+            header.append(f"extern const {kind} {name}[];\n")
             file = "input.bin" if symbol == "serve_test_input" else f"{symbol}.bin"
-            section = ".data.cnpu" if symbol == "programs" else ".rodata.cnpu"
-            flags = "aw" if symbol == "programs" else "a"
+            section = ".cnpu.weights" if symbol in ("weights", "programs") else ".rodata.cnpu"
+            flags = "a"
             path = json.dumps(str((folder / file).resolve()))
             assembly.append(f'.section {section},"{flags}",@progbits\n.balign 64\n.global {name}\n'
                             f'{name}:\n.incbin {path}\n')
@@ -84,7 +84,7 @@ def merge_profiles(directory, target_tag, plans, assets, *, data=None, target=No
                   "RELOCATION_BYTES", "OUTPUT_BYTES", "PRIVATE_SPM_BYTES", "SHARED_POOL_BYTES")
         configs = ", ".join(map(str, plan["serve_assets"]["configs"]))
         rows.append("    {" + ", ".join(names + [str(defines[k]) for k in fields])
-                    + ", {" + configs + "}, " + str(plan["serve_assets"]["pair_case"]) + "},\n")
+                    + ", (const unsigned[]){" + configs + "}},\n")
     (directory / "serve_profiles.h").write_text("".join(header) + "const struct experiment_assets profiles[] = {\n"
                                                 + "".join(rows) + "};\n")
     (directory / "assets.S").write_text("".join(assembly))

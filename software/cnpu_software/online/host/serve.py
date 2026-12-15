@@ -1,369 +1,273 @@
-"""Local CLI and single-owner CFOS console service for the Quad CNPU."""
+"""Local window proxy and client for the Rocket CNPU service."""
 import argparse
 import asyncio
+import base64
 from collections import deque
 from contextlib import ExitStack
+from dataclasses import dataclass
 import json
+import mmap
 import os
 from pathlib import Path
-import sys
-import mmap
 import struct
+import sys
 from time import monotonic
 
 from offline.backend.target import Target
 from offline.models import MODELS, export
-from .runner import CFOS, DEFAULT_PAIR, app_marker, read_report
+from .runner import CFOS, SERVE_MODELS, RATIOS, app_marker, read_report
 from .serve_profiles import pack_profiles
-from .wire import (SERVE_BW_REPORT, SERVE_BW_STATE, SERVE_CAPS, SERVE_INFER, SERVE_INHERIT,
-                   SERVE_LLAMA, SERVE_MAGIC, SERVE_MESSAGE, SERVE_PAIR, SERVE_PAIR_STATS, SERVE_PROFILE, SERVE_READY, SERVE_REWIND, SERVE_SET_BW, SERVE_STOP, SERVE_TEST)
+from .wire import (ONLINE_COMMAND, ONLINE_RESULT, REQUEST_SLOTS, SERVE_BW_REPORT, SERVE_CHAT,
+                   SERVE_INFER, SERVE_INHERIT, SERVE_MAGIC, SERVE_MAIL, SERVE_MESSAGE, SERVE_RESET,
+                   SERVE_SET, SERVE_STATE, SERVE_STOP, SERVE_TEST)
 
 BUFFER_BYTES = 1 << 20
+LOCAL_LIMIT = 4 << 20
+WORD = struct.Struct("<I")
+OPS = {"infer": SERVE_INFER, "chat": SERVE_CHAT, "test": SERVE_TEST, "set": SERVE_SET,
+       "reset": SERVE_RESET, "stop": SERVE_STOP}
+
+
+@dataclass
+class Pending:
+    id: int
+    request: dict
+    future: asyncio.Future
+    received: float
+    payload: bytes | None
+    sent: bool = False
+    published: float = 0
 
 
 class Board:
-    def __init__(self, channel, data, plan, text=None):
-        self.channel, self.data = channel, data
-        self.text, self.llama = text, plan.get("llama")
-        self.prefix = [0] * (self.llama["sessions"] if self.llama else 0)
-        self.wire_seq = 0
-        self.profiles = plan["profiles"]
-        self.names = list(self.profiles)
-        self.profile = self.names[0]
-        self.models = {row["name"]: row for row in self.profiles[self.profile]["models"]}
-        supported, maximum, rate, count = SERVE_CAPS.unpack(self.receive(SERVE_READY, 0, SERVE_CAPS.size))
-        if count != len(self.names):
-            raise RuntimeError("SRAM profile table does not match Rocket")
-        self.max_rate = maximum if supported else None
-        self.rate = rate
-        self.version = 0
+    def __init__(self, channel, data, plan, checkpoint):
+        self.channel, self.plan = channel, plan
+        self.profiles = list(plan["profiles"])
+        self.models = {row["name"]: row for row in plan["profiles"][self.profiles[0]]["models"]}
+        self.client_info = {"data": str(data.resolve()), "checkpoint": str(checkpoint.resolve()),
+                            "models": self.models, "llama": plan.get("llama")}
+        hello = SERVE_MESSAGE.unpack(channel.receive(SERVE_MESSAGE.size))
+        if hello != (SERVE_MAGIC, 0, 0, 0, SERVE_MAIL.size):
+            raise RuntimeError("invalid Rocket service protocol")
+        (self.base, self.state_address, self.ack_address, self.stride,
+         self.output, maximum, self.max_output) = SERVE_MAIL.unpack(channel.receive(SERVE_MAIL.size))
+        self.max_rate = None if maximum == SERVE_INHERIT else maximum
+        self.dma = channel.session.board
+        self.snapshot = {}
+        self.refresh()
 
-    def receive(self, op, seq, size=0):
-        magic, operation, identifier, error, count = SERVE_MESSAGE.unpack(
-            self.channel.receive(SERVE_MESSAGE.size))
-        if (magic, operation, identifier) != (SERVE_MAGIC, op, seq):
-            raise RuntimeError("invalid service reply")
-        if count != (0 if error else size):
-            raise RuntimeError("invalid service result size")
-        if error:
-            raise ValueError(f"Rocket rejected request with status {error}")
-        return self.channel.receive(count) if count else b""
+    def refresh(self):
+        raw = SERVE_STATE.unpack(self.dma.read(self.state_address, SERVE_STATE.size))
+        pause, rate, profile, version, policy, dual, masks, split, a, b, queued, test = raw
+        masks = [masks & 15, masks >> 4]
+        self.snapshot = {
+            "run_id": self.channel.run, "max_hbm_rate": self.max_rate, "hbm_rate": rate,
+            "models": [*self.models, *(("llama_3_2_1b",) if self.plan.get("llama") else ())],
+            "sram_profile": self.profiles[profile], "config_version": version,
+            "policy": ("fifo", "sjf")[policy], "vision_execution": ("serial", "dual")[dual],
+            "core_masks": masks, "core_ratio": ":".join(str(mask.bit_count()) for mask in masks),
+            "shared_split_kib": "equal" if split == SERVE_INHERIT else split // 1024,
+            "active": [{"id": key, "context": i} for i, key in enumerate((a, b)) if key],
+            "queued": queued, "test_id": test or None,
+            "sram_profiles": {name: profile["resources"] for name, profile in self.plan["profiles"].items()},
+        }
+        return pause
 
-    def exchange(self, op, seq, value=0, data=b"", size=0):
-        self.wire_seq += 1
-        seq = self.wire_seq
-        self.channel.send(SERVE_MESSAGE.pack(SERVE_MAGIC, op, seq, value, len(data)))
-        if data:
-            self.channel.send(data)
-        return self.receive(op, seq, size)
-
-    def chat(self, seq, request):
-        session = request["session"]
-        tokens = request["tokens"]
-        before = self.prefix[session]
-        if not before:
-            tokens = [self.text.tokenizer.bos_token_id, *tokens]
-        if not tokens or before + len(tokens) + request["max_tokens"] > self.llama["context"]:
-            raise ValueError("dialogue exceeds the preloaded context")
-        prefix = before
-        started = monotonic()
-
-        def window(ids, score):
-            nonlocal prefix
-            data = struct.pack("<3I", prefix, len(ids), score) + self.text.embedding[ids].tobytes()
-            count, token = struct.unpack("<2I", self.exchange(SERVE_LLAMA, seq, session, data, size=8))
-            if count != prefix + len(ids) or (score and token >= 128256):
-                raise RuntimeError("invalid Llama window result")
-            prefix = count
-            return token
-
-        try:
-            candidate = None
-            if not prefix and len(tokens) >= 32:
-                candidate = window(tokens[:32], len(tokens) == 32)
-                tokens = tokens[32:]
-            for i, token in enumerate(tokens):
-                candidate = window([token], i == len(tokens) - 1)
-            first_token_seconds = monotonic() - started
-            emitted = []
-            for _ in range(request["max_tokens"]):
-                if candidate == self.text.eos:
-                    break
-                emitted.append(candidate)
-                candidate = window([candidate], True)
-        except ValueError:
-            self.exchange(SERVE_REWIND, seq, session, struct.pack("<I", before))
-            raise
-        self.prefix[session] = prefix
-        return {"session": session, "tokens": emitted, "text": self.text.tokenizer.decode(emitted,
-                skip_special_tokens=True), "prefix_before": before, "prefix_after": prefix,
-                "first_token_seconds": first_token_seconds}
-
-    def execute(self, seq, request):
-        if request["op"] == "chat":
-            return self.chat(seq, request)
-        if request["op"] == "reset":
-            session = request["session"]
-            self.exchange(SERVE_REWIND, seq, session, struct.pack("<I", 0))
-            self.prefix[session] = 0
-            return {"session": session, "prefix_after": 0}
-        if request["op"] in ("set", "test"):
-            name = request.get("sram_profile")
-            slot = SERVE_INHERIT if name is None else self.names.index(name)
-            body = SERVE_PROFILE.pack(slot)
-            name = self.profile if name is None else name
-            plan = self.profiles[name]
-            requested = request.get("hbm_rate")
-            rate = SERVE_INHERIT if requested is None else requested
-            expected = self.rate if requested is None else requested
-        if request["op"] == "set":
-            payload = self.exchange(SERVE_SET_BW, seq, rate, body, size=SERVE_BW_STATE.size)
-            actual, version, profile = SERVE_BW_STATE.unpack(payload)
-            if (actual, version, profile) != (expected, self.version + 1, self.names.index(name)):
-                raise RuntimeError("unexpected configuration confirmed by Rocket")
-            self.rate, self.version, self.profile = actual, version, name
-            return {"hbm_rate": actual, "config_version": version, "sram_profile": name}
-        if request["op"] == "test":
-            payload = self.exchange(SERVE_TEST, seq, rate, body,
-                                    size=SERVE_BW_REPORT.size + plan["output_bytes"])
-            rate, restored, actual_profile, restored_profile, cycles, read, write, read_limited, write_limited = (
-                SERVE_BW_REPORT.unpack_from(payload))
-            if (rate, restored, actual_profile, restored_profile) != (
-                    expected, self.rate, self.names.index(name), self.names.index(self.profile)):
-                raise RuntimeError("unexpected test or restored configuration")
-            report, cases = read_report(plan, payload[SERVE_BW_REPORT.size:])
-            report["sram"] = {"profile": name, "restored_profile": self.profile, **plan["resources"]}
-            report["hbm"] = {"supported": self.max_rate is not None, "rate": rate, "restored_rate": restored,
-                             "online_config_version": self.version, "scope": "full_experiment_plan",
-                             "bus_cycles": cycles, "read_bytes": read, "write_bytes": write,
-                             "read_limited_cycles": read_limited, "write_limited_cycles": write_limited,
-                             "observed_bytes_per_kcycle": (read + write) * 1000 / cycles if cycles else None}
-            return report, cases
-        if request["op"] == "stop":
-            self.exchange(SERVE_STOP, seq)
-            code = self.channel.finish()
-            if code:
-                raise RuntimeError(f"CFOS service exited with status {code}")
-            return {"stopped": True}
-        return self.infer(seq, request, self.prepare_input(request))
-
-    def prepare_input(self, request):
-        model = request["model"]
-        source = self.data / model
-        adapter = MODELS[model]
-        manifest = adapter.read_manifest(source)
-        raw = export.read_sample(source, manifest, "inputs", request["sample"])
-        return export.pack_input(adapter, raw, self.models[model]["serve_input"])
-
-    def infer(self, seq, request, packed):
-        model = request["model"]
-        logits = self.exchange(SERVE_INFER, seq, list(self.models).index(model), packed,
-                               self.models[model]["output_cols"] * 2)
-        return {"model": model, "sample": request["sample"], "logits_fp16_hex": logits.hex()}
-
-    def execute_pair(self, first, second):
-        inputs, results = {}, {}
-        requests = {request["model"]: (seq, request) for seq, request in (first, second)}
-        for model, (seq, request) in requests.items():
-            try:
-                inputs[model] = self.prepare_input(request)
-            except (ValueError, IndexError, KeyError) as error:
-                results[seq] = {"error": str(error)}
-        if len(inputs) == 2:
-            names = list(self.models)
-            sizes = [self.models[name]["output_cols"] * 2 for name in names]
-            payload = self.exchange(SERVE_PAIR, first[0], data=b"".join(inputs[name] for name in names),
-                                    size=SERVE_PAIR_STATS.size + sum(sizes))
-            elapsed, done0, done1, overlap = SERVE_PAIR_STATS.unpack_from(payload)
-            if not 0 < min(done0, done1) <= max(done0, done1) <= elapsed or overlap not in (0, 1):
-                raise RuntimeError("invalid online pair timing")
-            batch = {"id": first[0], "cycles": elapsed, "overlap_observed": bool(overlap)}
-            offset = SERVE_PAIR_STATS.size
-            for name, size, done in zip(names, sizes, (done0, done1), strict=True):
-                seq, request = requests[name]
-                value = {"model": name, "sample": request["sample"], "pair": batch,
-                         "device_done_cycles": done, "logits_fp16_hex": payload[offset:offset + size].hex()}
-                results[seq] = {"result": value}
-                offset += size
-        elif inputs:
-            model, packed = next(iter(inputs.items()))
-            seq, request = requests[model]
-            try:
-                results[seq] = {"result": self.infer(seq, request, packed)}
-            except ValueError as error:
-                results[seq] = {"error": str(error)}
-        return results
-
-
-def pick_request(queue, policy):
-    if policy != "sjf":
-        return 0
-    candidates = []
-    sessions = set()
-    for index, (_, request, _) in enumerate(queue):
+    def header(self, address, item):
+        request = item.request
         op = request["op"]
-        if op not in ("infer", "chat"):
-            break
-        if op == "chat":
-            session = request["session"]
-            if session in sessions:
+        model = list(self.models).index(request["model"]) if op == "infer" else request.get("session", 0)
+        masks = request.get("core_masks")
+        if request.get("core_ratio"):
+            masks = RATIOS[request["core_ratio"]]
+        packed_masks = masks[0] | masks[1] << 4 if masks else SERVE_INHERIT
+        split = request.get("shared_split_kib")
+        split = SERVE_INHERIT if split is None else SERVE_INHERIT - 1 if split == "equal" else 1024 * split
+        profile, rate, policy, dual = (request.get(key) for key in
+                                     ("sram_profile", "hbm_rate", "policy", "vision_execution"))
+        fields = ONLINE_COMMAND.pack(item.id, 0, OPS[op], model, 0,
+                                     SERVE_INHERIT if profile is None else self.profiles.index(profile),
+                                     SERVE_INHERIT if rate is None else rate,
+                                     SERVE_INHERIT if policy is None else ("fifo", "sjf").index(policy),
+                                     SERVE_INHERIT if dual is None else ("serial", "dual").index(dual),
+                                     packed_masks, split)
+        self.dma.write(address + WORD.size, fields[WORD.size:])
+        self.dma.write(address, fields[:WORD.size])
+
+    def cycle(self, pending, slots):
+        pause = self.refresh()
+        if pause:
+            self.dma.write(self.ack_address, WORD.pack(pause))
+            # CFOS polls BRAM here. Rocket sends the notification after HBM measurement.
+            if WORD.unpack(self.channel.receive(WORD.size))[0] != pause:
+                raise RuntimeError("invalid test transport resume")
+            self.refresh()
+        completed = []
+        for index, item in list(slots.items()):
+            address = self.base + index * self.stride
+            if WORD.unpack(self.dma.read(address + 64, WORD.size))[0] == item.id:
+                raw = ONLINE_RESULT.unpack(self.dma.read(address + 64, ONLINE_RESULT.size))
+                identifier, status, count, context, order, _, started, done = raw
+                if identifier != item.id or count > self.max_output:
+                    raise RuntimeError("invalid Rocket result")
+                payload = self.dma.read(address + self.output, count) if count else b""
+                completed.append((item, self.decode(item, status, payload, context, order, started, done)))
+                del slots[index]
+            elif monotonic() - item.published > self.channel.timeout:
+                raise TimeoutError(f"Rocket request {item.id} did not complete")
+        if any(item.request["op"] == "stop" for item, _ in completed):
+            if self.channel.finish():
+                raise RuntimeError("CFOS service exited with an error")
+            return completed
+        for index in range(REQUEST_SLOTS):
+            if index not in slots and pending:
+                item = pending.popleft()
+                item.published = monotonic()
+                slots[index] = item
+                self.header(self.base + index * self.stride, item)
+        for index, item in slots.items():
+            if item.sent or item.payload is None:
                 continue
-            sessions.add(session)
-            cost = 250 * (len(request["tokens"]) + request["max_tokens"])
-        else:
-            cost = {"pointnet": 12, "mobilenet_v2": 28}.get(request["model"], 30)
-        candidates.append((cost, index))
-    return min(candidates)[1] if candidates else 0
+            address = self.base + index * self.stride
+            if item.payload:
+                self.dma.write(address + 128, item.payload)
+            self.dma.write(address + 16, WORD.pack(len(item.payload)))
+            self.dma.write(address + 4, WORD.pack(item.id))
+            item.sent = True
+        return completed
+
+    def decode(self, item, status, payload, context, order, started, done):
+        reply = {"id": item.id, "dispatch_order": order}
+        if status:
+            return reply | {"error": f"Rocket rejected request with status {status}"}
+        request = item.request
+        match request["op"]:
+            case "infer":
+                value = {"model": request["model"], "sample": request.get("sample"), "context": context,
+                         "logits_fp16_hex": payload.hex(), "device_started_cycle": started, "device_done_cycle": done}
+            case "chat":
+                before, after, *tokens = struct.unpack(f"<{len(payload) // 4}I", payload)
+                value = {"session": request["session"], "tokens": tokens, "prefix_before": before, "prefix_after": after}
+            case "reset":
+                value = {"session": request["session"], "prefix_after": 0}
+            case "stop":
+                value = {"stopped": True}
+            case "set":
+                _, rate, profile, version, policy, dual, masks, split, *_ = SERVE_STATE.unpack(payload)
+                value = {"hbm_rate": rate, "sram_profile": self.profiles[profile], "config_version": version,
+                         "policy": ("fifo", "sjf")[policy], "vision_execution": ("serial", "dual")[dual],
+                         "core_masks": [masks & 15, masks >> 4],
+                         "shared_split_kib": "equal" if split == SERVE_INHERIT else split // 1024}
+            case "test":
+                rate, restored, profile, previous, cycles, read, write, rlimited, wlimited = SERVE_BW_REPORT.unpack_from(payload)
+                name = self.profiles[profile]
+                plan = self.plan["profiles"][name]
+                report, cases = read_report(plan, payload[SERVE_BW_REPORT.size:])
+                report["sram"] = {"profile": name, "restored_profile": self.profiles[previous], **plan["resources"]}
+                report["hbm"] = {"supported": self.max_rate is not None, "rate": rate, "restored_rate": restored,
+                                 "scope": "full_experiment_plan", "bus_cycles": cycles, "read_bytes": read,
+                                 "write_bytes": write, "read_limited_cycles": rlimited, "write_limited_cycles": wlimited,
+                                 "observed_bytes_per_kcycle": (read + write) * 1000 / cycles if cycles else None}
+                value = (report, cases)
+        return reply | {"result": value, "elapsed_seconds": monotonic() - item.received}
 
 
 class Service:
     def __init__(self, board):
         self.board = board
-        self.queue = deque()
-        self.ready = asyncio.Event()
-        self.policy = "fifo"
-        self.vision_execution = "serial"
-        self.dispatched = 0
-        self.results = {}
-        self.pending_config = {}
+        self.pending = deque()
+        self.slots = {}
+        self.inflight = {}
+        self.tests = {}
         self.next_id = 0
-        self.active = None
         self.closing = False
         self.stop_replied = asyncio.Event()
         self.error = None
 
-    async def run(self):
-        while not self.error:
-            while not self.queue:
-                self.ready.clear()
-                await self.ready.wait()
-            index = pick_request(self.queue, self.policy)
-            seq, request, future = self.queue[index]
-            del self.queue[index]
-            work = [(seq, request, future)]
-            if self.vision_execution == "dual" and request["op"] == "infer" and self.queue:
-                index = pick_request(self.queue, self.policy)
-                _, candidate, _ = self.queue[index]
-                if candidate["op"] == "infer" and candidate["model"] != request["model"]:
-                    work.append(self.queue[index])
-                    del self.queue[index]
-            self.active = {"id": seq, "op": request["op"]}
-            if len(work) == 2:
-                self.active = {"id": seq, "op": "infer_pair",
-                               "requests": [{"id": key, "model": item["model"]} for key, item, _ in work]}
-            if request["op"] in ("set", "test"):
-                rate = request.get("hbm_rate")
-                self.active["hbm_rate"] = self.board.rate if rate is None else rate
-                self.active["sram_profile"] = request.get("sram_profile") or self.board.profile
-            started = monotonic()
-            try:
-                if len(work) == 2:
-                    replies = await asyncio.to_thread(self.board.execute_pair, *[item[:2] for item in work])
-                else:
-                    value = await asyncio.to_thread(self.board.execute, seq, request)
-                    for option in ("policy", "vision_execution"):
-                        if request.get(option) is not None:
-                            setattr(self, option, request[option])
-                            value[option] = request[option]
-                    replies = {seq: {"result": value}}
-            except (ValueError, IndexError, KeyError) as error:
-                replies = {key: {"error": str(error)} for key, _, _ in work}
-            except (RuntimeError, TimeoutError, OSError) as error:
-                self.error = str(error)
-                replies = {key: {"error": self.error} for key, _, _ in work}
-            ended = monotonic()
-            for key, item, future in work:
-                self.dispatched += 1
-                future.set_result({"id": key, **replies[key], "dispatch_order": self.dispatched,
-                                   "queue_seconds": started - item["received"], "service_seconds": ended - started})
-            self.active = None
-            self.pending_config.pop(seq, None)
-            if request["op"] == "stop" or self.error:
-                break
-        while self.queue:
-            seq, _, result = self.queue.popleft()
-            result.set_result({"id": seq, "error": self.error or "service stopped"})
-
-    async def dispatch(self, request):
+    def register(self, request):
         op = request["op"]
-        if op == "status":
-            return {"active": self.active, "queued": len(self.queue), "policy": self.policy, "error": self.error,
-                    "run_id": self.board.channel.run, "hbm_rate": self.board.rate,
-                    "max_hbm_rate": self.board.max_rate, "config_version": self.board.version,
-                    "sram_profile": self.board.profile, "vision_execution": self.vision_execution,
-                    "sram_profiles": {name: plan["resources"] for name, plan in self.board.profiles.items()},
-                    "pending_config": list(self.pending_config.values())}
-        if op == "wait":
-            key = request["id"]
-            future = self.results[key]
-            result = await asyncio.shield(future)
-            self.results.pop(key, None)
-            return result
-        if op not in ("infer", "chat", "reset", "test", "stop", "set"):
+        if op not in OPS:
             raise ValueError("unknown operation")
-        if self.closing or self.error or len(self.queue) >= 32:
+        if self.closing or self.error or len(self.inflight) >= 32:
             raise ValueError(self.error or "service is busy or stopping")
-        if op == "infer" and (request["model"] not in self.board.models
-                              or type(request["sample"]) is not int or request["sample"] < 0):
-            raise ValueError("invalid model or sample")
-        if op == "test" and len(self.results) >= 32:
+        if op == "test" and len(self.tests) >= 32:
             raise ValueError("collect finished tests before submitting more")
-        rate = request.get("hbm_rate")
-        profile = request.get("sram_profile")
-        policy = request.get("policy")
-        if policy is not None and (op != "set" or policy not in ("fifo", "sjf")):
-            raise ValueError("unknown scheduling policy")
-        execution = request.get("vision_execution")
-        if execution is not None and (op != "set" or execution not in ("serial", "dual")):
-            raise ValueError("unknown vision execution mode")
-        if op in ("chat", "reset"):
-            session = request["session"]
-            if not self.board.llama or type(session) is not int or not 0 <= session < len(self.board.prefix):
-                raise ValueError("invalid Llama session")
-        if op == "chat":
-            text, count = request["text"], request["max_tokens"]
-            if not isinstance(text, str) or not text or type(count) is not int or not 0 < count <= self.board.llama["context"]:
-                raise ValueError("chat requires text and a valid token budget")
-            request["tokens"] = self.board.text.tokenizer.encode(text, add_special_tokens=False)
-        if op == "set" and profile is None and rate is None and policy is None and execution is None:
-            raise ValueError("specify a policy, vision execution mode, SRAM profile, or HBM rate")
-        if op == "set" and profile not in (None, "default") and getattr(self.board, "llama", None):
-            raise ValueError("Llama online service requires the default SRAM profile")
-        if op in ("set", "test") and profile is not None and profile not in self.board.profiles:
+        if op == "infer" and request["model"] not in self.board.models:
+            raise ValueError("unknown model")
+        if op in ("chat", "reset") and (type(request["session"]) is not int or not 0 <= request["session"] < 2):
+            raise ValueError("invalid session")
+        if request.get("sram_profile") not in (None, *self.board.profiles):
             raise ValueError("unknown SRAM profile")
-        if op in ("set", "test") and rate is not None:
-            if self.board.max_rate is None or type(rate) is not int or not 0 <= rate <= self.board.max_rate:
-                raise ValueError("unsupported HBM bandwidth rate")
+        for key, choices in (("policy", ("fifo", "sjf")), ("vision_execution", ("serial", "dual")),
+                             ("core_ratio", RATIOS)):
+            if request.get(key) is not None and request[key] not in choices:
+                raise ValueError(f"unknown {key}")
+        masks = request.get("core_masks")
+        if masks is not None and (not isinstance(masks, list) or len(masks) != 2
+                                  or any(type(mask) is not int or not 0 < mask < 16 for mask in masks)
+                                  or request.get("core_ratio") is not None or masks[0] & masks[1]):
+            raise ValueError("specify two disjoint Quad core masks or a core ratio")
+        for key, limit in (("hbm_rate", SERVE_INHERIT), ("shared_split_kib", 4097)):
+            val = request.get(key)
+            if val is not None and (key != "shared_split_kib" or val != "equal") and (
+                    type(val) is not int or not 0 <= val < limit):
+                raise ValueError(f"invalid {key}")
         self.next_id += 1
-        seq = self.next_id
-        future = asyncio.get_running_loop().create_future()
-        request["received"] = monotonic()
-        self.queue.append((seq, request, future))
-        self.ready.set()
-        if op == "set":
-            pending = {"id": seq, "hbm_rate": rate, "sram_profile": profile}
-            if policy is not None:
-                pending["policy"] = policy
-            if execution is not None:
-                pending["vision_execution"] = execution
-            self.pending_config[seq] = pending
+        item = Pending(self.next_id, request, asyncio.get_running_loop().create_future(), monotonic(),
+                       None if op in ("infer", "chat") else b"")
+        self.inflight[item.id] = item
+        self.pending.append(item)
         if op == "test":
-            self.results[seq] = future
-            return {"test_id": seq}
-        if op == "stop":
-            self.closing = True
-        return await asyncio.shield(future)
+            self.tests[item.id] = item.future
+        self.closing = op == "stop"
+        return item
+
+    async def run(self):
+        try:
+            while True:
+                # A single transport owner performs each board cycle.
+                for item, reply in await asyncio.to_thread(self.board.cycle, self.pending, self.slots):
+                    self.inflight.pop(item.id)
+                    item.future.set_result(reply)
+                    if item.request["op"] == "stop":
+                        return
+                await asyncio.sleep(.002)
+        except (ValueError, RuntimeError, OSError, TimeoutError) as error:
+            self.error = str(error)
+            for item in self.inflight.values():
+                if not item.future.done():
+                    item.future.set_result({"id": item.id, "error": self.error})
 
     async def client(self, reader, writer):
-        request = {}
+        item = None
         try:
-            message = json.loads(await reader.readline())
-            if not isinstance(message, dict):
+            request = json.loads(await reader.readline())
+            if not isinstance(request, dict):
                 raise ValueError("expected a request object")
-            request = message
-            reply = await self.dispatch(request)
-        except (ValueError, KeyError, TypeError) as error:
+            op = request["op"]
+            if op == "status":
+                reply = self.board.snapshot | {"error": self.error, "pending_config": [
+                    {"id": item.id, **{key: value for key, value in item.request.items() if key != "op"}}
+                    for item in self.inflight.values() if item.request["op"] == "set"
+                ]}
+            elif op == "wait":
+                reply = await asyncio.shield(self.tests[request["id"]])
+                self.tests.pop(request["id"], None)
+            else:
+                item = self.register(request)
+                if item.payload is None:
+                    writer.write(json.dumps({"prepare": self.board.client_info}).encode() + b"\n")
+                    await writer.drain()
+                    packed = base64.b64decode((await reader.readline()).strip(), validate=True)
+                    if len(packed) > self.board.output - 128:
+                        raise ValueError("input exceeds transport capacity")
+                    item.payload = packed
+                reply = {"test_id": item.id} if op == "test" else await asyncio.shield(item.future)
+        except (ValueError, KeyError, TypeError, OSError) as error:
             reply = {"error": str(error)}
+        finally:
+            if item and item.payload is None:
+                item.payload = b""
         try:
             writer.write(json.dumps(reply).encode() + b"\n")
             await writer.drain()
@@ -371,14 +275,14 @@ class Service:
             pass
         finally:
             writer.close()
-            if request.get("op") == "stop" and "result" in reply:
+            if item and item.request["op"] == "stop":
                 self.stop_replied.set()
 
 
 async def listen(service, path):
     mode = os.umask(0o177)
     try:
-        server = await asyncio.start_unix_server(service.client, path)
+        server = await asyncio.start_unix_server(service.client, path, limit=LOCAL_LIMIT)
     finally:
         os.umask(mode)
     try:
@@ -391,7 +295,6 @@ async def listen(service, path):
     if service.error:
         raise RuntimeError(service.error)
 
-
 def start(args):
     if args.socket.exists() or args.socket.is_symlink():
         raise ValueError(f"socket path already exists: {args.socket}")
@@ -402,10 +305,6 @@ def start(args):
         if image.find(app_marker(plan_bytes).encode()) < 0:
             raise ValueError("service ELF does not match its manifest")
     plan = json.loads(plan_bytes)
-    text = None
-    if "llama" in plan:
-        from .serve_llama import TextInput
-        text = TextInput(args.data / "llama_3_2_1b", args.checkpoint, plan["llama"])
     sys.path.insert(0, str(CFOS))
     from cfos import Session
     from console import open_console
@@ -418,7 +317,7 @@ def start(args):
         image = parse(stream, layout)
         session = Session(XDMA(stack, args.device), layout)
         with open_console(session, stream, image, BUFFER_BYTES, args.timeout) as channel:
-            board = Board(channel, args.data, plan, text)
+            board = Board(channel, args.data, plan, args.checkpoint)
             asyncio.run(listen(Service(board), args.socket))
 
 
@@ -427,12 +326,43 @@ def pack(args):
     pack_profiles(args.build, args.models, args.data, target, args.limits, with_llama=not args.vision_only)
 
 
+def encode_input(request, info):
+    source = Path(info["data"])
+    if request["op"] == "infer":
+        model = request["model"]
+        adapter = MODELS[model]
+        folder = source / model
+        raw = export.read_sample(folder, adapter.read_manifest(folder), "inputs", request["sample"])
+        return export.pack_input(adapter, raw, info["models"][model]["serve_input"]), None
+    if info["llama"] is None:
+        raise ValueError("Llama is unavailable")
+    from .serve_llama import TextInput
+    text = TextInput(source / "llama_3_2_1b", Path(info["checkpoint"]), info["llama"])
+    tokens = text.tokenizer.encode(request["text"], add_special_tokens=False)
+    return struct.pack(f"<{len(tokens) + 1}I", request["max_tokens"], *tokens), text.tokenizer
+
+
 async def call(path, request):
-    reader, writer = await asyncio.open_unix_connection(path)
+    reader, writer = await asyncio.open_unix_connection(path, limit=LOCAL_LIMIT)
     try:
-        writer.write(json.dumps(request).encode() + b"\n")
+        sent = dict(request)
+        sent.pop("text", None)
+        sent.pop("max_tokens", None)
+        writer.write(json.dumps(sent).encode() + b"\n")
         await writer.drain()
-        return json.loads(await reader.read())
+        reply = json.loads(await reader.readline())
+        if "prepare" in reply:
+            try:
+                payload, tokenizer = await asyncio.to_thread(encode_input, request, reply["prepare"])
+            except (ValueError, KeyError, OSError, struct.error) as error:
+                return {"error": str(error)}
+            writer.write(base64.b64encode(payload) + b"\n")
+            await writer.drain()
+            reply = json.loads(await reader.readline())
+            if tokenizer and "result" in reply:
+                result = reply["result"]
+                result["text"] = tokenizer.decode(result["tokens"], skip_special_tokens=True)
+        return reply
     finally:
         writer.close()
 
@@ -469,6 +399,9 @@ def main():
     settings = config.add_parser("set")
     settings.add_argument("--policy", choices=("fifo", "sjf"))
     settings.add_argument("--vision-execution", choices=("serial", "dual"))
+    settings.add_argument("--core-ratio", choices=RATIOS)
+    settings.add_argument("--core-masks", nargs=2, type=lambda value: int(value, 0))
+    settings.add_argument("--shared-split-kib", type=lambda value: value if value == "equal" else int(value))
     chat = ops.add_parser("chat")
     chat.add_argument("text")
     chat.add_argument("--session", type=int, default=0)
@@ -478,7 +411,7 @@ def main():
         command.add_argument("--hbm-rate", type=hbm_rate)
         command.add_argument("--sram-profile")
     infer = ops.add_parser("infer")
-    infer.add_argument("model", choices=DEFAULT_PAIR)
+    infer.add_argument("model", choices=SERVE_MODELS)
     infer.add_argument("sample", type=int)
     ops.add_parser("wait").add_argument("id", type=int)
     args = parser.parse_args()

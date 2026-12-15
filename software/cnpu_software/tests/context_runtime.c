@@ -113,7 +113,7 @@ int main(void)
     const struct cfos_args args = {.input = input, .output = output};
     struct report report = {0};
     struct scenario_report result = {0};
-    assert(run_scenario(&report, &result, &scenario, &args, NULL) == 0);
+    assert(run_scenario(&report, &result, &scenario, &args) == 0);
     assert(donated == 1 && took == 1 && overlap_seen > 0);
     assert(result.window.stream[0].completed_iters > result.window.stream[1].completed_iters);
     assert(result.phase[1].stream[1].completed_iters >= 2);
@@ -124,25 +124,11 @@ int main(void)
     assert(!commit(0, &outside));
     assert(!owned[0]);
 
-    const struct scenario online = {
-        .phase = {{{2, 3, 0, 0}, {3, 12, 1 << 20, 16}}},
-        .min_iters = 1, .output = {0, 64},
-    };
-    struct pair_stats pair = {0};
-    result = (struct scenario_report){0};
-    assert(run_scenario(&report, &result, &online, &args, &pair) == 0);
-    for (unsigned i = 0; i < 2; ++i) {
-        assert(result.window.stream[i].completed_iters == 1);
-        assert(result.window.stream[i].completed_segs == 1);
-    }
-    assert(pair.overlap_observed && pair.done_cycles[0] < pair.done_cycles[1]);
-    assert(pair.done_cycles[1] <= pair.elapsed_cycles && !owned[0] && !owned[1]);
-
     fail_donor = 1;
     peer_finished = 0;
     struct report fault = {0};
     struct scenario_report fault_result = {0};
-    assert(run_scenario(&fault, &fault_result, &online, &args, &pair) == CONTEXT_FAULT);
+    assert(run_scenario(&fault, &fault_result, &scenario, &args) == CONTEXT_FAULT);
     assert(fault.status == CNPU_JOB_FAULT && peer_finished == 1);
     assert(!owned[0] && !owned[1]);
 }

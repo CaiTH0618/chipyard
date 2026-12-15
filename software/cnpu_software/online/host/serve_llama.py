@@ -2,8 +2,6 @@
 import hashlib
 import json
 
-import numpy as np
-
 from offline.backend.resources import Limits
 from offline.bundle import file_digest
 from offline.models import llama_3_2_1b as llama
@@ -15,6 +13,11 @@ SESSIONS = 2
 
 
 def pack_llama(path, source, target):
+    manifest = llama.read_manifest(source)
+    embedding = manifest["input_preprocessing"]["embedding_weight"]
+    embedding_path = source / embedding["file"]
+    if file_digest(embedding_path) != embedding["sha256"]:
+        raise ValueError("Llama embedding checksum mismatch")
     folder = path.parent / "llama"
     windows = ResidentWindows(source, target, Limits(), folder)
     packets = WindowPackets.from_windows(windows)
@@ -36,7 +39,9 @@ def pack_llama(path, source, target):
             rows.append((prefix, length, int(score), segments, bindings, groups,
                          rel_bytes, program_bytes, len(constants), *offsets))
     header = path / "serve_llama_assets.h"
-    header.write_text(f"#define SERVE_LLAMA_CONTEXT {CONTEXT}\n"
+    header.write_text(f"#define SERVE_LLAMA_BOS 128000u\n"
+                      f"#define SERVE_LLAMA_EOS {manifest['llama']['eos_token_id']}u\n"
+                      f"#define SERVE_LLAMA_CONTEXT {CONTEXT}\n"
                       f"#define SERVE_LLAMA_SESSIONS {SESSIONS}\n"
                       f"#define SERVE_LLAMA_WORK {WORK_BYTES}\n"
                       f"#define SERVE_LLAMA_WEIGHT_BYTES {windows.bytes}ULL\n"
@@ -44,9 +49,14 @@ def pack_llama(path, source, target):
                       + "".join("    {" + ", ".join(map(str, row)) + "},\n" for row in rows) + "};\n")
     with (path / "assets.S").open("a") as assembly:
         for section, symbol, file in ((".rodata.cnpu", "llama_windows", binary),
+                                      (".cnpu.weights", "llama_embedding", embedding_path),
                                       (".cnpu.weights", "llama_weights", windows.image)):
             assembly.write(f'.section {section},"a",@progbits\n.balign 64\n.global {symbol}\n'
                            f'{symbol}:\n.incbin {json.dumps(str(file.resolve()))}\n')
+    with (path / "assets.S").open("a") as assembly:
+        for name in ("llama_embedding", "llama_weights"):
+            assembly.write(f'.section .rodata.cnpu,"a",@progbits\n.balign 8\n'
+                           f'.global {name}_address\n{name}_address:\n.quad {name}\n')
     return {"context": CONTEXT, "sessions": SESSIONS, "windows": len(keys),
             "window_bytes": binary.stat().st_size, "window_sha256": file_digest(binary),
             "weight_sha256": windows.sha256, "cache_bytes": CACHE_BYTES,
@@ -63,8 +73,4 @@ class TextInput:
             if file_digest(checkpoint / name) != manifest["source"]["files_sha256"][name]:
                 raise ValueError(f"Llama tokenizer asset differs from export: {name}")
         self.tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
-        embedding = manifest["input_preprocessing"]["embedding_weight"]
-        self.embedding = np.memmap(source / embedding["file"], "<f2", "r", shape=tuple(embedding["shape"]))
-        if hashlib.sha256(self.embedding).hexdigest() != embedding["sha256"]:
-            raise ValueError("Llama embedding checksum mismatch")
         self.eos = manifest["llama"]["eos_token_id"]

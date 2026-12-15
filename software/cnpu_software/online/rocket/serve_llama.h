@@ -3,17 +3,8 @@
 
 #include <stdint.h>
 
-struct serve_llama_request {
-    uint32_t prefix, rows, score;
-};
-
-struct serve_llama_reply {
-    uint32_t prefix, token;
-};
-
-void *serve_llama_input(void);
-int serve_llama_window(unsigned session, const struct serve_llama_request *request,
-                       struct serve_llama_reply *reply);
+int serve_llama_turn(unsigned session, const uint32_t *tokens, unsigned count,
+                     uint32_t *output, uint32_t *bytes);
 int serve_llama_rewind(unsigned session, unsigned prefix);
 
 #endif
