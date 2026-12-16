@@ -7,6 +7,7 @@ from ..backend.tiling import partition
 from . import export
 
 SEGMENT_CUTS = ("bmm", "bmm_1", "amax_2")
+SERVE_CUTS = SEGMENT_CUTS[:2]
 CHECKPOINTS = {"bmm", "bmm_1", "amax", "amax_1", "amax_2"}
 
 

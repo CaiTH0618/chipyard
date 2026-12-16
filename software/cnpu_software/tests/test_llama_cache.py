@@ -1,4 +1,8 @@
 import hashlib
+import ctypes
+import math
+import os
+import subprocess
 from io import BytesIO
 from pathlib import Path
 import struct
@@ -9,22 +13,95 @@ from unittest.mock import patch
 import numpy as np
 
 from offline.backend.binder import RELOCATION, write_relocations
-from offline.backend.kernels.attention import causal_grouped
+from offline.backend.contract import write_c_header
+from offline.backend.kernels.attention import causal_grouped, function_table
 from offline.backend.kernels.matmul import Tensor
 from offline.backend.kernels.streamed_matmul import PackedWeight, emit
-from offline.backend.program import INPUT, LD, OUTPUT, WEIGHTS, WORK, Program
+from offline.backend.program import DMA_COPY_1D, DMA_COPY_2D, INPUT, LD, OUTPUT, WEIGHTS, WORK, Program
 from offline.backend.resources import Limits
 from offline.backend.tiling import Tile
 from offline.llama_sequence import Dialogue, drive_dialogue
 from offline.models.llama_3_2_1b import CACHE_PITCH, CACHE_TOKENS, TOKENS, Window
 from offline.sim.interpreter import Interpreter
 from online.host.llama import NO_TOKEN, pack
-from online.host.wire import WIRE
+from online.host.wire import WIRE, write_header
 
 from cnpu_fixtures import decode, quad
 
 
 class TestLlamaCache(unittest.TestCase):
+    def test_rocket_attention_reads_only_live_rows(self):
+        class Image(ctypes.Structure):
+            _fields_ = [("data", ctypes.c_void_p), ("bytes", ctypes.c_uint32)]
+
+        source = Path(__file__).resolve().parents[1] / "online/rocket/serve_llama_attention.c"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_c_header(root / "cnpu_contract.h")
+            write_header(root / "cnpu_wire.h")
+            (root / "assets.h").write_text("#define SERVE_HAS_LLAMA 1\n")
+            library = root / "attention.so"
+            subprocess.run([os.environ.get("HOST_CC", "cc"), "-shared", "-fPIC", "-O2", "-Wall", "-Wextra",
+                            "-Werror", "-I", tmp, str(source), "-o", str(library)], check=True)
+            lib = ctypes.CDLL(str(library))
+            lib.llama_attention_prepare.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_size_t,
+                                                   ctypes.POINTER(Image)]
+            lib.llama_attention_bind.argtypes = [ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint32)]
+            lib.llama_attention_bind.restype = None
+            self.assertNotEqual(lib.llama_attention_prepare(1024, 1, 0, (Image * 4)()), 0)
+            for prefix, rows in ((0, 1), (10, 1), (125, 5), (1023, 1), (992, 32)):
+                with self.subTest(prefix=prefix, rows=rows):
+                    self.check_rocket_attention(lib, Image, prefix, rows)
+
+    def check_rocket_attention(self, lib, Image, prefix, rows):
+        target = Limits().effective_target(quad())
+        rng = np.random.default_rng(43)
+        keys, width = prefix + rows, 64
+        q = rng.normal(0, .3, (rows, 32, width)).astype("<f2")
+        k = rng.normal(0, .3, (keys, 8, width)).astype("<f2")
+        v = rng.normal(0, .3, (keys, 8, width)).astype("<f2")
+        work = bytearray(q.tobytes() + k.tobytes() + v.tobytes() + bytes(q.nbytes))
+        lut = function_table(-256, -4, math.exp, above=0x3c00).ljust(1056, b"\0")
+        machine = Interpreter(target, (lut, b"", work))
+        offsets = (ctypes.c_uint32 * 4)(0, q.nbytes, q.nbytes + k.nbytes, q.nbytes + k.nbytes + v.nbytes)
+        cores = (Image * 4)()
+        self.assertEqual(lib.llama_attention_prepare(prefix, rows, machine.bases[WEIGHTS], cores), 0)
+        lib.llama_attention_bind(machine.bases[WORK], offsets)
+        programs = {}
+        for role, core in enumerate(cores):
+            image = ctypes.string_at(core.data, core.bytes)
+            sites = {}
+            for offset in range(16, 80, 16):
+                _, _, start, size, _ = struct.unpack_from("<HHIII", image, offset)
+                for word, in struct.iter_unpack("<Q", image[start:start + size]):
+                    if word & 255 in (DMA_COPY_1D, DMA_COPY_2D):
+                        site = word >> 8
+                        address, = struct.unpack_from("<Q", image, site)
+                        sites[site] = WEIGHTS if address == machine.bases[WEIGHTS] else WORK
+            programs[role] = machine.decode(image, sites)
+            reads = 0
+            for (stream, _, _), (region, bus, _, size, count, _, pitch) in programs[role].copies.items():
+                if stream == LD and region == WORK and offsets[1] <= bus < offsets[3]:
+                    end = offsets[2] if bus < offsets[2] else offsets[3]
+                    self.assertLessEqual(bus + (count - 1) * pitch + size, end)
+                    reads += size * count
+            self.assertEqual(reads, 512 * sum(prefix + min(row + 4, rows) for row in range(0, rows, 4)))
+        # Audit all four images at the maximum shape, and execute one of them.
+        if rows == 32:
+            programs = {0: programs[0]}
+        machine.execute_group(programs)
+        q = q.astype(np.float32).reshape(rows, 8, 4, width)
+        scores = np.einsum("rghd,kgd->rghk", q, k.astype(np.float32)) / np.sqrt(width)
+        future = np.arange(keys) > (prefix + np.arange(rows))[:, None, None, None]
+        scores = np.where(future, -np.inf, scores)
+        probabilities = np.exp(scores - scores.max(axis=-1, keepdims=True))
+        probabilities /= probabilities.sum(axis=-1, keepdims=True)
+        expected = np.einsum("rghk,kgd->rghd", probabilities, v.astype(np.float32))
+        actual = np.frombuffer(work, "<f2", offset=offsets[3]).reshape(q.shape)
+        if rows == 32:
+            actual, expected = actual[:, :2], expected[:, :2]
+        np.testing.assert_allclose(actual, expected, atol=3e-4, rtol=0.02)
+
     def test_nonoverlapping_cache_windows(self):
         size = CACHE_TOKENS * CACHE_PITCH
         self.assertEqual(list(Window(0, 32).cache(16).values()), list(range(0, 32 * size, size)))

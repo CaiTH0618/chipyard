@@ -1,6 +1,13 @@
 #include "serve_scheduler.h"
 #include "serve_wire.h"
 
+int serve_should_yield(unsigned policy, int resize, int ready_vision, int peer_can_run,
+                       unsigned prior_yields, unsigned waiting_cost, unsigned running_cost)
+{
+    return policy == 2 && (resize || (ready_vision && !peer_can_run
+                                     && prior_yields < 2 && waiting_cost < running_cost));
+}
+
 int serve_choose(const struct serve_candidate *requests, unsigned count, unsigned sjf, unsigned running)
 {
     uint32_t boundary = UINT32_MAX, best_id = UINT32_MAX, best_cost = UINT32_MAX;

@@ -5,7 +5,7 @@ import math
 import numpy as np
 
 from ..contract import VALUES
-from ..program import LD, ST, VPU, WEIGHTS
+from ..program import LD, ROPE, ST, VPU, WEIGHTS
 
 
 def tables(head_dim, positions, theta, scaling):
@@ -25,7 +25,7 @@ def emit(program, weights, src, dst, tile, *, head_dim, coefficients):
         raise ValueError("rotary half-head exceeds VPU width")
     width = head_dim * 2
     cos, sin = width, 2 * width
-    table = weights(coefficients)
+    table_region, table = (ROPE, 0) if coefficients is None else (WEIGHTS, weights(coefficients))
 
     def vector(op, reg, operands, *, wide=False):
         program.vector(VALUES[op], reg, half, operands, wide=wide)
@@ -35,7 +35,7 @@ def emit(program, weights, src, dst, tile, *, head_dim, coefficients):
         for head in range(tile.col_start, tile.col_stop, head_dim):
             program.wait(LD, ST, ticket)
             if head == tile.col_start:
-                program.dma(LD, WEIGHTS, table + row * 2 * width, cos, 2 * width)
+                program.dma(LD, table_region, table + row * 2 * width, cos, 2 * width)
             src.dma_rows(program, LD, row, 1, 0, col=2 * head, size=width)
             program.post(LD)
             ticket += 1

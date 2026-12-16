@@ -75,7 +75,7 @@ static int valid_groups(const struct chat_request *req)
     };
     for (unsigned i = 0; i < req->groups; ++i) {
         const struct patch_group *group = &groups[i];
-        if (group->symbol >= SYMBOLS || group->reserved
+        if (group->symbol > EVENT || group->reserved
                 || group->max_addend >= bounds[group->symbol]
                 || group->offset % 16 || group->offset > req->relocation_bytes
                 || !group->count || group->count > (req->relocation_bytes - group->offset) / 16)

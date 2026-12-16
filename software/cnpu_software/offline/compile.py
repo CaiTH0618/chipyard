@@ -11,7 +11,7 @@ from .backend.audit import private_end
 from .backend.kernels.matmul import Tensor
 from .backend.kernels import reduction
 from .backend.binder import write_relocations
-from .backend.program import INPUT, OUTPUT, SHARED_BUS, WORK, Program
+from .backend.program import INPUT, KV_APPEND, OUTPUT, SHARED_BUS, WORK, Program
 from .backend.resources import Limits
 from .backend.schedule import prefer_shared, stage_inputs
 from .backend.segments import compose, partition_stages, place_activations
@@ -22,12 +22,16 @@ from .models import MODELS
 
 
 def compile_bundle(model_name, source, target, output, *, fuse=True, layout="resident", limits=None,
-                   configurations=None, validation_layers=None, window=None, resident_weights=None):
+                   configurations=None, validation_layers=None, window=None, resident_weights=None,
+                   runtime_context=0, serve=False):
     limits = limits if limits is not None else Limits()
     physical = target
     target = limits.effective_target(physical)
     capacities = limits.shared_spm_lease_sizes_bytes
     adapter = MODELS[model_name]
+    if runtime_context and (resident_weights is None or window is None or model_name != "llama_3_2_1b"
+                            or window.prefix or not window.rows <= runtime_context <= adapter.CACHE_TOKENS):
+        raise ValueError("runtime context requires a resident Llama template at prefix zero")
     manifest = adapter.read_manifest(source)
     features = {}
     if validation_layers is not None:
@@ -40,7 +44,7 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
         if (model_name != "llama_3_2_1b" or window is None or validation_layers is not None
                 or (source, physical, limits) != resident_weights.contract):
             raise ValueError("resident weights require a matching full-model Llama window")
-        stages = list(resident_weights.lower(window))
+        stages = list(resident_weights.lower(window, runtime_context=runtime_context))
     requested = configurations or {cores: capacities for cores in range(1, target.cores + 1)}
     if any(not 1 <= cores <= target.cores or not leases or not set(leases) <= set(capacities)
            for cores, leases in requested.items()):
@@ -119,22 +123,43 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
 
             if layout != "short":
                 cuts = {stage.name for stage in stages[:-1]}
-                parts = partition_stages(stages, (name for name in adapter.SEGMENT_CUTS if name in cuts))
+                split = getattr(adapter, "SERVE_CUTS", adapter.SEGMENT_CUTS) if serve else adapter.SEGMENT_CUTS
+                if serve and not set(split) <= cuts:
+                    raise ValueError("missing service subgraph boundary")
+                if runtime_context:
+                    boundaries = set(split) | set(adapter.ATTENTION_CUTS)
+                    for i, stage in enumerate(stages):
+                        if stage.kind == "scaled_dot_product_attention":
+                            boundaries.update((stages[i - 1].name, stage.name))
+                    split = [stage.name for stage in stages if stage.name in boundaries]
+                parts = partition_stages(stages, (name for name in split if name in cuts))
                 for stage in stages:
                     region = OUTPUT if stage.name == output_name and not cache_only else WORK
                     if stage.name in cache:
-                        dst = Tensor(stage.rows, stage.cols, WORK, cache[stage.name] + window.prefix * adapter.CACHE_PITCH)
+                        dst = Tensor(stage.rows, stage.cols, KV_APPEND if runtime_context else WORK,
+                                     cache[stage.name] + window.prefix * adapter.CACHE_PITCH)
                     else:
                         dst = Tensor(stage.rows, stage.cols, region, work_bytes if region == WORK else 0)
                     if region == WORK and stage.name not in cache:
-                        work_bytes += dst.size(target)
+                        work_bytes += (Tensor(adapter.TOKENS, stage.cols, WORK).size(target)
+                                       if runtime_context else dst.size(target))
                     tensors[stage.name] = dst
                 last_use = {name: i for i, part in enumerate(parts) for stage in part for name in stage.inputs}
+                if serve:
+                    for i, part in enumerate(parts[:-1]):
+                        crossing = [s.name for earlier in parts[:i + 1] for s in earlier
+                                    if last_use.get(s.name, -1) > i]
+                        if crossing != [part[-1].name] or tensors[crossing[0]].region != WORK:
+                            raise ValueError(f"invalid HBM handoff at {part[-1].name}: {crossing}")
                 for i, part in enumerate(parts):
                     outputs = [stage.name for stage in part]
                     inside = set(outputs)
                     upstream = sorted({src for stage in part for src in stage.inputs if src not in inside})
                     live_out = [name for name in outputs if last_use.get(name, -1) > i or name == output_name]
+                    if runtime_context and part[0].kind == "scaled_dot_product_attention":
+                        # Rocket builds this segment once per chunk and binds each layer's HBM addresses.
+                        segments.append({"attention": [tensors[name].offset for name in (*part[0].inputs, outputs[0])]})
+                        continue
                     external = set(live_out) | adapter.CHECKPOINTS | cache.keys()
                     variants = []
                     for cores, leases in requested.items():
@@ -257,6 +282,8 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
                         for name, tensor in tensors.items()},
             "segments": segments, "images": images, "bindings": bindings,
         }
+        if serve:
+            bundle["service_subgraphs"] = True
         if validation_layers is not None:
             bundle["validation_layers"] = validation_layers
         if packed_weight_blocks:

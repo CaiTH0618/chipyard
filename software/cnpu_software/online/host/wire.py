@@ -49,7 +49,7 @@ def write_header(path):
     path.write_text("\n".join((*lines, "#endif", "")))
 
 SERVE_MAGIC = 0x37565253
-SERVE_READY, SERVE_INFER, SERVE_TEST, SERVE_STOP, SERVE_SET, SERVE_CHAT, SERVE_RESET = range(7)
+SERVE_READY, SERVE_INFER, SERVE_TEST, SERVE_STOP, SERVE_SET, SERVE_CHAT, SERVE_RESET, SERVE_REBALANCE = range(8)
 SERVE_INHERIT = (1 << 32) - 1
 SERVE_BW_REPORT = struct.Struct("<4I5Q")
 SERVE_MESSAGE = struct.Struct("<5I")
@@ -65,6 +65,7 @@ def write_serve_header(path, input_sizes):
         "SERVE_MAGIC": SERVE_MAGIC, "SERVE_INFER": SERVE_INFER,
         "SERVE_TEST": SERVE_TEST, "SERVE_STOP": SERVE_STOP,
         "SERVE_CHAT": SERVE_CHAT, "SERVE_RESET": SERVE_RESET, "SERVE_SET": SERVE_SET,
+        "SERVE_REBALANCE": SERVE_REBALANCE,
         "SERVE_INHERIT": f"{SERVE_INHERIT}u", "REQUEST_SLOTS": REQUEST_SLOTS,
         "SERVE_INPUT_SIZES": "{" + ", ".join(map(str, input_sizes)) + "}",
     }
@@ -74,7 +75,7 @@ struct online_command {
     uint32_t id, ready, op, model, bytes, profile, rate, policy, dual, masks, split;
 };
 struct online_result {
-    uint32_t id, status, bytes, context, order, reserved;
+    uint32_t id, status, bytes, context, order, transitions;
     uint64_t started, done;
 };
 struct serve_state {

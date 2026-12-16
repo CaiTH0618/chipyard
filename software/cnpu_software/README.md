@@ -111,6 +111,7 @@ SRAM 配置及其摘要。软件限制适用于通过该编译/打包流程提�
 | 装载期 | 0 `WEIGHTS`、2 `WORK` | u64 HBM 地址 |
 | 请求期 | 1 `INPUT`、3 `OUTPUT` | u64 HBM 地址 |
 | 运行期 | 4 `SHARED_BUS`、5 `SHARED_LOCAL`、6 `EVENT` | u64 总线地址、u32 SRAM 偏移、u16 Event ID |
+| Llama 批次 | 7 `KV_APPEND`、8 `ROPE` | u64 HBM 地址，仅常驻 Llama 绑定 |
 
 每次写入为 `符号绑定值 + 记录加数`。动态绑定值依次为租约基址、租约相对整块 SharedSPM 的偏移、镜像的事件编号基值（上下文运行时为 0）。绑定器只扫描变化的符号组，在已装载镜像上原地写入。镜像提交后到对应上下文 ACK 之前保持只读。同时在途的不同绑定使用独立实例。EVENT 字段可能位于非自然对齐的字节偏移，板端应逐字节写入或修改对齐指令字的相应位。
 
@@ -373,8 +374,8 @@ make -C tests/vcu128_cnpu_mxu_run llama-cache \
 
 ## CNPU 常驻服务
 
-在 Chipyard 环境中构建 `make -C software/cnpu_software serve-app`。该入口使用已有的
-PointNet、MobileNetV2、ResNet50 和 ViT-B/16 模型包，产物位于 `build/cnpu_software/serve/online/`。
+在 Chipyard 环境中构建 `make -C software/cnpu_software serve-app`。该入口从导出数据生成
+四个视觉模型的服务模型包，产物位于 `build/cnpu_software/serve/online/`。
 Host Python 需要 NumPy 和 CFOS 的 `pyelftools`，板端需要支持 console 的 CFOS。
 从 `software/cnpu_software` 启动服务，其他终端使用同一目录或传入同一个绝对
 `--socket` 路径。
@@ -433,7 +434,12 @@ python3 -B -m online.host.serve test --sram-profile private-256k --hbm-rate off
 
 `serve-app` 同时装载四个视觉模型和 Llama 3.2 1B。Host 的 Python 环境需提供
 `transformers`，启动时用 `--checkpoint` 指定与导出一致的 tokenizer。
-服务预装 64 token 上下文内的单 token 窗口程序，以及用于首段的 32 token 窗口。
+服务预装 1–32 token 的程序模板，支持每会话 1024 token 的上下文。Rocket 按实际输入长度
+选择模板，超过 32 token 才分批预填充，只有最后一批计算词表分数。生成阶段仍逐 token
+执行。预填充和生成都从会话的有效 KV 长度绑定 RoPE 位置和 KV 写入地址。
+Rocket 每批生成一次注意力程序，各层复用并绑定自己的张量地址。注意力按至多 128 行的块
+读取有效 K/V，尾块使用实际行数，softmax 覆盖整个有效范围。同组较早的查询只屏蔽组尾的未来位置。
+`chat` 的 `rocket_cycles` 分别记录整轮、镜像复制及重定位、批次准备、CNPU 提交及等待的 Rocket 周期。
 CLI 将文本编码为 token，并通过 Host 提交整轮请求。Rocket 从驻留嵌入表取数，
 执行分窗和生成循环，并在整轮成功时提交 KV 位置。CLI 将返回的 token 解码成文字。
 
@@ -443,7 +449,7 @@ python3 -B -m online.host.serve reset 0
 python3 -B -m online.host.serve config set --policy sjf
 ```
 
-两个会话槽编号为 0 和 1，分别保留自己的 KV 状态。上下文预算包含历史、输入和
+两个会话槽编号为 0 和 1，分别保留自己的 KV 状态。1024 token 的上下文预算包含历史、输入和
 本轮生成上限。Llama 在线执行使用 `default` SRAM 档位，独占视觉测试仍可临时使用其他
 已装载档位。SJF 在同一批次中选择预计耗时最短的请求，测试、配置变更和同一会话顺序
 仍是派发约束。结果包含 Rocket 派发序号，以及从 Host 受理到收到结果的耗时。
@@ -481,3 +487,22 @@ VCU128 视觉版实测覆盖了三种核配比预设、`1:1` 和 `1:2` 显式掩
 两个上下文都能在对侧忙时接入新请求、回传结果后再接下一条。同模型并发的 logits
 与独跑结果逐字节一致，独占测试前后按请求边界交接。
 混合版在同一服务中通过 SJF 双路、两侧补单、独占测试和 Llama 跨测试 KV 续接。
+
+### 子图抢占与在线资源重分配
+
+常驻服务使用 PointNet 3 段、MobileNetV2 4 段、ResNet50 6 段、ViT-B/16 24 段；
+Llama 每批使用 32 段，需要词表分数时加一个完整的最终 RMSNorm 和词表投影子图。
+Llama 注意力子图内部连续提交 Q/K/V 与 RoPE、动态注意力、输出投影与残差；只在残差写回之后交接。
+
+```sh
+python3 -B -m online.host.serve config set --policy preempt --vision-execution dual --core-ratio 2:2
+python3 -B -m online.host.serve config rebalance --core-ratio 1:3 --shared-split-kib 256
+```
+
+`preempt` 允许更短的已就绪视觉请求在子图边界插入。暂停请求保留自己的 HBM 工作区和执行进度。
+`config rebalance` 在两路已提交的视觉子图完成并释放租约后应用新的核掩码和共享内存配额，
+未完成请求用匹配的变体从下一子图继续。全局 `config set` 与独占 `test` 仍等待前序完整请求结束。
+Llama 在四核子图边界让出板卡，恢复时继续使用四核和原批次的有效 KV 范围。
+推理回包可查看 `subgraph_transitions` 和 `core_masks_used`。视觉的 `longest_subgraph`
+记录板端提交后到完成轮询的周期；Llama 的同名字段包含整个调度子图内的镜像绑定、
+提交和等待（注意力子图包含三次硬件提交）。这两个耗时口径不能直接横向比较。

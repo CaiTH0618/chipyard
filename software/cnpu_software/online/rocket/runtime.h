@@ -5,8 +5,13 @@
 #include <stdint.h>
 #include "cnpu_wire.h"
 
-enum symbol { WEIGHTS, INPUT, WORK, OUTPUT, SHARED_BUS, SHARED_LOCAL, EVENT, SYMBOLS };
-enum phase { LOAD = 0x05, REQUEST = 0x0a, DYNAMIC = 0x70 };
+enum symbol { WEIGHTS, INPUT, WORK, OUTPUT, SHARED_BUS, SHARED_LOCAL, EVENT, KV_APPEND, ROPE, SYMBOLS };
+enum phase {
+    LOAD = (1 << WEIGHTS) | (1 << WORK),
+    REQUEST = (1 << INPUT) | (1 << OUTPUT),
+    DYNAMIC = (1 << SHARED_BUS) | (1 << SHARED_LOCAL) | (1 << EVENT),
+    LLAMA_WINDOW = (1 << KV_APPEND) | (1 << ROPE),
+};
 #define NONE UINT32_MAX
 
 struct patch_state {

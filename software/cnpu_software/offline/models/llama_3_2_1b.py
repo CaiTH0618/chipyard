@@ -13,6 +13,7 @@ from . import export
 TOKENS, HIDDEN, HEAD_DIM, HEADS, KV_HEADS = 32, 2048, 64, 32, 8
 LAYERS, INTERMEDIATE, VOCAB = 16, 8192, 128256
 SEGMENT_CUTS = tuple(f"layer_{index}_feed_forward_residual" for index in range(LAYERS))
+ATTENTION_CUTS = tuple(f"layer_{index}_attention_residual" for index in range(LAYERS))
 CACHE_TOKENS = 2048
 CACHE_PITCH = 2 * KV_HEADS * HEAD_DIM
 CHECKPOINTS = {"layer_0_attention_output", "layer_0_feed_forward_output", "final_norm"}

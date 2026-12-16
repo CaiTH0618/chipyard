@@ -13,6 +13,11 @@ enum error { BAD_INPUT = 1, BAD_HARDWARE, BAD_PLAN, PATCH_FAILED, CONTEXT_REJECT
 static unsigned selected_profile;
 _Alignas(64) static uint8_t online_images[10][MAX_IMAGE_BYTES];
 _Alignas(64) static uint8_t second_work[WORK_BYTES];
+#ifdef REQUEST_WORK_BYTES
+_Alignas(64) static uint8_t request_work[REQUEST_SLOTS][REQUEST_WORK_BYTES];
+#else
+_Alignas(64) static uint8_t request_work[REQUEST_SLOTS][(WORK_BYTES + 63u) & ~63u];
+#endif
 void *memcpy(void *dst, const void *src, size_t bytes);
 #define current_assets (profiles[selected_profile])
 #define weights current_assets.weights
@@ -281,7 +286,7 @@ static int update(unsigned id, unsigned model, const uint64_t values[SYMBOLS], u
 }
 
 static int prepare_bound(unsigned i, unsigned model, const struct stream *stream,
-                         const struct cursor *cursor, uintptr_t input, struct segment_timing *timing,
+                         const struct cursor *cursor, uintptr_t input, uintptr_t arena, struct segment_timing *timing,
                    struct image core[4], struct image *shared)
 {
     uint64_t start = cycle();
@@ -290,7 +295,7 @@ static int prepare_bound(unsigned i, unsigned model, const struct stream *stream
     const uint64_t values[SYMBOLS] = {
 #ifdef CNPU_SERVE
         [WEIGHTS] = (uintptr_t)weights + models[model].weight,
-        [WORK] = (uintptr_t)(i ? second_work : work) + models[model].work,
+        [WORK] = arena ? arena : (uintptr_t)(i ? second_work : work) + models[model].work,
 #endif
         [INPUT] = input,
         [OUTPUT] = (uintptr_t)current_logits[i],
@@ -298,6 +303,9 @@ static int prepare_bound(unsigned i, unsigned model, const struct stream *stream
         [SHARED_LOCAL] = stream->lease_offset,
         [EVENT] = 0,
     };
+#ifndef CNPU_SERVE
+    (void)arena;
+#endif
     unsigned role = 0;
     for (unsigned phys = 0; phys < 4 && role < config->core_count && segment->roles[role] != NONE; ++phys) {
         if (!(stream->mask & (1u << phys)))
@@ -500,7 +508,7 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
                 cursors[i].whole_phase = !cursors[i].seg;
             }
             struct image core[4] = {0}, shared = {0};
-            error = prepare_bound(i, i, next, &cursors[i], (uintptr_t)args->input + models[i].input,
+            error = prepare_bound(i, i, next, &cursors[i], (uintptr_t)args->input + models[i].input, 0,
                                   &job.timing, core, &shared);
             if (!error)
                 error = launch(i, &job, core, shared);
@@ -603,7 +611,8 @@ static struct online_job {
     struct cursor cursor;
     struct stream stream;
     uintptr_t input;
-    uint64_t started;
+    uintptr_t arena;
+    struct vision_progress *progress;
     int occupied;
 } online_jobs[2];
 
@@ -624,7 +633,8 @@ int experiment_placement(unsigned model, unsigned mask, unsigned bytes, unsigned
     return 0;
 }
 
-int experiment_start(unsigned i, struct stream stream, const void *input, uint32_t bytes)
+int experiment_start(unsigned i, struct stream stream, const void *input, unsigned slot,
+                     struct vision_progress *progress)
 {
     struct online_job *job = &online_jobs[i], *peer = &online_jobs[1 - i];
     struct stream streams[2] = {{.config = NONE}, {.config = NONE}};
@@ -633,17 +643,18 @@ int experiment_start(unsigned i, struct stream stream, const void *input, uint32
         streams[1 - i] = peer->stream;
     if (job->occupied || stream.config >= asset_config_count || !valid_phase(streams))
         return BAD_PLAN;
-    const unsigned sizes[] = SERVE_INPUT_SIZES;
-    unsigned model = configurations[stream.config].model;
-    if (model >= MODEL_COUNT || bytes != sizes[model])
+    if (slot >= REQUEST_SLOTS || progress->next >= configurations[stream.config].count)
         return BAD_INPUT;
     if (!commit(i, &stream))
         return CONTEXT_REJECTED;
-    *job = (struct online_job){.stream = stream, .input = (uintptr_t)input, .occupied = 1};
+    progress->lease_masks |= 1u << stream.mask;
+    *job = (struct online_job){.stream = stream, .input = (uintptr_t)input, .occupied = 1,
+                               .arena = (uintptr_t)request_work[slot], .progress = progress};
+    job->cursor.seg = progress->next;
     return 0;
 }
 
-int experiment_step(unsigned i, uint8_t *output, struct online_result *result)
+int experiment_step(unsigned i, uint8_t *output, struct online_result *result, int yield)
 {
     struct online_job *job = &online_jobs[i];
     const struct configuration *config = &configurations[job->stream.config];
@@ -653,10 +664,21 @@ int experiment_step(unsigned i, uint8_t *output, struct online_result *result)
         if (read_reg(CNPU_CTX_TERMINAL_MASK_OFFSET) & (1u << i)) {
             struct report report = {0};
             error = finish(i, flight, &report, cycle());
+            uint64_t elapsed = flight->timing.device_cycles;
+            job->progress->device += elapsed;
+            if (elapsed > job->progress->longest)
+                job->progress->longest = elapsed;
             if (flight->aborting && error != CFOS_EXIT_DIRTY)
                 error = CONTEXT_TIMEOUT;
             if (error || advance(&job->cursor, config->count))
                 goto done;
+            job->progress->next = job->cursor.seg;
+            if (yield) {
+                if (!commit(i, NULL))
+                    return CFOS_EXIT_DIRTY;
+                job->occupied = 0;
+                return 2;
+            }
         } else {
             uint64_t elapsed = cycle() - flight->submitted;
             if (flight->aborting && elapsed > cleanup_timeout)
@@ -672,13 +694,14 @@ int experiment_step(unsigned i, uint8_t *output, struct online_result *result)
     }
     *flight = (struct flight){0};
     struct image core[4] = {0}, shared = {0};
-    error = prepare_bound(i, config->model, &job->stream, &job->cursor, job->input,
+    error = prepare_bound(i, config->model, &job->stream, &job->cursor, job->input, job->arena,
                           &flight->timing, core, &shared);
+    job->progress->bind += flight->timing.bind_cycles;
     if (!error)
         error = launch(i, flight, core, shared);
     if (!error) {
-        if (!job->started)
-            job->started = flight->submitted;
+        if (!job->progress->started)
+            job->progress->started = flight->submitted;
         return 0;
     }
 
@@ -687,11 +710,15 @@ done:
         return CFOS_EXIT_DIRTY;
     job->occupied = 0;
     result->status = error;
-    result->started = job->started;
+    result->started = job->progress->started;
     result->done = cycle();
     result->bytes = error ? 0 : models[config->model].logits_bytes;
-    if (result->bytes)
+    if (result->bytes) {
         memcpy(output, current_logits[i], result->bytes);
+        const uint64_t timing[] = {job->progress->bind, job->progress->device, job->progress->longest};
+        memcpy(output + result->bytes, timing, sizeof(timing));
+        result->bytes += sizeof(timing);
+    }
     return 1;
 }
 #endif

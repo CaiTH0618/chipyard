@@ -211,6 +211,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
     bindings, patch_groups, scenario_rows, scenarios = [], [], [], []
     segment_rows, config_rows, configs = [], [], {}
     work_bytes = 0
+    request_work_bytes = 0
     input_sizes = []
     effective = limits.effective_target(target)
     for name in names:
@@ -218,6 +219,8 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         source = data_root / name
         loaded = load_bundle(model_root / name, model=name, source=source, expected_target=target)
         bundle, payloads, _, compiled_limits, digest = loaded
+        if serve and not bundle.get("service_subgraphs"):
+            raise ValueError(f"{name}: expected a model package compiled for service subgraphs")
         cache = bundle.get("kv_cache")
         if bundle.get("validation_layers") or cache and (cache["prefix"] or cache["append"] != 32
                                                          or not cache.get("emit_logits", True)):
@@ -244,9 +247,12 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         input_sizes.append(len(packed))
         input_offset = append_aligned(input_data, packed)
         work_bytes = work + bundle["work_bytes"]
+        request_work_bytes = max(request_work_bytes, align(bundle["work_bytes"], 64))
         model_rows.append((weight, work, input_offset, dst["pitch"] * dst["rows"], 2 * dst["cols"]))
         model_info.append({"name": name, "sample": sample, "bundle_sha256": digest,
                            "reference_hex": reference.hex(), "output_cols": dst["cols"]})
+        if serve:
+            model_info[-1]["subgraphs"] = [segment["name"] for segment in bundle["segments"]]
         model_data[name] = bundle, payloads
         loaded_models[name] = loaded
 
@@ -424,6 +430,8 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
                "SHARED_POOL_BYTES": limits.shared_spm_pool_bytes,
                "PRIVATE_SPM_BYTES": limits.private_spad_bytes_per_core, "GLOBAL_EVENTS": target.global_events,
                "SHARED_BASE": target.shared_spm_base, "TARGET_MMIO_BASE": target.mmio_base}
+    if serve:
+        defines["REQUEST_WORK_BYTES"] = request_work_bytes
     (directory / "assets.h").write_text("".join(f"#define {key} {value}u\n" for key, value in defines.items())
                                          + f"#define TARGET_CONTRACT_TAG UINT64_C({target.contract_tag:#x})\n")
     write_c_header(directory / "cnpu_contract.h")

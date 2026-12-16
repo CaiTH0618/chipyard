@@ -9,7 +9,7 @@ import unittest
 from online.host.serve import Board
 from online.host.runner import DEFAULT_PAIR, SERVE_MODELS, plan_pair
 from online.host.serve_profiles import merge_profiles
-from online.host.wire import ONLINE_COMMAND, SERVE_SET
+from online.host.wire import ONLINE_COMMAND, SERVE_INHERIT, SERVE_REBALANCE, SERVE_SET
 
 
 class ServeProfiles(unittest.TestCase):
@@ -36,3 +36,12 @@ class ServeProfiles(unittest.TestCase):
         self.assertIn("resnet50", SERVE_MODELS)
         self.assertIn("vit_b_16", SERVE_MODELS)
         self.assertEqual(plan_pair(plan), DEFAULT_PAIR)
+
+    def test_rebalance_only_publishes_lease_fields(self):
+        board = Board.__new__(Board)
+        board.dma = Mock()
+        item = SimpleNamespace(id=8, request={"op": "rebalance", "core_masks": [1, 14], "shared_split_kib": 256})
+        board.header(0x10000, item)
+        body, identifier = board.dma.write.call_args_list
+        values = ONLINE_COMMAND.unpack(identifier.args[1] + body.args[1])
+        self.assertEqual(values, (8, 0, SERVE_REBALANCE, 0, 0, *([SERVE_INHERIT] * 4), 0xe1, 262144))

@@ -10,6 +10,7 @@ from . import export
 
 TOKENS, HIDDEN, HEADS, HEAD_DIM = 197, 768, 12, 64
 SEGMENT_CUTS = tuple(f"add_{2 * layer + 1}" for layer in range(12))
+SERVE_CUTS = ("add", *(f"add_{i}" for i in range(1, 23)))
 FIRST_ATTENTION = "encoder_layers_encoder_layer_0_self_attention_attn"
 CHECKPOINTS = {"conv_proj", "encoder_pos_embedding", FIRST_ATTENTION, "add_1", "encoder_ln"}
 

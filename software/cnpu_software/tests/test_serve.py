@@ -4,11 +4,21 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call
 
-from online.host.serve import Board, Pending, Service, WORD
+from online.host.serve import Board, Pending, Service, VISION_TIMING, WORD
 from online.host.wire import ONLINE_COMMAND, SERVE_INFER, SERVE_INHERIT, SERVE_TEST
 
 
 class OnlineMailboxTest(unittest.IsolatedAsyncioTestCase):
+    def test_vision_timing_is_separate_from_logits(self):
+        board = Board.__new__(Board)
+        board.plan = {"vision_timing": True}
+        board.models = {"pointnet": {"output_cols": 2}}
+        item = SimpleNamespace(id=1, request={"op": "infer", "model": "pointnet"}, received=0)
+        logits = b"\x00\x00\x00\x3c"
+        reply = board.decode(item, 0, logits + VISION_TIMING.pack(3, 7, 4), 0, 1, 10, 20)
+        self.assertEqual(reply["result"]["logits_fp16_hex"], logits.hex())
+        self.assertEqual(reply["rocket_cycles"], {"relocation": 3, "cnpu": 7, "longest_subgraph": 4})
+
     async def test_registration_and_payload_publication_are_distinct(self):
         board = Board.__new__(Board)
         board.base, board.stride = 0x10000, 0x1000

@@ -13,7 +13,7 @@ from time import monotonic
 import numpy as np
 
 from offline.backend.contract import write_c_header
-from offline.backend.program import INPUT, OUTPUT, WEIGHTS, WORK
+from offline.backend.program import INPUT, KV_APPEND, OUTPUT, ROPE, WEIGHTS, WORK
 from offline.backend.resources import Limits
 from offline.backend.target import Target
 from offline.bundle import file_digest
@@ -101,8 +101,8 @@ class WindowPackets:
             raise ValueError("embedding checksum mismatch")
 
     @lru_cache(maxsize=8)
-    def image(self, window):
-        path, bundle = self.windows.compile(window)
+    def image(self, window, *, runtime_context=0):
+        path, bundle = self.windows.compile(window, runtime_context=runtime_context)
         _, target, limits = self.windows.contract
         payloads = {name: (path / name).read_bytes() for name in ("programs.bin", "relocations.bin")}
         constants = (path / "constants.bin").read_bytes()
@@ -120,13 +120,17 @@ class WindowPackets:
         bounds = {WEIGHTS: self.windows.bytes + len(constants), WORK: bundle["work_bytes"],
                   INPUT: geometry["rows"] * geometry["pitch"],
                   OUTPUT: output["rows"] * output["pitch"] if window.emit_logits else 0}
+        if runtime_context:
+            bounds.update({KV_APPEND: CACHE_BYTES, ROPE: window.rows * llama.HEAD_DIM * 4})
+            bundle = dict(bundle, segments=[s for s in bundle["segments"] if "attention" not in s])
         append_segments(bundle, payloads, target, limits.shared_spm_pool_bytes, segments, groups,
                         bindings, programs, relocations, check_weight, share_templates=True, hbm_limits=bounds)
         sizes = (len(segments), len(bindings), len(groups), len(relocations), len(programs), len(constants))
-        maximums = (CAPS["CHAT_SEGMENTS"], CAPS["CHAT_BINDINGS"], CAPS["CHAT_GROUPS"],
+        maximums = (CAPS["CHAT_BINDINGS"], CAPS["CHAT_GROUPS"],
                     CAPS["CHAT_RELOC_BYTES"], CAPS["CHAT_PROGRAM_BYTES"], CAPS["CHAT_CONSTANT_BYTES"])
-        if (len(segments) != llama.LAYERS + window.emit_logits or bundle["work_bytes"] > WORK_BYTES
-                or any(size > limit for size, limit in zip(sizes, maximums, strict=True))):
+        expected = llama.LAYERS * (3 if runtime_context else 1) + window.emit_logits
+        if (len(segments) != expected or bundle["work_bytes"] > WORK_BYTES
+                or any(size > limit for size, limit in zip(sizes[1:], maximums, strict=True))):
             raise ValueError("window exceeds the interactive ELF capacities")
         tables = b"".join(WIRE[kind].pack(*row) for kind, rows in
                           (("segment", segments), ("binding", bindings), ("patch_group", groups)) for row in rows)

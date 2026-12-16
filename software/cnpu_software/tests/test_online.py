@@ -9,8 +9,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from cnpu_fixtures import quad
-from offline.backend.binder import ImageBinder, Lease, RELOCATION, write_relocations
-from offline.backend.program import EVENT, INPUT, LD, OUTPUT, SHARED_BUS, SHARED_LOCAL, ST, WEIGHTS, WORK, Program
+from offline.backend.binder import FIELDS, ImageBinder, Lease, RELOCATION, write_relocations
+from offline.backend.program import EVENT, INPUT, KV_APPEND, LD, OUTPUT, ROPE, SHARED_BUS, SHARED_LOCAL, ST, WEIGHTS, WORK, Program
 from offline.sim.interpreter import Interpreter
 from online.host.runner import CASE_BYTES, MAGIC, DEFAULT_PAIR, REPORT, WINDOW, compare_solo, default_cases, read_report, read_window, run, solo_key
 from offline.backend.resources import Limits
@@ -27,7 +27,7 @@ class PatchGroup(C.Structure):
 
 
 class PatchState(C.Structure):
-    _fields_ = [("values", C.c_uint64 * 7), ("valid", C.c_uint)]
+    _fields_ = [("values", C.c_uint64 * len(FIELDS)), ("valid", C.c_uint)]
 
 
 class OnlineABI(unittest.TestCase):
@@ -61,7 +61,7 @@ class OnlineABI(unittest.TestCase):
         state = PatchState()
 
         def patch(values):
-            bases = (C.c_uint64 * 7)(*(values.get(kind, 0) for kind in range(7)))
+            bases = (C.c_uint64 * len(FIELDS))(*(values.get(kind, 0) for kind in range(len(FIELDS))))
             actual = self.lib.patch_image(image, groups, len(index), table.getvalue(), table.tell(),
                                           C.byref(state), bases, sum(1 << key for key in values))
             if not values:
@@ -87,6 +87,15 @@ class OnlineABI(unittest.TestCase):
         self.assertEqual(patch({SHARED_BUS: 0x30010020, EVENT: 7}), 0)
         self.assertEqual(patch({SHARED_BUS: 0x30000020, EVENT: 19}), 2)
         self.assertEqual(patch({INPUT: 0x230000000, OUTPUT: 0x260000000}), 1)
+
+    def test_binding_tracks_llama_prefix_addresses_independently(self):
+        program = Program(quad())
+        program.dma(LD, ROPE, 256, 0, 256)
+        program.dma(LD, WEIGHTS, 0, 256, 128)
+        program.dma(ST, KV_APPEND, 1024, 0, 32)
+        _, _, _, patch = self.comparable(program)
+        self.assertEqual(patch({ROPE: 0x200000000, WEIGHTS: 0x210000000, KV_APPEND: 0x220000000}), 3)
+        self.assertEqual(patch({ROPE: 0x200000100, WEIGHTS: 0x210000000, KV_APPEND: 0x220000400}), 2)
 
     def test_bind_shared_dma_byte_for_byte_in_independent_contexts(self):
         target = quad()

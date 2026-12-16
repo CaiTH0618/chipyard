@@ -8,6 +8,8 @@ from ..backend.tiling import partition
 from . import export
 
 SEGMENT_CUTS = ("maxpool", "layer1_2_relu_2", "layer2_3_relu_2", "layer3_5_relu_2", "layer4_2_relu_2")
+SERVE_CUTS = ("layer1_2_relu_2", "layer2_1_relu_2", "layer2_3_relu_2",
+              "layer3_2_relu_2", "layer3_5_relu_2")
 CHECKPOINTS = {"relu", "maxpool", "avgpool"}
 
 

@@ -12,11 +12,14 @@ struct test_bw {
     uint32_t rate, restored, profile, restored_profile;
     struct membw_stats stats;
 };
+/* Keep room for the largest chat reply even with small vision/test assets. */
+#define CHAT_OUTPUT_BYTES ((1024 + 2) * sizeof(uint32_t) + 5 * sizeof(uint64_t))
+#define VISION_OUTPUT_BYTES (OUTPUT_BYTES + sizeof(struct test_bw) + 3 * sizeof(uint64_t))
 struct request_slot {
     _Alignas(64) volatile struct online_command command;
     _Alignas(64) volatile struct online_result result;
     _Alignas(64) uint8_t input[INPUT_BYTES];
-    _Alignas(64) uint8_t output[OUTPUT_BYTES + sizeof(struct test_bw) + 264];
+    _Alignas(64) uint8_t output[VISION_OUTPUT_BYTES > CHAT_OUTPUT_BYTES ? VISION_OUTPUT_BYTES : CHAT_OUTPUT_BYTES];
 };
 static struct request_slot slots[REQUEST_SLOTS];
 _Alignas(64) static volatile struct serve_state state = {.masks = 0xa5, .split = SERVE_INHERIT};
@@ -24,6 +27,15 @@ _Alignas(64) static volatile uint32_t test_ack;
 static int active[2] = {-1, -1};
 static uint32_t orders[2], order;
 static int exclusive_vision;
+static struct vision_progress progress[REQUEST_SLOTS];
+static uint32_t vision_order[REQUEST_SLOTS];
+static int chat_slot = -1;
+static uint32_t chat_order;
+static unsigned chat_bypasses;
+static unsigned chat_yields;
+static unsigned priority_yields[REQUEST_SLOTS];
+static unsigned transitions[REQUEST_SLOTS];
+
 static const unsigned sizes[] = SERVE_INPUT_SIZES;
 
 _Static_assert(offsetof(struct request_slot, result) == 64, "result offset");
@@ -38,6 +50,10 @@ static void fence(void)
 
 static void complete_request(unsigned slot, struct online_result result)
 {
+    progress[slot] = (struct vision_progress){0};
+    vision_order[slot] = 0;
+    priority_yields[slot] = 0;
+    transitions[slot] = 0;
     slots[slot].result = result;
     fence();
     slots[slot].result.id = slots[slot].command.id;
@@ -46,8 +62,36 @@ static void complete_request(unsigned slot, struct online_result result)
 
 static int queued(unsigned i)
 {
+    /* A paused vision request still owns its mailbox and HBM workspace. */
     return slots[i].command.id && slots[i].command.id != slots[i].result.id
-        && active[0] != (int)i && active[1] != (int)i;
+        && active[0] != (int)i && active[1] != (int)i && chat_slot != (int)i;
+}
+
+static int first_control(void)
+{
+    int selected = -1;
+    for (unsigned i = 0; i < REQUEST_SLOTS; ++i) {
+        const volatile struct online_command *cmd = &slots[i].command;
+        if (queued(i) && cmd->op != SERVE_INFER && cmd->op != SERVE_CHAT
+                && (selected < 0 || cmd->id < slots[selected].command.id))
+            selected = i;
+    }
+    return selected;
+}
+
+static unsigned request_cost(unsigned i)
+{
+    const volatile struct online_command *cmd = &slots[i].command;
+    if (cmd->op == SERVE_CHAT) {
+        unsigned budget = 0;
+        if (cmd->ready == cmd->id && cmd->bytes >= 4 && cmd->bytes <= INPUT_BYTES) {
+            fence();
+            memcpy(&budget, slots[i].input, sizeof(budget));
+        }
+        return 250 * (cmd->bytes / 4 + (budget < 1024 ? budget : 1024));
+    }
+    static const unsigned costs[] = {12, 28, 45, 150};
+    return cmd->model < MODEL_COUNT ? costs[cmd->model] : 0;
 }
 
 static int choose(void)
@@ -60,18 +104,15 @@ static int choose(void)
         const volatile struct online_command *cmd = &slots[i].command;
         unsigned ready = cmd->ready == cmd->id;
         fence();
-        unsigned cost = cmd->model == 0 ? 12 : 28;
-        if (cmd->op == SERVE_CHAT) {
-            unsigned budget = 0;
-            if (ready && cmd->bytes >= 4 && cmd->bytes <= 260)
-                memcpy(&budget, slots[i].input, sizeof(budget));
-            cost = 250 * (cmd->bytes / 4 + (budget <= 64 ? budget : 64));
-        }
+        unsigned cost = state.policy == 2 && priority_yields[i] >= 2 ? 0 : request_cost(i);
+        if (cmd->op == SERVE_CHAT && chat_slot >= 0)
+            ready = 0;
         requests[i] = (struct serve_candidate){cmd->id, cmd->op, cmd->model, cost, ready};
         ++count;
     }
     state.queued = count;
-    return serve_choose(requests, REQUEST_SLOTS, state.policy, active[0] >= 0 || active[1] >= 0);
+    return serve_choose(requests, REQUEST_SLOTS, state.policy != 0,
+                        chat_slot >= 0 || active[0] >= 0 || active[1] >= 0);
 }
 
 static int dispatch_vision(unsigned slot, struct online_command cmd, struct online_result *result)
@@ -95,12 +136,14 @@ static int dispatch_vision(unsigned slot, struct online_command cmd, struct onli
             compatible = 1;
             if (active[i] >= 0)
                 continue;
-            result->status = experiment_start(i, stream, slots[slot].input, cmd.bytes);
+            result->status = experiment_start(i, stream, slots[slot].input, slot, &progress[slot]);
             if (result->status)
                 return 1;
             active[i] = slot;
             state.active[i] = cmd.id;
-            orders[i] = ++order;
+            if (!vision_order[slot])
+                vision_order[slot] = ++order;
+            orders[i] = vision_order[slot];
             return 0;
         }
         if (compatible)
@@ -109,14 +152,39 @@ static int dispatch_vision(unsigned slot, struct online_command cmd, struct onli
     if (active[0] >= 0 || active[1] >= 0)
         return 0;
     stream = (struct stream){profiles[state.profile].configs[cmd.model], 15, 0, 0};
-    result->status = experiment_start(0, stream, slots[slot].input, cmd.bytes);
+    result->status = experiment_start(0, stream, slots[slot].input, slot, &progress[slot]);
     if (result->status)
         return 1;
     exclusive_vision = 1;
     active[0] = slot;
     state.active[0] = cmd.id;
-    orders[0] = ++order;
+    if (!vision_order[slot])
+        vision_order[slot] = ++order;
+    orders[0] = vision_order[slot];
     return 0;
+}
+
+static int can_share(unsigned slot, unsigned masks, unsigned split)
+{
+    unsigned pool = profiles[state.profile].shared_bytes;
+    unsigned first = split == SERVE_INHERIT ? pool / 2 : split;
+    struct stream stream;
+    for (unsigned i = 0; i < 2; ++i)
+        if (experiment_placement(slots[slot].command.model, (masks >> (4 * i)) & 15u,
+                                 i ? pool - first : first, i ? first : 0,
+                                 i * (GLOBAL_EVENTS / 2), GLOBAL_EVENTS / 2, &stream))
+            return 1;
+    return 0;
+}
+
+static int can_dispatch_vision(unsigned slot, unsigned context)
+{
+    unsigned pool = profiles[state.profile].shared_bytes;
+    unsigned first = state.split == SERVE_INHERIT ? pool / 2 : state.split;
+    unsigned mask = (state.masks >> (4 * context)) & 15u;
+    struct stream stream;
+    return experiment_placement(slots[slot].command.model, mask, context ? pool - first : first,
+                                context ? first : 0, context * (GLOBAL_EVENTS / 2), GLOBAL_EVENTS / 2, &stream);
 }
 
 static unsigned inherit(unsigned old, unsigned value)
@@ -137,7 +205,7 @@ static int configure(struct membw device, struct online_command cmd)
     uint32_t masks = inherit(state.masks, cmd.masks), split = inherit(state.split, cmd.split);
     if (cmd.split == SERVE_INHERIT - 1)
         split = SERVE_INHERIT;
-    if (profile >= PROFILE_COUNT || (SERVE_HAS_LLAMA && profile) || policy > 1 || dual > 1
+    if (profile >= PROFILE_COUNT || (SERVE_HAS_LLAMA && profile) || policy > 2 || dual > 1
             || masks > 255 || !(masks & 15) || !(masks >> 4) || (masks & (masks >> 4) & 15)
             || !valid_split(profile, split) || (cmd.rate != SERVE_INHERIT && (!device.base || rate > device.max)))
         return 9;
@@ -150,6 +218,25 @@ static int configure(struct membw device, struct online_command cmd)
     state.rate = membw_rate(device);
     state.policy = policy;
     state.dual = dual;
+    state.masks = masks;
+    state.split = split;
+    ++state.version;
+    return 0;
+}
+
+static int rebalance(struct online_command cmd)
+{
+    unsigned masks = inherit(state.masks, cmd.masks), split = inherit(state.split, cmd.split);
+    if (cmd.split == SERVE_INHERIT - 1)
+        split = SERVE_INHERIT;
+    if (!state.dual || state.policy != 2 || masks > 255 || !(masks & 15) || !(masks >> 4)
+            || (masks & (masks >> 4) & 15) || !valid_split(state.profile, split))
+        return 9;
+    /* No previous lease is retained when this function is called. Validate
+       resumption before publishing the split used by subsequent commits. */
+    for (unsigned i = 0; i < REQUEST_SLOTS; ++i)
+        if (queued(i) && progress[i].next && !can_share(i, masks, split))
+            return 9;
     state.masks = masks;
     state.split = split;
     ++state.version;
@@ -225,22 +312,85 @@ int cfos_entry(const struct cfos_args *args)
     if (cfos_write(&hello, sizeof(hello)) != sizeof(hello) || cfos_write(&mail, sizeof(mail)) != sizeof(mail))
         return 1;
     for (;;) {
+        int control = first_control();
+        int resize = control >= 0 && slots[control].command.op == SERVE_REBALANCE
+            && slots[control].command.ready == slots[control].command.id;
+        if (resize && (state.policy != 2 || !state.dual)) {
+            complete_request(control, (struct online_result){.context = SERVE_INHERIT, .status = 9, .order = ++order});
+            continue;
+        }
+        int candidate = state.policy == 2 ? choose() : -1;
+        int ready_vision = candidate >= 0 && slots[candidate].command.op == SERVE_INFER
+            && slots[candidate].command.ready == slots[candidate].command.id && chat_bypasses < 2;
         for (unsigned i = 0; i < 2; ++i) {
             if (active[i] < 0)
                 continue;
-            struct online_result result = {.context = i, .order = orders[i]};
-            int step = experiment_step(i, slots[active[i]].output, &result);
+            struct online_result result = {.context = i, .order = orders[i],
+                                           .transitions = transitions[active[i]] | progress[active[i]].lease_masks << 16};
+            unsigned running = active[i];
+            int peer_can_run = ready_vision && state.dual && !exclusive_vision && active[1 - i] < 0
+                && can_dispatch_vision(candidate, 1 - i);
+            int yield = serve_should_yield(state.policy, resize, ready_vision, peer_can_run,
+                                          priority_yields[running],
+                                          ready_vision ? request_cost(candidate) : 0, request_cost(running));
+            int step = experiment_step(i, slots[active[i]].output, &result, yield);
             if (step == CFOS_EXIT_DIRTY)
                 return step;
             if (step) {
-                complete_request(active[i], result);
+                if (step == 1) {
+                    complete_request(active[i], result);
+                    if (chat_slot >= 0) {
+                        ++chat_bypasses;
+                        ++chat_yields;
+                    }
+                } else {
+                    ++transitions[running];
+                    if (!resize)
+                        ++priority_yields[running];
+                }
                 if (!i)
                     exclusive_vision = 0;
                 active[i] = -1;
                 state.active[i] = 0;
             }
         }
+        if (resize) {
+            if (active[0] >= 0 || active[1] >= 0)
+                continue;
+            fence();
+            struct online_result result = {.context = SERVE_INHERIT, .order = ++order};
+            result.status = rebalance(slots[control].command);
+            if (!result.status) {
+                struct serve_state snapshot = state;
+                memcpy(slots[control].output, &snapshot, sizeof(snapshot));
+                result.bytes = sizeof(snapshot);
+            }
+            complete_request(control, result);
+            continue;
+        }
         int slot = choose();
+#if SERVE_HAS_LLAMA
+        if (chat_slot >= 0 && active[0] < 0 && active[1] < 0
+                && (state.policy != 2 || chat_bypasses >= 2 || slot < 0 || slots[slot].command.op != SERVE_INFER
+                    || request_cost(slot) >= request_cost(chat_slot))) {
+            struct online_result result = {.context = SERVE_INHERIT, .order = chat_order,
+                                           .transitions = chat_yields};
+            state.active[0] = slots[chat_slot].command.id;
+            result.status = serve_llama_step((void *)slots[chat_slot].output, &result.bytes);
+            chat_bypasses = 0;
+            if (result.status == (uint32_t)CFOS_EXIT_DIRTY)
+                return CFOS_EXIT_DIRTY;
+            if (result.status || result.bytes) {
+                complete_request(chat_slot, result);
+                chat_slot = -1;
+            }
+            state.active[0] = 0;
+            continue;
+        }
+        if (chat_slot >= 0 && (state.policy != 2 || chat_bypasses >= 2 || slot < 0
+                || slots[slot].command.op != SERVE_INFER || request_cost(slot) >= request_cost(chat_slot)))
+            continue;
+#endif
         if (slot < 0 || slots[slot].command.ready != slots[slot].command.id)
             continue;
         fence();
@@ -266,11 +416,17 @@ int cfos_entry(const struct cfos_args *args)
                 break;
 #if SERVE_HAS_LLAMA
             case SERVE_CHAT:
-                state.active[0] = cmd.id;
+                if (chat_slot >= 0)
+                    continue;
                 result.status = cmd.bytes % 4 || cmd.bytes > INPUT_BYTES ? 10 :
-                    serve_llama_turn(cmd.model, (const void *)slots[slot].input, cmd.bytes / 4,
-                                     (void *)slots[slot].output, &result.bytes);
-                state.active[0] = 0;
+                    serve_llama_start(cmd.model, (const void *)slots[slot].input, cmd.bytes / 4);
+                if (!result.status) {
+                    chat_slot = slot;
+                    chat_order = ++order;
+                    chat_bypasses = 0;
+                    chat_yields = 0;
+                    continue;
+                }
                 break;
             case SERVE_RESET:
                 result.status = serve_llama_rewind(cmd.model, 0);

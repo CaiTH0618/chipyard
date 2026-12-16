@@ -36,6 +36,12 @@ int main(void)
     r[1].id = r[3].id = 0;
     assert(serve_choose(r, 4, 1, 1) == -1);
     assert(serve_choose(r, 4, 1, 0) == 2);
+    assert(serve_should_yield(2, 0, 1, 0, 0, 12, 150));
+    assert(!serve_should_yield(1, 0, 1, 0, 0, 12, 150));
+    assert(!serve_should_yield(2, 0, 1, 1, 0, 12, 150));
+    assert(!serve_should_yield(2, 0, 1, 0, 2, 12, 150));
+    assert(!serve_should_yield(2, 0, 0, 0, 0, 12, 150));
+    assert(serve_should_yield(2, 1, 0, 0, 2, 0, 150));
 }
 """)
             binary = root / "test"

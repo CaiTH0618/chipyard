@@ -55,10 +55,11 @@ class ResidentWindows:
                 stream.truncate(self.bytes + self.constant_capacity)
             image.replace(self.image)
 
-    def lower(self, window):
+    def lower(self, window, *, runtime_context=0):
         config = self.manifest["llama"]
-        coefficients = rotary.tables(llama.HEAD_DIM, range(window.prefix, window.prefix + window.rows),
-                                     config["rope_theta"], config["rope_scaling"])
+        coefficients = None if runtime_context else rotary.tables(
+            llama.HEAD_DIM, range(window.prefix, window.prefix + window.rows),
+            config["rope_theta"], config["rope_scaling"])
         stages = self.stages if window.emit_logits else self.stages[:self.prefill_stages]
         for stage in stages:
             rows = window.rows if stage.rows == llama.TOKENS else stage.rows
@@ -69,15 +70,17 @@ class ResidentWindows:
                 params = (window.prefix,)
             yield replace(stage, rows=rows, params=params)
 
-    def compile(self, window):
-        if window not in self.windows:
+    def compile(self, window, *, runtime_context=0):
+        key = window, runtime_context
+        if key not in self.windows:
             source, target, limits = self.contract
-            output = self.build / f"kv_{window.prefix}_{window.rows}_{int(window.emit_logits)}"
+            tag = f"runtime_{runtime_context}" if runtime_context else f"kv_{window.prefix}"
+            output = self.build / f"{tag}_{window.rows}_{int(window.emit_logits)}"
             bundle = compile_bundle("llama_3_2_1b", source, target, output, limits=limits,
                                     configurations={target.cores: (limits.shared_spm_pool_bytes,)},
-                                    window=window, resident_weights=self)
-            self.windows[window] = output, bundle
-        return self.windows[window]
+                                    window=window, resident_weights=self, runtime_context=runtime_context)
+            self.windows[key] = output, bundle
+        return self.windows[key]
 
     def map_weights(self):
         with self.image.open("rb") as file:

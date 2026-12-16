@@ -19,13 +19,17 @@ from .runner import CFOS, SERVE_MODELS, RATIOS, app_marker, read_report
 from .serve_profiles import pack_profiles
 from .wire import (ONLINE_COMMAND, ONLINE_RESULT, REQUEST_SLOTS, SERVE_BW_REPORT, SERVE_CHAT,
                    SERVE_INFER, SERVE_INHERIT, SERVE_MAGIC, SERVE_MAIL, SERVE_MESSAGE, SERVE_RESET,
-                   SERVE_SET, SERVE_STATE, SERVE_STOP, SERVE_TEST)
+                   SERVE_REBALANCE, SERVE_SET, SERVE_STATE, SERVE_STOP, SERVE_TEST)
 
 BUFFER_BYTES = 1 << 20
 LOCAL_LIMIT = 4 << 20
 WORD = struct.Struct("<I")
+POLICIES = ("fifo", "sjf", "preempt")
+LLAMA_TIMING = struct.Struct("<4Q")
+LLAMA_SUBGRAPH_TIMING = struct.Struct("<5Q")
+VISION_TIMING = struct.Struct("<3Q")
 OPS = {"infer": SERVE_INFER, "chat": SERVE_CHAT, "test": SERVE_TEST, "set": SERVE_SET,
-       "reset": SERVE_RESET, "stop": SERVE_STOP}
+       "reset": SERVE_RESET, "stop": SERVE_STOP, "rebalance": SERVE_REBALANCE}
 
 
 @dataclass
@@ -64,7 +68,7 @@ class Board:
             "run_id": self.channel.run, "max_hbm_rate": self.max_rate, "hbm_rate": rate,
             "models": [*self.models, *(("llama_3_2_1b",) if self.plan.get("llama") else ())],
             "sram_profile": self.profiles[profile], "config_version": version,
-            "policy": ("fifo", "sjf")[policy], "vision_execution": ("serial", "dual")[dual],
+            "policy": POLICIES[policy], "vision_execution": ("serial", "dual")[dual],
             "core_masks": masks, "core_ratio": ":".join(str(mask.bit_count()) for mask in masks),
             "shared_split_kib": "equal" if split == SERVE_INHERIT else split // 1024,
             "active": [{"id": key, "context": i} for i, key in enumerate((a, b)) if key],
@@ -88,7 +92,7 @@ class Board:
         fields = ONLINE_COMMAND.pack(item.id, 0, OPS[op], model, 0,
                                      SERVE_INHERIT if profile is None else self.profiles.index(profile),
                                      SERVE_INHERIT if rate is None else rate,
-                                     SERVE_INHERIT if policy is None else ("fifo", "sjf").index(policy),
+                                     SERVE_INHERIT if policy is None else POLICIES.index(policy),
                                      SERVE_INHERIT if dual is None else ("serial", "dual").index(dual),
                                      packed_masks, split)
         self.dma.write(address + WORD.size, fields[WORD.size:])
@@ -107,11 +111,16 @@ class Board:
             address = self.base + index * self.stride
             if WORD.unpack(self.dma.read(address + 64, WORD.size))[0] == item.id:
                 raw = ONLINE_RESULT.unpack(self.dma.read(address + 64, ONLINE_RESULT.size))
-                identifier, status, count, context, order, _, started, done = raw
+                identifier, status, count, context, order, transitions, started, done = raw
                 if identifier != item.id or count > self.max_output:
                     raise RuntimeError("invalid Rocket result")
                 payload = self.dma.read(address + self.output, count) if count else b""
-                completed.append((item, self.decode(item, status, payload, context, order, started, done)))
+                reply = self.decode(item, status, payload, context, order, started, done)
+                if transitions & 0xffff:
+                    reply["subgraph_transitions"] = transitions & 0xffff
+                if transitions >> 16:
+                    reply["core_masks_used"] = [mask for mask in range(1, 16) if transitions & (1 << (16 + mask))]
+                completed.append((item, reply))
                 del slots[index]
             elif monotonic() - item.published > self.channel.timeout:
                 raise TimeoutError(f"Rocket request {item.id} did not complete")
@@ -143,19 +152,38 @@ class Board:
         request = item.request
         match request["op"]:
             case "infer":
+                if self.plan.get("vision_timing"):
+                    model = self.models[request["model"]]
+                    logits_bytes = model["output_cols"] * 2
+                    if len(payload) != logits_bytes + VISION_TIMING.size:
+                        raise RuntimeError("invalid Rocket vision result")
+                    bind, device, longest = VISION_TIMING.unpack_from(payload, logits_bytes)
+                    payload = payload[:logits_bytes]
+                    reply["rocket_cycles"] = {"relocation": bind, "cnpu": device, "longest_subgraph": longest}
                 value = {"model": request["model"], "sample": request.get("sample"), "context": context,
                          "logits_fp16_hex": payload.hex(), "device_started_cycle": started, "device_done_cycle": done}
             case "chat":
+                timing = (self.plan.get("llama") or {}).get("timing")
+                if timing:
+                    fmt = LLAMA_SUBGRAPH_TIMING if timing == "subgraph" else LLAMA_TIMING
+                    if len(payload) < 8 + fmt.size or len(payload) % WORD.size:
+                        raise RuntimeError("invalid Rocket Llama result")
+                    total, relocate, prepare, device, *longest = fmt.unpack_from(payload, len(payload) - fmt.size)
+                    payload = payload[:-fmt.size]
+                    reply["rocket_cycles"] = {"total": total, "relocation": relocate,
+                                              "preparation": prepare, "cnpu_dispatch_and_wait": device}
+                    if longest:
+                        reply["rocket_cycles"]["longest_subgraph"] = longest[0]
                 before, after, *tokens = struct.unpack(f"<{len(payload) // 4}I", payload)
                 value = {"session": request["session"], "tokens": tokens, "prefix_before": before, "prefix_after": after}
             case "reset":
                 value = {"session": request["session"], "prefix_after": 0}
             case "stop":
                 value = {"stopped": True}
-            case "set":
+            case "set" | "rebalance":
                 _, rate, profile, version, policy, dual, masks, split, *_ = SERVE_STATE.unpack(payload)
                 value = {"hbm_rate": rate, "sram_profile": self.profiles[profile], "config_version": version,
-                         "policy": ("fifo", "sjf")[policy], "vision_execution": ("serial", "dual")[dual],
+                         "policy": POLICIES[policy], "vision_execution": ("serial", "dual")[dual],
                          "core_masks": [masks & 15, masks >> 4],
                          "shared_split_kib": "equal" if split == SERVE_INHERIT else split // 1024}
             case "test":
@@ -198,7 +226,7 @@ class Service:
             raise ValueError("invalid session")
         if request.get("sram_profile") not in (None, *self.board.profiles):
             raise ValueError("unknown SRAM profile")
-        for key, choices in (("policy", ("fifo", "sjf")), ("vision_execution", ("serial", "dual")),
+        for key, choices in (("policy", POLICIES), ("vision_execution", ("serial", "dual")),
                              ("core_ratio", RATIOS)):
             if request.get(key) is not None and request[key] not in choices:
                 raise ValueError(f"unknown {key}")
@@ -248,7 +276,7 @@ class Service:
             if op == "status":
                 reply = self.board.snapshot | {"error": self.error, "pending_config": [
                     {"id": item.id, **{key: value for key, value in item.request.items() if key != "op"}}
-                    for item in self.inflight.values() if item.request["op"] == "set"
+                    for item in self.inflight.values() if item.request["op"] in ("set", "rebalance")
                 ]}
             elif op == "wait":
                 reply = await asyncio.shield(self.tests[request["id"]])
@@ -323,7 +351,7 @@ def start(args):
 
 def pack(args):
     target = Target.load(args.target)
-    pack_profiles(args.build, args.models, args.data, target, args.limits, with_llama=not args.vision_only)
+    pack_profiles(args.build, args.data, target, args.limits, with_llama=not args.vision_only)
 
 
 def encode_input(request, info):
@@ -386,8 +414,9 @@ def main():
         command.add_argument("--data", type=Path, required=True)
     build = ops.choices["pack"]
     build.add_argument("--vision-only", action="store_true")
-    for name in ("target", "models", "limits"):
-        build.add_argument("--" + name, type=Path, required=name != "limits")
+    build.add_argument("--target", type=Path, required=True)
+    build.add_argument("--limits", type=Path)
+    build.add_argument("--models", type=Path, help=argparse.SUPPRESS)
     ops.choices["start"].add_argument("--checkpoint", type=Path,
                                       default=Path.home() / "proj/SimpleNNs/checkpoints/llama_3_2_1b")
     ops.choices["start"].add_argument("--device", default="/dev/xdma0")
@@ -397,11 +426,15 @@ def main():
     test = ops.add_parser("test")
     config = ops.add_parser("config").add_subparsers(dest="config_op", required=True)
     settings = config.add_parser("set")
-    settings.add_argument("--policy", choices=("fifo", "sjf"))
+    settings.add_argument("--policy", choices=POLICIES)
     settings.add_argument("--vision-execution", choices=("serial", "dual"))
     settings.add_argument("--core-ratio", choices=RATIOS)
     settings.add_argument("--core-masks", nargs=2, type=lambda value: int(value, 0))
     settings.add_argument("--shared-split-kib", type=lambda value: value if value == "equal" else int(value))
+    rebalance = config.add_parser("rebalance")
+    rebalance.add_argument("--core-ratio", choices=RATIOS)
+    rebalance.add_argument("--core-masks", nargs=2, type=lambda value: int(value, 0))
+    rebalance.add_argument("--shared-split-kib", type=lambda value: value if value == "equal" else int(value))
     chat = ops.add_parser("chat")
     chat.add_argument("text")
     chat.add_argument("--session", type=int, default=0)

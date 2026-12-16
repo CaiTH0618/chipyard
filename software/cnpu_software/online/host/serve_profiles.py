@@ -12,19 +12,20 @@ SYMBOLS = ("weights", "programs", "relocations", "patch_groups", "bindings", "mo
            "segments", "configurations", "scenarios", "serve_test_input")
 
 
-def pack_profiles(build, models, data, target, limits=None, *, with_llama=True):
+def pack_profiles(build, data, target, limits=None, *, with_llama=True):
     base = Limits.load(limits)
     half = base.shared_spm_pool_bytes // 2
     if base.private_spad_bytes_per_core != 128 * KIB or half != 512 * KIB:
         raise ValueError("serve-app requires the default 128 KiB / 1 MiB model bundle")
     reduced = Limits(128 * KIB, half, (0, half // 2, half))
     expanded = Limits(256 * KIB, base.shared_spm_pool_bytes, base.shared_spm_lease_sizes_bytes)
-    private_models = build / "private-models"
-    for name in SERVE_MODELS:
-        compile_bundle(name, data / name, target, private_models / name, limits=expanded,
-                       configurations={n: expanded.shared_spm_lease_sizes_bytes for n in range(1, 5)})
+    default_models, private_models = build / "serve-models", build / "private-models"
+    for root, profile in ((default_models, base), (private_models, expanded)):
+        for name in SERVE_MODELS:
+            compile_bundle(name, data / name, target, root / name, limits=profile, serve=True,
+                           configurations={n: profile.shared_spm_lease_sizes_bytes for n in range(1, 5)})
     plans, assets = [], []
-    for name, root, profile in zip(PROFILES, (models, models, private_models), (base, reduced, expanded), strict=True):
+    for name, root, profile in zip(PROFILES, (default_models, default_models, private_models), (base, reduced, expanded), strict=True):
         stage = build / name
         stage.mkdir(parents=True, exist_ok=True)
         limits_file = stage / "resources.json"
@@ -43,7 +44,7 @@ def merge_profiles(directory, target_tag, plans, assets, *, data=None, target=No
     input_sizes = plans[0]["serve_assets"]["input_sizes"]
     def model_interface(plan):
         return [(m["name"], {"shared_rows": 0, "shared_offset": 0} | m["serve_input"],
-                 m["output_cols"]) for m in plan["models"]]
+                 m["output_cols"], m.get("subgraphs")) for m in plan["models"]]
 
     interface = model_interface(plans[0])
     for plan in plans:
@@ -88,7 +89,7 @@ def merge_profiles(directory, target_tag, plans, assets, *, data=None, target=No
     (directory / "serve_profiles.h").write_text("".join(header) + "const struct experiment_assets profiles[] = {\n"
                                                 + "".join(rows) + "};\n")
     (directory / "assets.S").write_text("".join(assembly))
-    manifest_data = {"profiles": dict(zip(PROFILES, plans, strict=True))}
+    manifest_data = {"profiles": dict(zip(PROFILES, plans, strict=True)), "vision_timing": True}
     if data is not None:
         from .serve_llama import pack_llama
         manifest_data["llama"] = pack_llama(directory, data / "llama_3_2_1b", target)

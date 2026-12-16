@@ -4,7 +4,7 @@ import struct
 from .contract import PROGRAM_TAG, VALUES
 
 LD, MXU, VPU, ST = range(4)
-WEIGHTS, INPUT, WORK, OUTPUT, SHARED_BUS, SHARED_LOCAL, EVENT = range(7)
+WEIGHTS, INPUT, WORK, OUTPUT, SHARED_BUS, SHARED_LOCAL, EVENT, KV_APPEND, ROPE = range(9)
 HEADER = struct.Struct("<4sHHII")
 ENTRY = struct.Struct("<HHIII")
 DMA_BASE = struct.Struct("<QII")

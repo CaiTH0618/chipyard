@@ -35,7 +35,7 @@ int llama_bind(const struct llama_assets *assets, const struct llama_segment *se
     if (binding->private_end > PRIVATE_SPM_BYTES || binding->shared_end > LEASE_BYTES
             || binding->event_need > segment->event_count
             || patch_image(*image, assets->groups + binding->group, binding->groups, assets->relocations,
-                           assets->relocation_bytes, state, values, LOAD | REQUEST | DYNAMIC) < 0)
+                            assets->relocation_bytes, state, values, LOAD | REQUEST | DYNAMIC | LLAMA_WINDOW) < 0)
         return 2;
     return 0;
 }

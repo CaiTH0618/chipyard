@@ -58,8 +58,14 @@ int experiment_select(unsigned profile);
 struct online_result;
 int experiment_placement(unsigned model, unsigned mask, unsigned bytes, unsigned offset,
                          unsigned event, unsigned event_budget, struct stream *stream);
-int experiment_start(unsigned i, struct stream stream, const void *input, uint32_t bytes);
-int experiment_step(unsigned i, uint8_t *output, struct online_result *result);
+struct vision_progress {
+    unsigned next, lease_masks;
+    uint64_t started, bind, device, longest;
+};
+int experiment_start(unsigned i, struct stream stream, const void *input, unsigned slot,
+                     struct vision_progress *progress);
+/* 0: running, 1: complete, 2: yielded at an idle boundary, or CFOS_EXIT_DIRTY. */
+int experiment_step(unsigned i, uint8_t *output, struct online_result *result, int yield);
 int experiment_prepare(struct report *report);
 int experiment_llama_segment(const struct image core[4], unsigned events);
 #endif

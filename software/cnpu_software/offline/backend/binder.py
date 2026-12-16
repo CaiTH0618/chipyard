@@ -2,11 +2,11 @@
 from dataclasses import dataclass
 import struct
 
-from .program import EVENT, INPUT, OUTPUT, SHARED_BUS, SHARED_LOCAL, WEIGHTS, WORK
-LIFETIMES = ((WEIGHTS, WORK), (INPUT, OUTPUT), (SHARED_BUS, SHARED_LOCAL, EVENT))
+from .program import EVENT, INPUT, KV_APPEND, OUTPUT, ROPE, SHARED_BUS, SHARED_LOCAL, WEIGHTS, WORK
+LIFETIMES = ((WEIGHTS, WORK), (INPUT, OUTPUT, KV_APPEND, ROPE), (SHARED_BUS, SHARED_LOCAL, EVENT))
 LIFETIME_INDEX = dict(zip(("static", "request", "dynamic"), LIFETIMES, strict=True))
 RELOCATION = struct.Struct("<IHHQ")
-FIELDS = [struct.Struct(fmt) for fmt in ("<Q", "<Q", "<Q", "<Q", "<Q", "<I", "<H")]
+FIELDS = [struct.Struct(fmt) for fmt in ("<Q", "<Q", "<Q", "<Q", "<Q", "<I", "<H", "<Q", "<Q")]
 
 
 def write_relocations(stream, relocations):
@@ -52,12 +52,12 @@ class ImageBinder:
                     raise ValueError("invalid relocation record")
                 records.append((site, addend))
                 sites.append((site, site + field.size))
-                if kind <= SHARED_BUS:
-                    self.hbm_sites[site] = kind
-                elif kind == SHARED_LOCAL:
+                if kind == SHARED_LOCAL:
                     self.local_sites.add(site)
-                else:
+                elif kind == EVENT:
                     self.event_sites.add(site)
+                else:
+                    self.hbm_sites[site] = kind
             self.groups[kind] = records, max(addend for _, addend in records)
         sites.sort()
         if any(left[1] > right[0] for left, right in zip(sites, sites[1:])):
