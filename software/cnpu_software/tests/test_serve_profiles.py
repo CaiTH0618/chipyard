@@ -25,7 +25,7 @@ class ServeProfiles(unittest.TestCase):
         board = Board.__new__(Board)
         board.profiles = ["default", "shared-512k"]
         board.dma = Mock()
-        request = SimpleNamespace(id=7, request={"op": "set", "hbm_rate": 2560, "sram_profile": "shared-512k"})
+        request = SimpleNamespace(id=7, terminal=0, request={"op": "set", "hbm_rate": 2560, "sram_profile": "shared-512k"})
         board.header(0x10000, request)
         writes = board.dma.write.call_args_list
         values = ONLINE_COMMAND.unpack(writes[1].args[1] + writes[0].args[1])
@@ -40,8 +40,8 @@ class ServeProfiles(unittest.TestCase):
     def test_rebalance_only_publishes_lease_fields(self):
         board = Board.__new__(Board)
         board.dma = Mock()
-        item = SimpleNamespace(id=8, request={"op": "rebalance", "core_masks": [1, 14], "shared_split_kib": 256})
+        item = SimpleNamespace(id=8, terminal=0, request={"op": "rebalance", "core_masks": [1, 14], "shared_split_kib": 256})
         board.header(0x10000, item)
         body, identifier = board.dma.write.call_args_list
         values = ONLINE_COMMAND.unpack(identifier.args[1] + body.args[1])
-        self.assertEqual(values, (8, 0, SERVE_REBALANCE, 0, 0, *([SERVE_INHERIT] * 4), 0xe1, 262144))
+        self.assertEqual(values, (8, 0, SERVE_REBALANCE, 0, 0, *([SERVE_INHERIT] * 4), 0xe1, 262144, 0))

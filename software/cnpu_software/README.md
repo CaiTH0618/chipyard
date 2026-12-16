@@ -223,7 +223,8 @@ make -C tests/vcu128_cnpu_mxu_run llama-cache \
 `make serve-pack` 单独构建资产，`make serve-elf` 单独构建程序。
 Host Python 需要 NumPy 和 CFOS 的 `pyelftools`，板端需要支持 console 的 CFOS。
 从 `software/cnpu_software` 启动服务，其他终端使用同一目录或传入同一个绝对
-`--socket` 路径。
+`--socket` 路径。CLI 用该路径连接用户入口，并自动派生管理路径，例如
+`cnpu-serve.sock` 对应 `cnpu-serve.admin.sock`。
 
 ```sh
 python3 -B -m online.host.serve start --build ../../build/cnpu_software/serve \
@@ -234,12 +235,15 @@ python3 -B -m online.host.serve infer resnet50 0
 python3 -B -m online.host.serve infer vit_b_16 0
 python3 -B -m online.host.serve status
 python3 -B -m online.host.serve test
-python3 -B -m online.host.serve wait 3
+python3 -B -m online.host.serve status --test 5
+python3 -B -m online.host.serve wait 5
 python3 -B -m online.host.serve stop
 ```
 
-`status` 的 `models` 字段列出服务已注册的模型。用 `test` 返回的 ID 替换 `wait` 示例中的数字。首版 CLI 由同一个受信任的 Unix
-用户操作。输入以样本 ID 指定，默认在线按 FIFO 串行执行。省略测试参数时，运行 PointNet 与 MobileNetV2 的
+`status` 的 `models` 字段列出服务已注册的模型。用 `test` 返回的 ID 替换示例中的数字。用户入口允许 `infer` 和 `chat`，其余服务命令（含 `reset`）
+走管理入口。两个 Socket 默认限服务进程账户访问。`start --user-gid GID` 可将用户入口开放给指定
+Unix 用户组，其所在目录也需允许该组访问。`start --input-timeout SECONDS` 设置输入期限，默认 30 秒。
+输入以样本 ID 指定，默认在线按 FIFO 串行执行。省略测试参数时，运行 PointNet 与 MobileNetV2 的
 `2:2` 场景以及配额匹配的独跑基线。
 Host 按受理顺序转发请求和输入，以请求 ID 路由回复。Rocket 维护请求队列并决定
 执行顺序、上下文、程序变体及租约。两个上下文共享一个请求入口。测试前的请求
@@ -250,7 +254,9 @@ Rocket 状态快照，计时结束后通过 CFOS 控制路径恢复传输。
 ### 管理窗口的独占测试
 
 下列命令可在同一次 `start` 后连续提交。每次 `test` 返回 ID，`status` 显示已提交测试的状态，
-`wait ID` 取得报告。指定 `--output DIR` 会保存 JSON，完整视觉矩阵另外保存双路和独跑 CSV 及聚合 JSON。
+`status --test ID` 查询单项状态和临时配置，`wait ID` 取得报告。服务保留最近 32 项已终结测试的状态和结果。
+`cancel ID` 请求取消等待中的推理或测试。运行中的测试在安全边界排空后恢复在线配置，再返回取消结果。
+`status` 的 `last_hbm` 显示最近一次有效测量及其来源测试 ID。指定 `--output DIR` 会保存 JSON，完整视觉矩阵另外保存双路和独跑 CSV 及聚合 JSON。
 
 ```sh
 python3 -B -m online.host.serve test --models resnet50 --iterations 10

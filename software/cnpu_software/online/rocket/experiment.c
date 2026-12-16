@@ -447,6 +447,10 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
                 complete(part, &cursor->whole_phase, done - (job->phase ? phase_start : window_start));
         }
 
+#ifdef CNPU_SERVE
+        if (!error && terminal && serve_test_cancelled())
+            error = SERVE_CANCELLED;
+#endif
         if (!timed && reached(streams, warm, scenario->warmup_iters)) {
             for (unsigned i = 0; i < 2; ++i)
                 cursors[i].whole_window = cursors[i].whole_phase = !cursors[i].seg && !jobs[i].active;
@@ -617,6 +621,8 @@ int experiment_test(const struct cfos_args *args, unsigned capacity, unsigned *w
     struct scenario_report *cases = (void *)(report + 1);
     uint64_t start = cycle();
     for (unsigned i = 0; i < plan->count; ++i) {
+        if (serve_test_cancelled())
+            return SERVE_CANCELLED;
         cases[i] = (struct scenario_report){0};
         int error = run_scenario(report, &cases[i], &scenes[i], args, plan->model, inputs, capacity);
         if (error) {

@@ -1,4 +1,5 @@
 #include "cfos.h"
+#include "mailbox.h"
 #include "experiment.h"
 #include "membw.h"
 #include "membw_bench.h"
@@ -27,6 +28,17 @@ struct request_slot {
 static struct request_slot slots[REQUEST_SLOTS];
 _Alignas(64) static volatile struct serve_state state = {.masks = 0xa5, .split = SERVE_INHERIT};
 _Alignas(64) static volatile uint32_t test_ack;
+/* Dedicated application word in the gap between the CFOS console and stacks. */
+_Static_assert(TEST_CANCEL_OFFSET >= CFOS_CONSOLE_OFFSET + sizeof(struct console)
+               && TEST_CANCEL_OFFSET + sizeof(uint32_t) <= CFOS_STACK_BASE - CFOS_MAILBOX_ADDR,
+               "test cancellation overlaps CFOS resident state");
+static volatile uint32_t *const test_cancel = (void *)(CFOS_MAILBOX_ADDR + TEST_CANCEL_OFFSET);
+
+int serve_test_cancelled(void)
+{
+    return *test_cancel == state.test;
+}
+
 static int active[2] = {-1, -1};
 static uint32_t orders[2], order;
 static int exclusive_vision;
@@ -260,6 +272,8 @@ static int run_bandwidth(const struct cfos_args *args, struct membw device,
         if (plan[i + 1] > device.max)
             return 9;
     for (unsigned i = 0; i < count; ++i) {
+        if (serve_test_cancelled())
+            return SERVE_CANCELLED;
         uint32_t rate = plan[i + 1], cap[2] = {rate, 0};
         _Alignas(64) uint8_t report[2048];
         unsigned size = membw_bench_prepare(plan[0]);
@@ -288,6 +302,8 @@ static int run_test(const struct cfos_args *args, struct membw device, const str
         return 9;
     if (!cmd.bytes)
         return 9;
+    state.test_profile = profile;
+    state.test_rate = rate;
     state.test = cmd.id;
     state.pause = cmd.id;
     fence();
@@ -296,7 +312,9 @@ static int run_test(const struct cfos_args *args, struct membw device, const str
     int error = 9;
     unsigned written = 0;
     struct test_bw measurement = {.profile = profile, .restored_profile = state.profile};
-    if (membw_set(device, rate)) {
+    if (serve_test_cancelled())
+        error = SERVE_CANCELLED;
+    else if (membw_set(device, rate)) {
         if (experiment_select(profile))
             return CFOS_EXIT_DIRTY;
         struct cfos_args io = *args;
@@ -326,10 +344,12 @@ static int run_test(const struct cfos_args *args, struct membw device, const str
     if (!membw_set(device, state.rate))
         return CFOS_EXIT_DIRTY;
     measurement.restored = membw_rate(device);
-    if (!error) {
-        memcpy(slots[slot].output, &measurement, sizeof(measurement));
-        result->bytes = sizeof(measurement) + written;
-    }
+    if (!error && serve_test_cancelled())
+        error = SERVE_CANCELLED;
+    memcpy(slots[slot].output, &measurement, sizeof(measurement));
+    result->bytes = sizeof(measurement);
+    if (!error)
+        result->bytes += written;
     state.test = state.pause = 0;
     fence();
     return cfos_write(&cmd.id, sizeof(cmd.id)) == sizeof(cmd.id) ? error : CFOS_EXIT_DIRTY;
@@ -347,6 +367,7 @@ int cfos_entry(const struct cfos_args *args)
         return 1;
     struct membw device = membw_discover(args->dtb);
     state.rate = membw_rate(device);
+    *test_cancel = 0;
     struct {
         uint64_t slots, state, ack;
         uint32_t stride, output, max_rate, max_output;
@@ -357,6 +378,14 @@ int cfos_entry(const struct cfos_args *args)
     if (cfos_write(&hello, sizeof(hello)) != sizeof(hello) || cfos_write(&mail, sizeof(mail)) != sizeof(mail))
         return 1;
     for (;;) {
+        for (unsigned i = 0; i < REQUEST_SLOTS; ++i) {
+            if (!queued(i) || vision_order[i])
+                continue;
+            unsigned terminal = slots[i].command.terminal;
+            if (terminal >= SERVE_CANCELLED && terminal <= SERVE_INPUT_FAILED)
+                complete_request(i, (struct online_result){.context = SERVE_INHERIT,
+                                                          .status = terminal, .order = ++order});
+        }
         int control = first_control();
         int resize = control >= 0 && slots[control].command.op == SERVE_REBALANCE
             && slots[control].command.ready == slots[control].command.id;

@@ -1,3 +1,4 @@
+#include "serve_wire.h"
 #include "experiment.h"
 #include "llama_session.h"
 #include "serve_llama.h"
@@ -242,6 +243,10 @@ int serve_llama_test(const uint32_t *packet, unsigned words, uint8_t *output,
             return error;
         uint8_t *out = output + cursor;
         while (!reply_bytes) {
+            if (serve_test_cancelled()) {
+                committed[session] = 0;
+                return SERVE_CANCELLED;
+            }
             error = serve_llama_step((void *)(out + 32), &reply_bytes);
             if (error)
                 return error;

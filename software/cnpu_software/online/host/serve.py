@@ -5,6 +5,7 @@ import base64
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 import json
 import os
@@ -22,7 +23,8 @@ from .serve_profiles import pack_profiles, write_runtime
 from .serve_tests import llama_results, prepare_llama, prepare_vision
 from .wire import (ONLINE_COMMAND, ONLINE_RESULT, REQUEST_SLOTS, SERVE_BW_REPORT, SERVE_CHAT,
                    SERVE_INFER, SERVE_INHERIT, SERVE_MAGIC, SERVE_MAIL, SERVE_MESSAGE, SERVE_RESET,
-                   SERVE_REBALANCE, SERVE_SET, SERVE_STATE, SERVE_STOP, SERVE_TEST)
+                   SERVE_REBALANCE, SERVE_SET, SERVE_STATE, SERVE_STOP, SERVE_TEST,
+                   SERVE_CANCELLED, SERVE_INPUT_TIMEOUT, SERVE_INPUT_FAILED, TEST_CANCEL_OFFSET)
 
 BUFFER_BYTES = 1 << 20
 LOCAL_LIMIT = 8 << 20
@@ -35,6 +37,13 @@ OPS = {"infer": SERVE_INFER, "chat": SERVE_CHAT, "test": SERVE_TEST, "set": SERV
        "reset": SERVE_RESET, "stop": SERVE_STOP, "rebalance": SERVE_REBALANCE}
 
 
+USER_OPS = {"infer", "chat"}
+ADMIN_OPS = (OPS.keys() - USER_OPS) | {"status", "wait", "cancel"}
+TERMINAL = {SERVE_CANCELLED: ("cancelled", "request cancelled"),
+            SERVE_INPUT_TIMEOUT: ("failed", "timed out waiting for input"),
+            SERVE_INPUT_FAILED: ("failed", "input preparation failed")}
+
+
 @dataclass
 class Pending:
     id: int
@@ -45,6 +54,11 @@ class Pending:
     sent: bool = False
     published: float = 0
     test_plan: dict | None = None
+    terminal: int = 0
+    terminal_sent: bool = False
+    test_cancel_sent: bool = False
+    input_error: str | None = None
+    test_config: dict | None = None
 
 
 class Board:
@@ -64,11 +78,13 @@ class Board:
         self.max_rate = None if maximum == SERVE_INHERIT else maximum
         self.dma = channel.session.board
         self.snapshot = {}
+        self.pause_started = None
+        self.last_hbm = None
         self.refresh()
 
     def refresh(self):
         raw = SERVE_STATE.unpack(self.dma.read(self.state_address, SERVE_STATE.size))
-        pause, rate, profile, version, policy, dual, masks, split, a, b, queued, test = raw
+        pause, rate, profile, version, policy, dual, masks, split, a, b, queued, test, test_profile, test_rate = raw
         masks = [masks & 15, masks >> 4]
         self.snapshot = {
             "run_id": self.channel.run, "max_hbm_rate": self.max_rate, "hbm_rate": rate,
@@ -80,6 +96,7 @@ class Board:
             "shared_split_kib": "equal" if split == SERVE_INHERIT else split // 1024,
             "active": [{"id": key, "context": i} for i, key in enumerate((a, b)) if key],
             "queued": queued, "test_id": test or None,
+            "test_config": {"sram_profile": self.profiles[test_profile], "hbm_rate": test_rate} if test else None,
             "sram_profiles": {name: profile["resources"] for name, profile in self.plan["profiles"].items()},
         }
         return pause
@@ -103,18 +120,30 @@ class Board:
                                      SERVE_INHERIT if rate is None else rate,
                                      SERVE_INHERIT if policy is None else POLICIES.index(policy),
                                      SERVE_INHERIT if dual is None else ("serial", "dual").index(dual),
-                                     packed_masks, split)
+                                     packed_masks, split, item.terminal)
         self.dma.write(address + WORD.size, fields[WORD.size:])
         self.dma.write(address, fields[:WORD.size])
 
     def cycle(self, pending, slots):
-        pause = self.refresh()
-        if pause:
-            self.dma.write(self.ack_address, WORD.pack(pause))
-            # CFOS polls BRAM here. Rocket sends the notification after HBM measurement.
-            if WORD.unpack(self.channel.receive(WORD.size))[0] != pause:
+        if self.pause_started is not None:
+            pause = self.snapshot["test_id"]
+            test = next((item for item in slots.values() if item.id == pause), None)
+            if test is not None:
+                test.test_config = self.snapshot["test_config"]
+                if test.terminal == SERVE_CANCELLED and not test.test_cancel_sent:
+                    self.channel.session.write(TEST_CANCEL_OFFSET, WORD.pack(pause))
+                    test.test_cancel_sent = True
+            # Only poll the CFOS BRAM mailbox during measurement.
+            try:
+                ready = self.channel.request(timeout=0)
+            except TimeoutError:
+                if monotonic() - self.pause_started > self.channel.timeout:
+                    raise TimeoutError(f"Rocket test {pause} did not finish")
+                return []
+            if ready is None or WORD.unpack(self.channel.receive(WORD.size))[0] != pause:
                 raise RuntimeError("invalid test transport resume")
-            self.refresh()
+            self.pause_started = None
+        pause = self.refresh()
         completed = []
         for index, item in list(slots.items()):
             address = self.base + index * self.stride
@@ -136,11 +165,16 @@ class Board:
                     reply["core_masks_used"] = [mask for mask in range(1, 16) if transitions & (1 << (16 + mask))]
                 completed.append((item, reply))
                 del slots[index]
-            elif monotonic() - item.published > self.channel.timeout:
+            elif not pause and monotonic() - item.published > self.channel.timeout:
                 raise TimeoutError(f"Rocket request {item.id} did not complete")
         if any(item.request["op"] == "stop" for item, _ in completed):
             if self.channel.finish():
                 raise RuntimeError("CFOS service exited with an error")
+            return completed
+        if pause:
+            # Deliver prior terminal results before granting exclusive HBM access.
+            self.dma.write(self.ack_address, WORD.pack(pause))
+            self.pause_started = monotonic()
             return completed
         for index in range(REQUEST_SLOTS):
             if index not in slots and pending:
@@ -149,9 +183,14 @@ class Board:
                 slots[index] = item
                 self.header(self.base + index * self.stride, item)
         for index, item in slots.items():
+            address = self.base + index * self.stride
+            if item.terminal:
+                if not item.terminal_sent:
+                    self.dma.write(address + ONLINE_COMMAND.size - WORD.size, WORD.pack(item.terminal))
+                    item.terminal_sent = True
+                continue
             if item.sent or item.payload is None:
                 continue
-            address = self.base + index * self.stride
             if item.payload:
                 self.dma.write(address + 128, item.payload)
             self.dma.write(address + 16, WORD.pack(len(item.payload)))
@@ -167,7 +206,15 @@ class Board:
                 missing.append("llama_3_2_1b")
             return reply | {"error": "models lack programs for requested SRAM profile", "missing_models": missing}
         if status:
-            return reply | {"error": f"Rocket rejected request with status {status}"}
+            state, error = TERMINAL.get(status, ("failed", f"Rocket rejected request with status {status}"))
+            reply |= {"state": state, "error": error}
+            if item.request["op"] == "test" and len(payload) == SERVE_BW_REPORT.size:
+                _, restored, profile, previous, *_ = SERVE_BW_REPORT.unpack(payload)
+                reply["restored_config"] = {"sram_profile": self.profiles[previous], "hbm_rate": restored}
+                if item.test_config is not None:
+                    reply["test_config"] = {"sram_profile": self.profiles[profile],
+                                            "hbm_rate": item.test_config["hbm_rate"]}
+            return reply
         request = item.request
         match request["op"]:
             case "infer":
@@ -236,18 +283,27 @@ class Board:
                                  "observed_bytes_per_kcycle": (read + write) * 1000 / cycles if cycles else None}
                 if request.get("kind") == "hbm":
                     report["hbm"] = {"scope": "per_case", "restored_rate": restored}
+                if request.get("kind") == "hbm":
+                    last = cases[-1]
+                    self.last_hbm = {"test_id": item.id, "scope": "last_sweep_case",
+                                     "rate": last["hbm_rate"], "bus_cycles": last["mbus_cycles"],
+                                     "read_bytes": last["read_bytes"], "write_bytes": last["write_bytes"],
+                                     "observed_bytes_per_kcycle": last["axi_b_per_kcycle"]}
+                elif cycles:
+                    self.last_hbm = {"test_id": item.id, **report["hbm"]}
                 report["request"] = {key: val for key, val in request.items() if key != "op" and val is not None}
                 value = (report, cases)
         return reply | {"result": value, "elapsed_seconds": monotonic() - item.received}
 
 
 class Service:
-    def __init__(self, board):
-        self.board = board
+    def __init__(self, board, input_timeout=30):
+        self.board, self.input_timeout = board, input_timeout
         self.pending = deque()
         self.slots = {}
         self.inflight = {}
         self.tests = {}
+        self.preparing = set()
         self.next_id = 0
         self.closing = False
         self.stop_replied = asyncio.Event()
@@ -261,8 +317,6 @@ class Service:
             raise ValueError(self.error or "service is busy or stopping")
         if op == "test" and request.get("kind", "vision") not in ("vision", "hbm", "llama"):
             raise ValueError("unknown test kind")
-        if op == "test" and len(self.tests) >= 32:
-            raise ValueError("collect finished tests before submitting more")
         if op == "infer" and request["model"] not in self.board.models:
             raise ValueError("unknown model")
         if op in ("chat", "reset") and (type(request["session"]) is not int or not 0 <= request["session"] < 2):
@@ -289,7 +343,7 @@ class Service:
         self.inflight[item.id] = item
         self.pending.append(item)
         if op == "test":
-            self.tests[item.id] = item.future
+            self.tests[item.id] = item
         self.closing = op == "stop"
         return item
 
@@ -299,7 +353,13 @@ class Service:
                 # A single transport owner performs each board cycle.
                 for item, reply in await asyncio.to_thread(self.board.cycle, self.pending, self.slots):
                     self.inflight.pop(item.id)
+                    if item.input_error and reply.get("state") == "failed":
+                        reply["error"] = item.input_error
                     item.future.set_result(reply)
+                    if item.id in self.tests:
+                        finished = [key for key, test in self.tests.items() if test.future.done()]
+                        for key in finished[:-32]:
+                            self.tests.pop(key)
                     if item.request["op"] == "stop":
                         return
                 await asyncio.sleep(.002)
@@ -309,74 +369,138 @@ class Service:
                 if not item.future.done():
                     item.future.set_result({"id": item.id, "error": self.error})
 
-    async def client(self, reader, writer):
+    def test_status(self, item, snapshot):
+        active = snapshot.get("test_id") == item.id
+        state = "running" if active else "queued"
+        config = {key: item.request[key] for key in
+                  ("sram_profile", "hbm_rate", "core_ratio", "core_masks", "quota_kib")
+                  if item.request.get(key) is not None}
+        if active:
+            config.update(snapshot["test_config"])
+        if item.request.get("kind") == "hbm" and item.test_plan:
+            config["hbm_rates"] = item.test_plan["rates"]
+        if item.future.done():
+            result = item.future.result()
+            config.update(result.get("test_config", {}))
+            state = result.get("state", "failed" if "error" in result else "completed")
+            if "result" in result:
+                report = result["result"][0]
+                config.update(sram_profile=report["sram"]["profile"])
+                if "rate" in report["hbm"]:
+                    config["hbm_rate"] = report["hbm"]["rate"]
+        return {"id": item.id, "state": state, "config": config,
+                "cancelling": item.terminal == SERVE_CANCELLED and not item.future.done()}
+
+    def status(self, test_id):
+        snapshot = self.board.snapshot
+        if test_id is not None:
+            return self.test_status(self.tests[test_id], snapshot)
+        return snapshot | {"error": self.error, "last_hbm": self.board.last_hbm,
+                           "tests": [self.test_status(item, snapshot) for item in self.tests.values()],
+                           "pending_config": [
+                               {"id": item.id, **{key: value for key, value in item.request.items() if key != "op"}}
+                               for item in self.inflight.values() if item.request["op"] in ("set", "rebalance")]}
+
+    def cancel(self, identifier):
+        item = self.inflight.get(identifier)
+        if item is None or item.request["op"] not in {"infer", "chat", "test"}:
+            raise ValueError("no cancellable request with this ID")
+        if any(row["id"] == identifier for row in self.board.snapshot.get("active", ())):
+            raise ValueError("online request is already running")
+        if item.terminal and item.terminal != SERVE_CANCELLED:
+            raise ValueError("request is already terminating")
+        item.terminal = SERVE_CANCELLED
+        return {"id": identifier, "cancelling": True}
+
+    async def test_input(self, request):
+        profile = self.board.plan["profiles"][request["sram_profile"]]
+        if request.get("kind") == "hbm":
+            plan = self.board.plan["membw"][request["case"]].copy()
+            plan["rates"] = request.get("rates") or plan["rates"]
+            if self.board.max_rate is None or not 1 <= len(plan["rates"]) <= 32 or any(
+                    type(rate) is not int or not 0 <= rate <= self.board.max_rate for rate in plan["rates"]):
+                raise ValueError("invalid HBM rates")
+            payload = struct.pack(f"<{len(plan['rates']) + 1}I", plan["id"], *plan["rates"])
+            plan["output_bytes"] = len(plan["rates"]) * (48 + MEMBW_REPORT.size)
+        elif request.get("kind") == "llama":
+            info = self.board.client_info
+            llama = self.board.plan["registered"].get("llama_3_2_1b")
+            if not llama or request["sram_profile"] not in llama["profiles"]:
+                raise ValueError("Llama lacks test programs for the requested SRAM profile")
+            payload, plan = await asyncio.to_thread(prepare_llama, request["scenario"],
+                                                    Path(info["data"]), Path(info["checkpoint"]),
+                                                    info["llama"])
+        else:
+            chosen = request.get("models") or list(self.board.models)[:2]
+            if not chosen or any(name not in self.board.models or request["sram_profile"] not in
+                                 self.board.plan["registered"][name]["profiles"] for name in chosen):
+                raise ValueError("test models lack programs for the requested SRAM profile")
+            request["models"] = chosen
+            payload, plan = await asyncio.to_thread(prepare_vision, request, profile,
+                                                    Path(self.board.client_info["data"]))
+        if len(payload) > self.board.output - 128 or plan["output_bytes"] + SERVE_BW_REPORT.size > self.board.max_output:
+            raise ValueError("test exceeds board transport capacity")
+        return payload, plan
+
+    async def receive_input(self, item, reader, writer):
+        try:
+            async with asyncio.timeout(max(0, item.received + self.input_timeout - monotonic())):
+                if item.request["op"] == "test":
+                    payload, item.test_plan = await self.test_input(item.request)
+                else:
+                    writer.write(json.dumps({"prepare": self.board.client_info, "id": item.id}).encode() + b"\n")
+                    await writer.drain()
+                    line = await reader.readline()
+                    if not line:
+                        raise ValueError("window disconnected before sending input")
+                    payload = base64.b64decode(line.strip(), validate=True)
+                    if not payload or len(payload) > self.board.output - 128:
+                        raise ValueError("invalid input length")
+                if not item.terminal:
+                    item.payload = payload
+        except TimeoutError:
+            if not item.terminal:
+                item.terminal = SERVE_INPUT_TIMEOUT
+        except (ValueError, KeyError, TypeError, RuntimeError, OSError, struct.error) as error:
+            if not item.terminal:
+                item.input_error = str(error)
+                item.terminal = SERVE_INPUT_FAILED
+
+    async def client(self, reader, writer, admin=False):
         item = None
         try:
-            request = json.loads(await reader.readline())
+            request = json.loads(await asyncio.wait_for(reader.readline(), self.input_timeout))
             if not isinstance(request, dict):
                 raise ValueError("expected a request object")
             op = request["op"]
+            if op not in (ADMIN_OPS if admin else USER_OPS):
+                raise ValueError("operation is not allowed on this socket")
             if op == "status":
-                active_test = self.board.snapshot.get("test_id")
-                reply = self.board.snapshot | {"error": self.error, "tests": [
-                    {"id": test_id, "state": ("failed" if future.result().get("error") else "completed")
-                     if future.done() else ("running" if active_test == test_id else "queued")}
-                    for test_id, future in self.tests.items()
-                ], "pending_config": [
-                    {"id": item.id, **{key: value for key, value in item.request.items() if key != "op"}}
-                    for item in self.inflight.values() if item.request["op"] in ("set", "rebalance")
-                ]}
+                reply = self.status(request.get("test"))
+            elif op == "cancel":
+                reply = self.cancel(request["id"])
             elif op == "wait":
-                reply = await asyncio.shield(self.tests[request["id"]])
-                self.tests.pop(request["id"], None)
+                reply = await asyncio.shield(self.tests[request["id"]].future)
             else:
                 if op == "test":
                     request["sram_profile"] = request.get("sram_profile") or "default"
                 item = self.register(request)
                 if op == "test":
-                    profile = self.board.plan["profiles"][request["sram_profile"]]
-                    if request.get("kind") == "hbm":
-                        plan = self.board.plan["membw"][request["case"]].copy()
-                        plan["rates"] = request.get("rates") or plan["rates"]
-                        if self.board.max_rate is None or not 1 <= len(plan["rates"]) <= 32 or any(
-                                type(rate) is not int or not 0 <= rate <= self.board.max_rate for rate in plan["rates"]):
-                            raise ValueError("invalid HBM rates")
-                        payload = struct.pack(f"<{len(plan['rates']) + 1}I", plan["id"], *plan["rates"])
-                        plan["output_bytes"] = len(plan["rates"]) * (48 + MEMBW_REPORT.size)
-                    elif request.get("kind") == "llama":
-                        info = self.board.client_info
-                        llama = self.board.plan["registered"].get("llama_3_2_1b")
-                        if not llama or request["sram_profile"] not in llama["profiles"]:
-                            raise ValueError("Llama lacks test programs for the requested SRAM profile")
-                        payload, plan = await asyncio.to_thread(prepare_llama, request["scenario"],
-                                                                Path(info["data"]), Path(info["checkpoint"]),
-                                                                info["llama"])
-                    else:
-                        chosen = request.get("models") or list(self.board.models)[:2]
-                        if not chosen or any(name not in self.board.models or request["sram_profile"] not in
-                                             self.board.plan["registered"][name]["profiles"] for name in chosen):
-                            raise ValueError("test models lack programs for the requested SRAM profile")
-                        request["models"] = chosen
-                        payload, plan = await asyncio.to_thread(prepare_vision, request, profile,
-                                                                Path(self.board.client_info["data"]))
-                    if len(payload) > self.board.output - 128 or plan["output_bytes"] + SERVE_BW_REPORT.size > self.board.max_output:
-                        raise ValueError("test exceeds board transport capacity")
-                    item.payload, item.test_plan = payload, plan
-                if item.payload is None:
-                    writer.write(json.dumps({"prepare": self.board.client_info}).encode() + b"\n")
-                    await writer.drain()
-                    packed = base64.b64decode((await reader.readline()).strip(), validate=True)
-                    if len(packed) > self.board.output - 128:
-                        raise ValueError("input exceeds transport capacity")
-                    item.payload = packed
-                reply = {"test_id": item.id} if op == "test" else await asyncio.shield(item.future)
+                    task = asyncio.create_task(self.receive_input(item, reader, writer))
+                    self.preparing.add(task)
+                    task.add_done_callback(self.preparing.discard)
+                    reply = {"test_id": item.id}
+                else:
+                    if item.payload is None:
+                        input_task = asyncio.create_task(self.receive_input(item, reader, writer))
+                        try:
+                            await asyncio.wait((input_task, item.future), return_when=asyncio.FIRST_COMPLETED)
+                        finally:
+                            if not input_task.done():
+                                input_task.cancel()
+                    reply = await asyncio.shield(item.future)
         except (ValueError, KeyError, TypeError, OSError) as error:
-            reply = {"error": str(error)}
-        finally:
-            if item and item.payload is None:
-                if item.request["op"] == "test":
-                    self.tests.pop(item.id, None)
-                item.payload = b""
+            reply = {"error": str(error) if not isinstance(error, KeyError) else f"unknown key or ID {error}"}
         try:
             writer.write(json.dumps(reply).encode() + b"\n")
             await writer.drain()
@@ -388,25 +512,49 @@ class Service:
                 self.stop_replied.set()
 
 
-async def listen(service, path):
+def admin_socket(path):
+    return path.with_name(path.stem + ".admin" + path.suffix)
+
+
+async def listen(service, path, user_gid=None):
+    paths = (path, admin_socket(path))
+    servers = []
     mode = os.umask(0o177)
     try:
-        server = await asyncio.start_unix_server(service.client, path, limit=LOCAL_LIMIT)
+        for index, endpoint in enumerate(paths):
+            server = await asyncio.start_unix_server(partial(service.client, admin=bool(index)),
+                                                     endpoint, limit=LOCAL_LIMIT)
+            servers.append(server)
+            if index == 0 and user_gid is not None:
+                os.chown(endpoint, -1, user_gid)
+                endpoint.chmod(0o660)
+    except BaseException:
+        for endpoint, server in zip(paths, servers):
+            server.close()
+            await server.wait_closed()
+            endpoint.unlink(missing_ok=True)
+        raise
     finally:
         os.umask(mode)
     try:
-        async with server:
-            await service.run()
-            if service.closing and not service.error:
-                await service.stop_replied.wait()
+        await service.run()
+        if service.closing and not service.error:
+            await service.stop_replied.wait()
     finally:
-        path.unlink(missing_ok=True)
+        for endpoint, server in zip(paths, servers):
+            server.close()
+            await server.wait_closed()
+            endpoint.unlink(missing_ok=True)
     if service.error:
         raise RuntimeError(service.error)
 
+
 def start(args):
-    if args.socket.exists() or args.socket.is_symlink():
-        raise ValueError(f"socket path already exists: {args.socket}")
+    if not 0 < args.input_timeout < float("inf"):
+        raise ValueError("input timeout must be positive and finite")
+    for endpoint in (args.socket, admin_socket(args.socket)):
+        if endpoint.exists() or endpoint.is_symlink():
+            raise ValueError(f"socket path already exists: {endpoint}")
     assets = args.build / "online"
     elf = assets / "app.elf"
     config = json.loads(args.config.read_text())
@@ -444,7 +592,7 @@ def start(args):
                 raise
             channel.send(descriptor)
             board = Board(channel, args.data, plan, args.checkpoint)
-            asyncio.run(listen(Service(board), args.socket))
+            asyncio.run(listen(Service(board, args.input_timeout), args.socket, args.user_gid))
 
 
 def pack(args):
@@ -522,8 +670,11 @@ def main():
                                       default=Path.home() / "proj/SimpleNNs/checkpoints/llama_3_2_1b")
     ops.choices["start"].add_argument("--device", default="/dev/xdma0")
     ops.choices["start"].add_argument("--timeout", type=float, default=3600)
-    for name in ("status", "stop"):
-        ops.add_parser(name)
+    ops.choices["start"].add_argument("--input-timeout", type=float, default=30)
+    ops.choices["start"].add_argument("--user-gid", type=int)
+    ops.add_parser("status").add_argument("--test", type=int)
+    ops.add_parser("stop")
+    ops.add_parser("cancel").add_argument("id", type=int)
     test = ops.add_parser("test")
     test.add_argument("--kind", choices=("vision", "hbm", "llama"), default="vision")
     test.add_argument("--case")
@@ -579,7 +730,8 @@ def main():
             request.update(plan)
         if request["op"] == "config":
             request["op"] = request.pop("config_op")
-        reply = asyncio.run(call(args.socket, request))
+        endpoint = args.socket if request["op"] in USER_OPS else admin_socket(args.socket)
+        reply = asyncio.run(call(endpoint, request))
         if args.op == "wait" and args.output and "result" in reply:
             from .static_report import save_service_matrix
 
