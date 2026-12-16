@@ -1,6 +1,5 @@
 """Pack a scripted sequence of full-model Llama KV windows for one CFOS run."""
 
-import argparse
 from bisect import bisect_right
 import hashlib
 import json
@@ -13,11 +12,9 @@ from offline.backend.binder import ImageBinder, RELOCATION
 from offline.backend.contract import write_c_header
 from offline.backend.resources import Limits
 from offline.backend.program import DMA_BASE, WEIGHTS
-from offline.backend.target import Target, align
+from offline.backend.target import align
 from offline.bundle import file_digest, load_bundle
 from offline.check import choose_variant
-from offline.compile import compile_bundle
-from offline.llama_sequence import drive_dialogue
 from offline.models import llama_3_2_1b as llama
 from .runner import dynamic_limits
 from .wire import WIRE, write_header
@@ -205,70 +202,3 @@ def pack(build, source, target, steps, *, diagnostics=False):
         "weights_bytes": payload_file.stat().st_size, "weights_sha256": file_digest(payload_file),
     }, indent=2) + "\n")
     print(f"{len(windows)} windows, {len(segments)} segments, {payload_file.stat().st_size} weight bytes")
-
-
-def prepare(source, checkpoint, target, limits, scenario, build, *, diagnostics=False):
-    import torch
-    from transformers import AutoTokenizer, LlamaForCausalLM
-
-    manifest = llama.read_manifest(source)
-    for name in ("config.json", "model.safetensors", "tokenizer.json",
-                 "tokenizer_config.json", "special_tokens_map.json"):
-        if file_digest(checkpoint / name) != manifest["source"]["files_sha256"][name]:
-            raise ValueError(f"{name}: checkpoint differs from the CNPU export")
-    torch.set_num_threads(4)
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
-    model = LlamaForCausalLM.from_pretrained(checkpoint, local_files_only=True, dtype=torch.float32,
-                                            attn_implementation="eager").eval()
-    steps, history = [], []
-    configurations = {target.cores: (limits.shared_spm_pool_bytes,)}
-
-    def append(ids, *, emit_logits):
-        window = llama.Window(len(history), len(ids), emit_logits=emit_logits)
-        bundle = build / f"kv_{window.prefix}_{window.rows}"
-        next_token = None
-        if emit_logits:
-            with torch.inference_mode():
-                result = model(input_ids=torch.tensor([history + ids]), use_cache=False, logits_to_keep=1)
-                next_token = int(result.logits[0, -1].argmax())
-                if diagnostics:
-                    np.save(build / f"reference_{len(steps)}.npy", result.logits[0, -1].numpy())
-        compile_bundle("llama_3_2_1b", source, target, bundle, limits=limits,
-                       configurations=configurations, window=window)
-        steps.append({"bundle": str(bundle.resolve()), "token_ids": ids, "next_token": next_token})
-        history.extend(ids)
-        return next_token
-
-    eos = manifest["llama"]["eos_token_id"]
-    transcript = drive_dialogue(tokenizer, scenario["turns"], append, eos=eos)
-    (build / "steps.json").write_text(json.dumps(steps, indent=2) + "\n")
-    (build / "reference_transcript.json").write_text(json.dumps(transcript, indent=2, ensure_ascii=False) + "\n")
-    return steps
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, required=True)
-    parser.add_argument("--target", type=Path, required=True)
-    inputs = parser.add_mutually_exclusive_group(required=True)
-    inputs.add_argument("--steps", type=Path)
-    inputs.add_argument("--scenario", type=Path)
-    parser.add_argument("--checkpoint", type=Path)
-    parser.add_argument("--limits", type=Path)
-    parser.add_argument("--build", type=Path, required=True)
-    parser.add_argument("--diagnostics", action="store_true")
-    args = parser.parse_args()
-    target = Target.load(args.target)
-    if args.scenario:
-        if not args.checkpoint or not args.limits:
-            parser.error("--scenario requires --checkpoint and --limits")
-        args.build.mkdir(parents=True, exist_ok=True)
-        steps = prepare(args.data, args.checkpoint, target, Limits.load(args.limits),
-                        json.loads(args.scenario.read_text()), args.build, diagnostics=args.diagnostics)
-    else:
-        steps = json.loads(args.steps.read_text())
-    pack(args.build, args.data, target, steps, diagnostics=args.diagnostics)
-
-
-if __name__ == "__main__":
-    main()

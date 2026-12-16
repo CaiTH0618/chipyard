@@ -2,6 +2,7 @@
 #include "cnpu_mmio.h"
 #include "membw_target.h"
 #include <libfdt.h>
+#include <string.h>
 
 enum error { BAD_PLAN = 1, BAD_HARDWARE, REJECTED, DMA_FAULT, TIMEOUT, DATA_MISMATCH };
 enum { CONTEXTS = MEMBW_CONTEXT_COUNT, CORES = MEMBW_CORE_COUNT };
@@ -36,15 +37,6 @@ struct stream {
 };
 static uintptr_t mmio, context_base, l2_flush;
 static unsigned next_token;
-
-/* GCC can lower aggregate initialization to memset in a freestanding build. */
-void *memset(void *ptr, int value, size_t size)
-{
-    volatile uint8_t *out = ptr;
-    for (size_t i = 0; i < size; ++i)
-        out[i] = (uint8_t)value;
-    return ptr;
-}
 
 #ifdef MEMBW_TEST_MMIO
 #include "membw_test_mmio.h"
@@ -325,7 +317,7 @@ static int measure(struct stream streams[CONTEXTS], const struct plan *plan, uin
     return 0;
 }
 
-int cfos_entry(const struct cfos_args *args)
+static int run_case(const struct cfos_args *args)
 {
     if (args->rank || args->active_harts != 1 || !args->input || !args->output
             || args->input_size < sizeof(struct plan) || args->output_size != sizeof(struct report)
@@ -434,4 +426,37 @@ int cfos_entry(const struct cfos_args *args)
     }
     out->error = (unsigned)error;
     return error;
+}
+
+
+struct membw_case { unsigned offset, size; };
+#include "membw_cases.h"
+extern const uint8_t membw_payloads[];
+_Alignas(64) static uint8_t payload[MEMBW_BUFFER_BYTES];
+
+unsigned membw_bench_prepare(unsigned id)
+{
+    if (id >= sizeof(membw_cases) / sizeof(membw_cases[0]))
+        return 0;
+    struct membw_case entry = membw_cases[id];
+    memcpy(payload, membw_payloads + entry.offset, entry.size);
+    return entry.size;
+}
+
+int membw_bench(const struct cfos_args *args, unsigned bytes, void *output, unsigned capacity)
+{
+    if (!bytes || bytes > sizeof(payload) || capacity < sizeof(struct report))
+        return BAD_PLAN;
+    struct cfos_args io = *args;
+    io.input = payload;
+    io.input_size = bytes;
+    io.output = output;
+    io.output_size = sizeof(struct report);
+    *(struct report *)output = (struct report){0};
+    return run_case(&io);
+}
+
+unsigned membw_bench_report_bytes(void)
+{
+    return sizeof(struct report);
 }

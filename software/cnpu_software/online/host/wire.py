@@ -48,7 +48,9 @@ def write_header(path):
         lines.extend(("};", f'_Static_assert(sizeof(struct {name}) == {WIRE[name].size}, "{name} wire layout");'))
     path.write_text("\n".join((*lines, "#endif", "")))
 
-SERVE_MAGIC = 0x37565253
+SERVE_MAGIC = 0x38565253
+MAX_TEST_CASES = 144
+TEST_PLAN = struct.Struct("<5I")
 SERVE_READY, SERVE_INFER, SERVE_TEST, SERVE_STOP, SERVE_SET, SERVE_CHAT, SERVE_RESET, SERVE_REBALANCE = range(8)
 SERVE_INHERIT = (1 << 32) - 1
 SERVE_BW_REPORT = struct.Struct("<4I5Q")
@@ -62,7 +64,7 @@ REQUEST_SLOTS = 8
 
 def write_serve_header(path, input_sizes):
     fields = {
-        "SERVE_MAGIC": SERVE_MAGIC, "SERVE_INFER": SERVE_INFER,
+        "MAX_TEST_CASES": MAX_TEST_CASES, "SERVE_MAGIC": SERVE_MAGIC, "SERVE_INFER": SERVE_INFER,
         "SERVE_TEST": SERVE_TEST, "SERVE_STOP": SERVE_STOP,
         "SERVE_CHAT": SERVE_CHAT, "SERVE_RESET": SERVE_RESET, "SERVE_SET": SERVE_SET,
         "SERVE_REBALANCE": SERVE_REBALANCE,
@@ -70,7 +72,8 @@ def write_serve_header(path, input_sizes):
         "SERVE_INPUT_SIZES": "{" + ", ".join(map(str, input_sizes)) + "}",
     }
     path.write_text("".join(f"#define {key} {value}\n" for key, value in fields.items())
-                    + """struct serve_message { uint32_t magic, op, id, value, bytes; };
+                    + """struct test_plan { uint32_t count, model[2], input[2]; };
+struct serve_message { uint32_t magic, op, id, value, bytes; };
 struct online_command {
     uint32_t id, ready, op, model, bytes, profile, rate, policy, dual, masks, split;
 };

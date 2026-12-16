@@ -1,16 +1,11 @@
-"""Build and run the steady-state CNPU context experiment."""
-import argparse
+"""Pack resident CNPU model assets and interpret experiment reports."""
 
 import hashlib
 import json
 import math
 from pathlib import Path
-import re
 import shutil
 import struct
-import subprocess
-from time import monotonic
-from uuid import uuid4
 
 from offline.analyze import COLUMNS, analyze
 from offline.backend.audit import private_end
@@ -18,7 +13,7 @@ from offline.backend.contract import PROGRAM_TAG, VALUES, write_c_header
 from offline.backend.resources import Limits, MIB
 from offline.backend.binder import ImageBinder, Lease, RELOCATION, physical_cores
 from offline.backend.program import DMA_BASE, DMA_DIM, ENTRY, EVENT, SHARED_BUS, SHARED_LOCAL, WEIGHTS, read_header
-from offline.backend.target import Target, align
+from offline.backend.target import align
 from offline.bundle import file_digest, load_bundle
 from offline.check import choose_variant
 from offline.models import MODELS, export
@@ -26,7 +21,6 @@ from .wire import LAYOUTS, MAGIC, WIRE, write_header
 
 ROOT = Path(__file__).resolve().parents[4]
 CFOS = ROOT / "software/cfos"
-DEFAULT_BUILD = ROOT / "build/cnpu_software"
 DEFAULT_PAIR = ("pointnet", "mobilenet_v2")
 SERVE_MODELS = (*DEFAULT_PAIR, "resnet50", "vit_b_16")
 RATIOS = {"1:3": (0x1, 0xe), "2:2": (0x5, 0xa), "3:1": (0xb, 0x4)}
@@ -63,7 +57,7 @@ def parse_samples(names, values):
     return samples
 
 
-def default_cases(limits=Limits(), core_ratio=None, repeat=0, *, pair=DEFAULT_PAIR):
+def default_cases(limits=Limits(), core_ratio=None, repeat=0, *, pair=DEFAULT_PAIR, supported_only=False):
     if core_ratio is not None and core_ratio not in RATIOS:
         raise ValueError(f"invalid core ratio {core_ratio}")
     if repeat not in range(3):
@@ -71,7 +65,11 @@ def default_cases(limits=Limits(), core_ratio=None, repeat=0, *, pair=DEFAULT_PA
     pool = limits.shared_spm_pool_bytes
     quotas = ((0, 0), (0, pool), (pool // 4, 3 * pool // 4), (pool // 2, pool // 2),
               (3 * pool // 4, pool // 4), (pool, 0))
-    if any(size not in limits.shared_spm_lease_sizes_bytes for quota in quotas for size in quota):
+    available = tuple(quota for quota in quotas if all(
+        size in limits.shared_spm_lease_sizes_bytes for size in quota))
+    if supported_only:
+        quotas = available
+    if quotas != available:
         raise ValueError("the static experiment requires 0, 0.25, 0.5, 0.75 and 1 MiB SharedSPM leases")
     cases = {}
     for ratio, masks in RATIOS.items():
@@ -374,7 +372,9 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
             info["serve_input"] = bundle["tensors"][bundle["input"]]
         online_configs = [configuration(name, target.cores, limits.shared_spm_pool_bytes) for name in names]
 
-        online_variants = {name: {} for name in names}
+        online_variants = {name: {f"{target.cores}:{limits.shared_spm_pool_bytes}":
+                            [index, config_rows[index][-1]]}
+                           for name, index in zip(names, online_configs, strict=True)}
         for name in names:
             for cores in range(1, target.cores):
                 for quota in limits.shared_spm_lease_sizes_bytes:
@@ -578,184 +578,16 @@ def read_report(meta, result, *, report_only_accuracy=False):
     for case in cases:
         if len(case["streams"]) == 1 and len(case["resources"]) == 1:
             name, resources = next(iter(case["resources"][0].items()))
-            solos[solo_key(name, resources)] = case["streams"][name]["avg_iter_cycles"]
+            group = case["name"].partition("/")[0] if "/" in case["name"] else ""
+            solos.setdefault(group, {})[solo_key(name, resources)] = case["streams"][name]["avg_iter_cycles"]
     for case in cases:
         if len(case["streams"]) != 2:
             continue
+        group = case["name"].partition("/")[0] if "/" in case["name"] else ""
+        baseline = solos.get(group, {})
         if case["phases"]:
             for phase, resources in zip(case["phases"], case["resources"], strict=True):
-                compare_solo(phase, resources, solos)
+                compare_solo(phase, resources, baseline)
         else:
-            compare_solo(case, case["resources"][0], solos)
+            compare_solo(case, case["resources"][0], baseline)
     return report, cases
-
-
-def run(build, target, timeout, dry_run=False, session=None, report_only_accuracy=False,
-        mem_bw_bytes_per_kcycle=None):
-    assets = build / "online"
-    plan = assets / "plan.json"
-    plan_bytes = plan.read_bytes()
-    meta = json.loads(plan_bytes)
-    if (meta.get("program_tag"), meta.get("target_tag"), meta.get("report_magic")) != (
-            PROGRAM_TAG, target.contract_tag, MAGIC):
-        raise ValueError("packed experiment targets a different CNPU contract; rebuild with make online-app")
-    limits = Limits.from_bundle(meta)
-    profile = build / "resources.json"
-    if profile.is_file() and Limits.load(profile) != limits:
-        raise ValueError("packed app SRAM limits differ from the build profile")
-    app = assets / "app.elf"
-    def matches_plan():
-        marker = app_marker(plan_bytes).encode()
-        tail = b""
-        with app.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(8 * 1024 * 1024), b""):
-                data = tail + chunk
-                if marker in data:
-                    return True
-                tail = data[1 - len(marker):]
-        return False
-
-    if not app.is_file() or not matches_plan():
-        raise ValueError("CFOS ELF is missing or does not match the current plan; rebuild with make online-app")
-    if hashlib.sha256((assets / "input.bin").read_bytes()).hexdigest() != meta["input_sha256"]:
-        raise ValueError("experiment input does not match the packed plan")
-    run_dir = build / "runs" / uuid4().hex[:12]
-    cfos = [str(CFOS / ".venv/bin/python"), str(CFOS / "cfos.py")]
-    command = [*cfos, "--timeout", str(timeout),
-               "run", str(app), "--harts", "1", "--input", str(assets / "input.bin"),
-               "--output-bytes", str(meta["output_bytes"])]
-    if mem_bw_bytes_per_kcycle is not None:
-        command += ["--mem-bw-bytes-per-kcycle", mem_bw_bytes_per_kcycle]
-    if dry_run:
-        subprocess.run([*command, "--dry-run"], cwd=CFOS, check=True)
-        return
-    status = subprocess.run([*cfos, "status"], cwd=CFOS, text=True, capture_output=True, check=True).stdout
-    observed = re.search(r"session=(0x[0-9a-f]+)", status)
-    if observed is None or "READY" not in status.splitlines():
-        raise ValueError(f"CFOS session is unavailable: {status.strip()}")
-    if session is not None and int(session, 0) != int(observed[1], 0):
-        raise ValueError(f"expected CFOS session {session}, got {observed[1]}")
-    session = observed[1]
-    run_dir.mkdir(parents=True)
-    (run_dir / "plan.json").write_text((assets / "plan.json").read_text())
-    result = run_dir / "result.bin"
-    print(f"Board run directory {run_dir}", flush=True)
-    start = monotonic()
-    with (run_dir / "cfos.log").open("w") as log:
-        completed = subprocess.run([*command, "--output", str(result)], cwd=CFOS, stdout=log, stderr=subprocess.STDOUT)
-    record = {"resources": meta["resources"], "resources_sha256": meta["resources_sha256"],
-              "board_session": session, "elf_sha256": hashlib.sha256(app.read_bytes()).hexdigest(),
-              "host_seconds": monotonic() - start, "cfos_exit": completed.returncode,
-              "report_only_accuracy": report_only_accuracy,
-              "mem_bw_bytes_per_kcycle": mem_bw_bytes_per_kcycle or "off"}
-    try:
-        if completed.returncode:
-            raise ValueError((run_dir / "cfos.log").read_text().strip())
-        report, cases = read_report(meta, result.read_bytes(), report_only_accuracy=report_only_accuracy)
-        record.update({"clock": "Rocket rdcycle", "report": report, "cases": cases})
-        for case in cases:
-            print(f"{case['name']} · {case['window_cycles']} cycles, {case['window_segments']} segments, "
-                  f"{case['device_pct']:.2f}% summed device time, {case['bind_pct']:.2f}% bind, {case['lease_pct']:.2f}% lease")
-            for name, flow in case["streams"].items():
-                avg = flow["avg_iter_cycles"]
-                solo = flow.get("solo_iter_cycles")
-                comparison = f", solo {solo:.1f}" if solo is not None else ""
-                print(f"  {name} · {flow['completed_iters']} iters, "
-                      + (f"{avg:.1f} cycles/iter{comparison}" if avg is not None else "cycles/iter unavailable"))
-            for phase, entry in enumerate(case["phases"], 1):
-                averages = ", ".join(f"{name} {flow['avg_iter_cycles']} co / {flow['solo_iter_cycles']} solo"
-                                     for name, flow in entry["streams"].items())
-                print(f"  phase {phase} · {entry['window_cycles']} cycles, {averages}")
-                if entry["weighted_speedup"] is not None:
-                    print(f"  phase {phase} Weighted Speedup {entry['weighted_speedup']:.4f}")
-            if case.get("weighted_speedup") is not None:
-                print(f"  Weighted Speedup {case['weighted_speedup']:.4f}")
-            if case["switch_costs"] is not None:
-                print(f"  switch {case['switch_costs']}")
-    except ValueError as error:
-        record["error"] = str(error)
-        raise
-    finally:
-        (run_dir / "run.json").write_text(json.dumps(record, indent=2) + "\n")
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build", type=Path, default=DEFAULT_BUILD)
-    sub = parser.add_subparsers(dest="command", required=True)
-    make = sub.add_parser("pack")
-    make.add_argument("--target", type=Path)
-    make.add_argument("--models", type=Path)
-    make.add_argument("--data", type=Path, default=Path.home() / "proj/SimpleNNs/for_npu")
-    make.add_argument("--pair", nargs=2, default=DEFAULT_PAIR, metavar="MODEL")
-    make.add_argument("--solo", choices=MODELS, help="use all cores and the full Shared SPM lease")
-    make.add_argument("--sample", type=int, default=0, help="sample index for --solo")
-    make.add_argument("--samples", nargs=2, default=["0", "0"], metavar="MODEL=ID",
-                      help="one sample per model, or two IDs in the specified pair order")
-    make.add_argument("--cases", nargs="+")
-    make.add_argument("--limits", type=Path)
-    make.add_argument("--core-ratio", choices=tuple(RATIOS))
-    make.add_argument("--repeat", type=int, choices=tuple(range(3)), default=0)
-    make.add_argument("--warmup-iters", type=int, default=1)
-    make.add_argument("--min-iters", type=int, default=10)
-    board = sub.add_parser("run")
-    board.add_argument("--target", type=Path)
-    board.add_argument("--timeout", type=int, default=3600)
-    board.add_argument("--session")
-    board.add_argument("--dry-run", action="store_true")
-    board.add_argument("--mem-bw-bytes-per-kcycle", metavar="RATE",
-                       help="CFOS total HBM limit in B/kcycle, or off")
-    board.add_argument("--report-only-accuracy", action="store_true",
-                       help="record reference errors and solo agreement without failing on them")
-    summary = sub.add_parser("summarize")
-    summary.add_argument("runs", type=Path, nargs="+")
-    destination = summary.add_mutually_exclusive_group(required=True)
-    destination.add_argument("--output", type=Path)
-    destination.add_argument("--campaign", type=Path, help="write runs.txt and summary/ here")
-    summary.add_argument("--legacy-columns", action="store_true",
-                         help="emit the original PointNet/MobileNetV2 report schema")
-    identify = sub.add_parser("pair-id")
-    identify.add_argument("--pair", nargs=2, default=DEFAULT_PAIR, metavar="MODEL")
-    manifest = sub.add_parser("manifest")
-    manifest.add_argument("--directory", type=Path, required=True)
-    args = parser.parse_args()
-    build = args.build.resolve()
-    if args.command == "pair-id":
-        try:
-            print(pair_id(resolve_pair(args.pair)))
-        except ValueError as error:
-            identify.error(str(error))
-        return
-    if args.command == "summarize":
-        from .static_report import summarize
-        output = args.campaign / "summary" if args.campaign else args.output
-        summarize(args.runs, output, legacy_columns=args.legacy_columns)
-        if args.campaign:
-            (args.campaign / "runs.txt").write_text("".join(f"{run.resolve()}\n" for run in args.runs))
-        return
-    if args.command == "manifest":
-        from .static_report import create_manifest
-        create_manifest(args.directory)
-        return
-    target = Target.load(args.target or build / "target.json")
-    if args.command == "pack":
-        if args.solo:
-            pack_assets(build, args.models or build / "models", args.data, [args.sample], target,
-                        args.cases, args.warmup_iters, args.min_iters, args.limits,
-                        args.core_ratio, args.repeat, solo=args.solo)
-            return
-        try:
-            names = resolve_pair(args.pair)
-            samples = parse_samples(args.pair, args.samples)
-        except ValueError as error:
-            make.error(str(error))
-        pack_assets(build, args.models or build / "models", args.data, [samples[name] for name in names],
-                    target, args.cases, args.warmup_iters, args.min_iters, args.limits,
-                    args.core_ratio, args.repeat, pair=names)
-    else:
-        run(build, target, args.timeout, args.dry_run, args.session, args.report_only_accuracy,
-            args.mem_bw_bytes_per_kcycle)
-
-
-if __name__ == "__main__":
-    main()

@@ -5,6 +5,7 @@ from offline.backend.contract import write_c_header
 from offline.backend.resources import KIB, Limits
 from offline.compile import compile_bundle
 from .runner import DEFAULT_PAIR, SERVE_MODELS, app_marker, pack_assets
+from benchmarks.mem_bw.assets import pack_cases
 from .wire import write_header, write_serve_header
 
 PROFILES = ("default", "shared-512k", "private-256k")
@@ -93,6 +94,11 @@ def merge_profiles(directory, target_tag, plans, assets, *, data=None, target=No
     if data is not None:
         from .serve_llama import pack_llama
         manifest_data["llama"] = pack_llama(directory, data / "llama_3_2_1b", target)
+    if target is not None:
+        manifest_data["membw"] = pack_cases(directory, target)
+        with (directory / "assets.S").open("a") as stream:
+            stream.write('.section .rodata.cnpu,"a",@progbits\n.balign 64\n.global membw_payloads\n'
+                         f'membw_payloads:\n.incbin {json.dumps(str((directory / "membw.bin").resolve()))}\n')
     manifest = json.dumps(manifest_data, indent=2).encode()
     (directory / "plan.json").write_bytes(manifest)
     with (directory / "assets.S").open("a") as stream:

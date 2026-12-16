@@ -111,9 +111,11 @@ int main(void)
     };
     uint8_t input[64] = {0}, output[128] = {0};
     const struct cfos_args args = {.input = input, .output = output};
+    const unsigned model_ids[] = {0, 1};
+    const uintptr_t inputs[] = {(uintptr_t)input + models[0].input, (uintptr_t)input + models[1].input};
     struct report report = {0};
     struct scenario_report result = {0};
-    assert(run_scenario(&report, &result, &scenario, &args) == 0);
+    assert(run_scenario(&report, &result, &scenario, &args, model_ids, inputs, OUTPUT_BYTES) == 0);
     assert(donated == 1 && took == 1 && overlap_seen > 0);
     assert(result.window.stream[0].completed_iters > result.window.stream[1].completed_iters);
     assert(result.phase[1].stream[1].completed_iters >= 2);
@@ -128,7 +130,7 @@ int main(void)
     peer_finished = 0;
     struct report fault = {0};
     struct scenario_report fault_result = {0};
-    assert(run_scenario(&fault, &fault_result, &scenario, &args) == CONTEXT_FAULT);
+    assert(run_scenario(&fault, &fault_result, &scenario, &args, model_ids, inputs, OUTPUT_BYTES) == CONTEXT_FAULT);
     assert(fault.status == CNPU_JOB_FAULT && peer_finished == 1);
     assert(!owned[0] && !owned[1]);
 }

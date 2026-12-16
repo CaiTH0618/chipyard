@@ -42,7 +42,7 @@ make -C software/cnpu_software compile MODEL=pointnet
 make -C software/cnpu_software check-model MODEL=pointnet SAMPLES="0 1234 2467"
 ```
 
-`target` 从 Scala Quad Config 导出 `target.json`。缺少该文件或依赖的源码更新时，`compile`、`check-model` 和 `online-pack` 都会自动重新导出。
+`target` 从 Scala Quad Config 导出 `target.json`。缺少该文件或依赖的源码更新时，`compile`、`check-model` 和 `serve-app` 都会自动重新导出。
 
 `compile` 读取现有两 T-Net FP16 导出，将 22 个内部 stage 编成四个执行段，每段覆盖 1–4 核与 0–4 MiB SharedSPM。
 
@@ -93,7 +93,7 @@ ViT-B/16 使用 TorchVision `IMAGENET1K_V1` 导出，Host 将图像打包为 196
     make -C software/cnpu_software compile MODEL=pointnet
     make -C software/cnpu_software compile MODEL=mobilenet_v2
     make -C software/cnpu_software check-model MODEL=mobilenet_v2 CORE_COUNTS="1 2 3 4" SHARED_SPM_MIB="0 0.25 0.5 0.75 1"
-    make -C software/cnpu_software online-app
+    make -C software/cnpu_software serve-app
 
 改变私有容量需要重新编译所选的模型包，再构建 CFOS ELF。编译器按限额选择
 MatMul panel、卷积融合高度带与池化行块；低于实现最小工作集时报出所需容量。
@@ -151,53 +151,6 @@ MobileNetV2 的 3×3 卷积用滚动行槽装载有效像素，展开与 depthwi
 
 `offline.analyze` 另外统计 `zero_dma_bytes` 和 `zero_dma_descriptors`。这两个字段识别从 `weights.bin` 读取内容全为零的描述符，统计值为 DMA 请求有效载荷。
 
-## Quad 静态并行实验
-
-用 `ONLINE_PAIR` 从 `pointnet`、`mobilenet_v2`、`resnet50`、`vit_b_16` 中选两个不同的模型。默认使用 PointNet 和 MobileNetV2。每核私有 Scratchpad 为 128 KiB，软件 SharedSPM 池为 1 MiB。核数比例 `1:3`、`2:2`、`3:1` 分别使用掩码 `0x1/0xe`、`0x5/0xa`、`0xb/0x4`，每个比例覆盖 `(0,0)`、`(0,1)`、`(0.25,0.75)`、`(0.5,0.5)`、`(0.75,0.25)`、`(1,0)` MiB 六档 SharedSPM 配额。完整矩阵有 18 个双模型场景和 30 个配额匹配的独跑场景，资源在各场景内固定。
-
-先重编两个模型包，再生成三个核比例、三个执行次序共九个批次。`SRAM_LIMITS` 应指向显式的 128 KiB/1 MiB 资源配置。
-
-```sh
-make -C software/cnpu_software compile MODEL=pointnet SRAM_LIMITS=/path/resources.json
-make -C software/cnpu_software compile MODEL=mobilenet_v2 SRAM_LIMITS=/path/resources.json
-make -C software/cnpu_software static-apps SRAM_LIMITS=/path/resources.json \
-  ONLINE_PAIR="pointnet mobilenet_v2" ONLINE_SAMPLES="pointnet=0 mobilenet_v2=0"
-```
-
-模型槽位按模型注册表排列，顺序为 PointNet、MobileNetV2、ResNet50、ViT-B/16。调换输入顺序得到同一模型对。`1:3` 中第一个数字对应槽位 A。建议用 `MODEL=ID` 指定样本。原来的两个位置参数仍按命令中的模型顺序对应，省略时两个模型都用样本 0。
-
-批次写到 `build/cnpu_software/static_partition/pairs/<pair-id>/<ratio>/repeat_<0..2>/`。每批包含 `target.json`、显式资源配置以及 `online/plan.json`、`online/app.elf` 和输入。每批有 6 个并行和 10 个独跑场景，三个重复依次循环移位六个并行场景的执行顺序。模型对目录中的 `manifest.json` 记录模型顺序和每批计划与 ELF 的摘要。显式设置 `STATIC_BUILD_DIR` 可指定批次所在的目录。
-
-`ONLINE_CORE_RATIO=1:3 ONLINE_REPEAT=0` 可用 `online-app` 单独构建一批。省略核比例时构建完整的 48 场景矩阵。`ONLINE_WARMUP_ITERS` 和 `ONLINE_MIN_ITERS` 默认分别为 1 和 10。
-
-板上已有与 `target.json` 指纹匹配的 Quad bitstream 时，按 [Chipyard 到 VCU128 FPGA](../../CHIPYARD_TO_FPGA.md#用-cfos-跑实验) 检查 CFOS 状态。在 Chipyard 环境中进入 `software/cnpu_software`，对每个批次执行以下命令；`--build` 指向批次目录而不是其 `online/` 子目录。`run --timeout` 默认等待 3,600 秒。
-
-```sh
-pair_root=../../build/cnpu_software/static_partition/pairs/pointnet__mobilenet_v2
-python3 -B -m online.host --build "$pair_root/1_3/repeat_0" run --dry-run
-python3 -B -m online.host --build "$pair_root/1_3/repeat_0" run --mem-bw-bytes-per-kcycle 2560
-```
-
-正式性能运行应使用完整数值验收。`run --report-only-accuracy` 仅用于诊断，它保留 Top-1、MAE、最大误差和独跑输出一致性结果，不作为正式通过依据。
-
-Host 核对模型包摘要并生成资源变体和镜像流量表。Rocket 独立提交每个上下文的 Core 与可选 DMA 镜像，在对应上下文完成后立即推进其段游标。共同稳态窗口在两流各自达到一轮热身后开始，在两流都完成至少 10 轮完整推理后停止统计，随后排空已提交段。Rocket 校验窗口内每次推理的 logits 哈希，Host 检查逐字节一致性、Top-1 和浮点误差。
-
-每次运行保存在对应批次的 `runs/<run-id>/`。`plan.json` 记录场景和镜像流量，`result.bin` 保存定长报告和最近完整输出，`cfos.log` 保存提交日志，`run.json` 汇总测量和数值验收。周期使用 Rocket `rdcycle`。稳态单轮周期由首末完整推理的完成时间差除以间隔轮数得到；Weighted Speedup 使用同次运行中物理掩码、配额、偏移和事件基址均匹配的独跑基线。
-
-九个批次各完成一次后，将每批一个通过验收的运行目录传给汇总命令。下例适用于每批目录只有一个运行记录的情况。
-
-```sh
-python3 -B -m online.host summarize \
-  "$pair_root"/{1_3,2_2,3_1}/repeat_{0,1,2}/runs/* \
-  --campaign "$pair_root/campaigns/20261211-bw-2560"
-```
-
-`--campaign` 在指定目录保存 `runs.txt` 和 `summary/`，也可用 `--output` 直接指定汇总目录。汇总要求三种核比例和重复 0、1、2 全部存在，且目标、模型顺序、样本、输入、SRAM 配置和带宽档位一致。不同带宽档位可以复用同一套批次，并各自保存在不同的实验目录。
-
-汇总包括 18 行 `pair_results.csv`、30 行 `solo_results.csv`、`traffic.csv`、逐次 `raw_results.json` 和 `summary.json`。双模型报告用 `model_a`、`model_b` 标明模型 ID，并用同样前缀标明各自的配额和延迟。旧板测目录可直接汇总。依赖 PointNet 和 MobileNetV2 旧列名的脚本可以加 `--legacy-columns` 生成原格式。
-
-先在每次运行内计算两模型相对同核比例 `(0,0)` 的吞吐倍率、等权平均收益、双流总吞吐和 Weighted Speedup，再报告中位数与范围。最优划分按等权平均收益的中位数选择。范围重叠或三次配对差值方向不一致时标为未观察到稳定优势。设备周期跨上下文相加，可大于窗口墙钟周期。
-
 ## MXU 与 Quad RTL 回归
 
 当前 MXU 接受 `MXU_CFG` 和 `MXU_RUN`，支持 MatMul、3×3 卷积与 depthwise。扩张卷积融合将激活后的片内 halo 直接交给 depthwise；连续像素的 ReLU6 合并为更宽的 VPU 操作，并保留原来的 FP16 舍入点。分析器的 `mxu_run_macs` 不计硬件屏蔽的尾部，包含软件显式补齐的元素。
@@ -224,120 +177,11 @@ make -C tests/vcu128_cnpu_mxu_run segment BUILD="$run" SEED=42 \
 
 接口收敛后，同条件下完整回放为 1,336,378 周期，比此前的融合基线多 13,629 周期（约 1.03%）。输出逐字节相同，ACK 通过。六组 MatMul 微基准的周期未变。
 
-## Llama 3.2 1B 单模型
+## Llama 离线验证
 
-Llama 使用经校验的 Base 交接包，默认从 `CNPU_DATA_ROOT/llama_3_2_1b` 读取。
-每核使用 128 KiB 私有 SPM。默认预填充包覆盖 1–4 核与
-0、0.25、0.5、0.75、1 MiB Shared SPM 的组合。脚本对话使用四核和 1 MiB。
-在已加载项目环境的仓库根目录运行下列命令。
-
-```bash
-limits="$PWD/build/cnpu_software/resources.json"
-make -C software/cnpu_software llama-compile llama-validator SRAM_LIMITS="$limits"
-make -C software/cnpu_software llama-dialogue SRAM_LIMITS="$limits"
-make -C software/cnpu_software llama-scripted-app SRAM_LIMITS="$limits"
-```
-
-- `llama-compile` 编译完整 16 层的 32-token 初始窗口，并静态审计各资源配置的指令和地址。
-  模型包在 `build/cnpu_software/models/llama_3_2_1b/`。可用
-  `online-app ONLINE_SOLO=llama_3_2_1b` 构建只跑预填充的 CFOS 应用。
-- `llama-validator` 执行第 0 层、最终 RMSNorm 和完整的 128,256 词表投影。
-  它与单层独立参考值比对，不拿 16 层 logits 验收单层。
-- `llama-dialogue` 在同一个 Validator 会话中运行
-  `benchmarks/llama/dialogue.json`，每次生成 logits 时与从头执行的单层参考比较。
-  `LLAMA_SCENARIO` 可指定另一份配置。目录 `build/cnpu_software/llama/dialogue/`
-  保存输出文本和每轮前后的缓存长度。
-- `llama-scripted-app` 将同一配置编译成完整 16 层的分步窗口。以
-  Transformers FP32 参考预先建立 token 路径。Rocket 在一次 CFOS 运行中保留
-  KV cache。超过 32 token 的用户输入分窗追加，只有最后一个输入窗口计算 logits。
-  生成 logits 的窗口比较实际和预设 Top-1，偏离时停止。每个窗口仍占一个 32 位
-  输出槽，中间输入窗口填 `0xffffffff`。该应用用于可重现的脚本回放。
-
-脚本应用的 ELF、输入和计划位于 `build/cnpu_software/llama/scripted/`。
-通过 CFOS 的 `run --dry-run` 检查装载布局时，传入该目录的 `app.elf`
-和 `input.bin`，使用 `--harts 1`，并将 `plan.json` 中的 `output_bytes`
-传给 `--output-bytes`。
-
-### 四核 FPGA 验收
-
-按 [上板流程](../../CHIPYARD_TO_FPGA.md#用-cfos-跑实验) 确认 8 GiB HBM
-和 CFOS `READY`。下面的场景覆盖跨 32-token 分窗、两轮各三步单 token 追加。
-诊断 ELF 回传每个评分窗口的 FP16 logits、Rocket 周期和已提交的 KV 长度，
-并在每个窗口前后对 16 层已提交的 K/V 行计算校验值。
-
-```bash
-root="$PWD"
-build="$root/build/cnpu_software"
-fpga="$build/llama/fpga/diagnostics"
-cfos="$root/software/cfos"
-scenario=benchmarks/llama/fpga_dialogue.json
-
-make -C software/cnpu_software llama-scripted-app LLAMA_SCENARIO="$scenario" \
-  LLAMA_DIAGNOSTICS=1 LLAMA_SCRIPT_BUILD="$fpga" SRAM_LIMITS="$build/resources.json"
-output_bytes=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["output_bytes"])' "$fpga/plan.json")
-run_args=(run "$fpga/app.elf" --harts 1 --input "$fpga/input.bin" --output-bytes "$output_bytes")
-"$cfos/.venv/bin/python" "$cfos/cfos.py" "${run_args[@]}" --dry-run &&
-  "$cfos/.venv/bin/python" "$cfos/cfos.py" --timeout 300 "${run_args[@]}" --output "$fpga/board.bin"
-
-cd "$root/software/cnpu_software"
-llama_python="$HOME/proj/SimpleNNs/.venv/bin/python"
-report_args=(--scenario "$scenario" --build "$fpga"
-  --data "${CNPU_DATA_ROOT:-$HOME/proj/SimpleNNs/for_npu}/llama_3_2_1b"
-  --checkpoint "$HOME/proj/SimpleNNs/checkpoints/llama_3_2_1b")
-HF_HUB_OFFLINE=1 "$llama_python" -B -m online.host.llama_report interpret "${report_args[@]}" \
-  --target "$build/target.json" --limits "$build/resources.json"
-HF_HUB_OFFLINE=1 "$llama_python" -B -m online.host.llama_report compare "${report_args[@]}"
-```
-
-`board_report.json` 保存从板端 token 解码的文字、KV 校验和两套数值比较。
-`interpreter.json` 记录解释执行使用的常驻权重、逐窗口程序和常量大小、编译耗时，
-以及重置有效 KV 长度后的首次应答复现。常驻权重窗口在解释器内验证，
-FPGA 当前使用上面的脚本回放 ELF。
-
-现有 CFOS 会话中的 XDMA 双向 HBM 通信可单独检查。探针在一次实验内发送
-四个带序号的请求并检查 Rocket 回包。以下命令在仓库根目录运行。
-
-```bash
-probe="$PWD/build/cnpu_software/llama/fpga/probe"
-mkdir -p "$probe"
-make -C software/cfos app BUILD="$probe/sdk" APP_ELF="$probe/probe.elf" \
-  APP_SRCS="$PWD/software/cnpu_software/benchmarks/llama/xdma_probe.c" &&
-software/cfos/.venv/bin/python -B software/cnpu_software/benchmarks/llama/xdma_probe.py "$probe/probe.elf"
-```
-
-### 实时对话应用
-
-`make llama-chat-app` 构建交互 ELF 及权重布局清单。默认目录为
-`build/cnpu_software/llama/interactive/`，可用 `LLAMA_CHAT_BUILD` 指定。
-该应用使用 CFOS console 协议，在一次运行中保留完整 16 层的权重与 HBM KV cache。
-Host 负责分词、按需编译窗口和文字解码。窗口包上传去重后的指令模板和重定位，
-Rocket 为四个核准备独立的绑定实例。终端和 JSON 输入都按原文编码，
-保留空格和标点。终端按 Enter 提交文本，首轮或重置后只加一次 BOS token。
-可用 `--trace-input` 查看送入模型的原文、token ID 和追加前的 KV 长度。
-
-- 传入 `--scenario` 从 JSON 读取用户文字，后续 token 由应用返回值决定。
-- 省略 `--scenario` 从终端逐轮接收输入，`/reset` 将有效 KV 长度归零，
-  `/exit` 或终端 EOF 结束会话。
-- 上面的 `llama-scripted-app` 仍提供按固定参考 token 路径进行的独立数值回放。
-
-在与 tokenizer 相同的 Python 环境中提供 CFOS 的 `pyelftools` 依赖。
-以下命令供板卡和新版 CFOS 已就绪时使用。离线可对交互 ELF 执行
-`cfos.py console app.elf --buffer-bytes 1048576 --dry-run`。
-
-```bash
-root="$PWD"
-build="$root/build/cnpu_software"
-cd "$root/software/cnpu_software"
-HF_HUB_OFFLINE=1 "$HOME/proj/SimpleNNs/.venv/bin/python" -B -m online.host.llama_chat chat \
-  --data "${CNPU_DATA_ROOT:-$HOME/proj/SimpleNNs/for_npu}/llama_3_2_1b" \
-  --checkpoint "$HOME/proj/SimpleNNs/checkpoints/llama_3_2_1b" \
-  --target "$build/target.json" --limits "$build/resources.json" \
-  --build "$build/llama/interactive"
-```
-
-交互完成后，`chat_report.json` 保存实际文本、每窗 KV 位置、程序准备耗时、
-交换耗时和 Rocket 周期。QEMU 通道测试用真实 Rocket 应用和 Llama 窗口，
-以模拟 CNPU 完成状态测试 JSON 和终端路径。模型数值由离线解释器独立验证。
+`llama-compile` 编译并审核完整预填充模型，`llama-validator` 校验真实权重单层，
+`llama-dialogue` 在解释器中复现固定对话并保存逐轮 KV 进度。Quad 板上对话和
+验收统一走 [常驻服务](#cnpu-常驻服务)。
 
 编译窗口用 `--kv-window PREFIX TOKENS` 指定绝对前缀长度和本次追加长度。
 用 `--kv-only` 生成只追加 KV 的窗口，省去末端 RMSNorm 和词表投影。
@@ -394,13 +238,44 @@ python3 -B -m online.host.serve stop
 ```
 
 `status` 的 `models` 字段列出服务已注册的模型。用 `test` 返回的 ID 替换 `wait` 示例中的数字。首版 CLI 由同一个受信任的 Unix
-用户操作。输入以样本 ID 指定，默认在线按 FIFO 串行执行。固定测试包含一组
-`2:2`、各 512 KiB SharedSPM 的双模型场景，以及两个配额匹配的独跑场景。
+用户操作。输入以样本 ID 指定，默认在线按 FIFO 串行执行。省略测试参数时，运行 PointNet 与 MobileNetV2 的
+`2:2` 场景以及配额匹配的独跑基线。
 Host 按受理顺序转发请求和输入，以请求 ID 路由回复。Rocket 维护请求队列并决定
 执行顺序、上下文、程序变体及租约。两个上下文共享一个请求入口。测试前的请求
 全部结束后，Rocket 通知 Host 停止 HBM 传输并等待确认。测试期间查询使用最近的
 Rocket 状态快照，计时结束后通过 CFOS 控制路径恢复传输。
 `stop` 等待已受理任务结束，再让同一 CFOS 会话回到就绪状态。
+
+### 管理窗口的独占测试
+
+下列命令可在同一次 `start` 后连续提交。每次 `test` 返回 ID，`status` 显示已提交测试的状态，
+`wait ID` 取得报告。指定 `--output DIR` 会保存 JSON，完整视觉矩阵另外保存双路和独跑 CSV 及聚合 JSON。
+
+```sh
+python3 -B -m online.host.serve test --models resnet50 --iterations 10
+python3 -B -m online.host.serve test --models resnet50 vit_b_16 --core-ratio 1:3 --quota-kib 256 768
+python3 -B -m online.host.serve test --models pointnet mobilenet_v2 --matrix --warmup 1 --iterations 10
+python3 -B -m online.host.serve test --kind hbm --case saturated-read --rates off 6400 2560 off
+python3 -B -m online.host.serve test --kind llama --scenario benchmarks/llama/fpga_dialogue.json
+python3 -B -m online.host.serve wait 3 --output ../../build/cnpu_software/reports/static
+```
+
+视觉测试在一个计划内指定模型、`--samples MODEL=ID`、热身和最少推理数。双路默认按模型
+注册顺序分配资源，`--core-masks` 可提交两个互斥掩码。矩阵在默认档位覆盖三个核比例和
+六种配额组合，每个比例执行三种重复顺序，共 144 个场景（含匹配独跑）。用 `--core-ratio`
+可只跑一个核比例。各场景由 Rocket
+独立补单并记录共同稳态窗口，报告以同一次重复内的独跑为 Weighted Speedup 基线。
+`--plan FILE` 可用 JSON 保存同名 CLI 字段，字段中的连字符写为下划线，配额和限速用整数。
+
+Llama 测试在独立 KV 工作区执行 JSON 的 `turns`。每轮支持 `user`、`max_new_tokens`、
+`reset` 及 `logits`。可用 `expected` 校验生成 token、`prefix_after` 和 `kv_after`。
+`logits` 回传本轮最后一个评分窗口的 FP16 logits。指定 `reference_logits` 可对照同一窗口的
+FP16 参考文件，检查 Top-1、MAE 和最大误差。测试还校验追加前的 KV 前缀未被覆盖。
+
+合成 HBM 测试按 [场景表](benchmarks/mem_bw/cases.json) 选择 `--case`，省略 `--rates`
+时运行该场景的默认扫描。每个档位的总线周期、字节数、限速周期和负载校验分别记录。
+视觉和 Llama 测试可通过 `--hbm-rate` 指定本次上限，省略时沿用在线限速。视觉测试可通过
+`--sram-profile` 选择已装载档位，默认使用 `default`。测试退出后恢复原在线配置。
 
 ### 在线 HBM 带宽
 

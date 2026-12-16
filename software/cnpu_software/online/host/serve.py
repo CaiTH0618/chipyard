@@ -13,16 +13,18 @@ import struct
 import sys
 from time import monotonic
 
+from benchmarks.mem_bw.assets import REPORT as MEMBW_REPORT, report_row
 from offline.backend.target import Target
 from offline.models import MODELS, export
 from .runner import CFOS, SERVE_MODELS, RATIOS, app_marker, read_report
 from .serve_profiles import pack_profiles
+from .serve_tests import llama_results, prepare_llama, prepare_vision
 from .wire import (ONLINE_COMMAND, ONLINE_RESULT, REQUEST_SLOTS, SERVE_BW_REPORT, SERVE_CHAT,
                    SERVE_INFER, SERVE_INHERIT, SERVE_MAGIC, SERVE_MAIL, SERVE_MESSAGE, SERVE_RESET,
                    SERVE_REBALANCE, SERVE_SET, SERVE_STATE, SERVE_STOP, SERVE_TEST)
 
 BUFFER_BYTES = 1 << 20
-LOCAL_LIMIT = 4 << 20
+LOCAL_LIMIT = 8 << 20
 WORD = struct.Struct("<I")
 POLICIES = ("fifo", "sjf", "preempt")
 LLAMA_TIMING = struct.Struct("<4Q")
@@ -41,6 +43,7 @@ class Pending:
     payload: bytes | None
     sent: bool = False
     published: float = 0
+    test_plan: dict | None = None
 
 
 class Board:
@@ -81,6 +84,8 @@ class Board:
         request = item.request
         op = request["op"]
         model = list(self.models).index(request["model"]) if op == "infer" else request.get("session", 0)
+        if op == "test":
+            model = {"vision": 0, "hbm": 1, "llama": 2}[request.get("kind", "vision")]
         masks = request.get("core_masks")
         if request.get("core_ratio"):
             masks = RATIOS[request["core_ratio"]]
@@ -115,7 +120,12 @@ class Board:
                 if identifier != item.id or count > self.max_output:
                     raise RuntimeError("invalid Rocket result")
                 payload = self.dma.read(address + self.output, count) if count else b""
-                reply = self.decode(item, status, payload, context, order, started, done)
+                try:
+                    reply = self.decode(item, status, payload, context, order, started, done)
+                except (ValueError, RuntimeError, struct.error) as error:
+                    if item.request["op"] != "test":
+                        raise
+                    reply = {"id": item.id, "dispatch_order": order, "error": str(error)}
                 if transitions & 0xffff:
                     reply["subgraph_transitions"] = transitions & 0xffff
                 if transitions >> 16:
@@ -190,12 +200,34 @@ class Board:
                 rate, restored, profile, previous, cycles, read, write, rlimited, wlimited = SERVE_BW_REPORT.unpack_from(payload)
                 name = self.profiles[profile]
                 plan = self.plan["profiles"][name]
-                report, cases = read_report(plan, payload[SERVE_BW_REPORT.size:])
+                data = payload[SERVE_BW_REPORT.size:]
+                if request.get("kind") == "hbm":
+                    header = struct.Struct("<2I5Q")
+                    stride = header.size + MEMBW_REPORT.size
+                    if len(data) != stride * len(item.test_plan["rates"]):
+                        raise ValueError("incorrect HBM report size")
+                    cases = []
+                    for i, expected in enumerate(item.test_plan["rates"]):
+                        offset = i * stride
+                        cap, _, *stats = header.unpack_from(data, offset)
+                        if cap != expected:
+                            raise ValueError("unexpected HBM rate in board report")
+                        values = report_row(stats, data[offset + header.size:offset + stride],
+                                            item.test_plan["case"], item.test_plan, cap)
+                        cases.append({"hbm_rate": cap, **values})
+                    report = {"case": request["case"]}
+                elif request.get("kind") == "llama":
+                    report, cases = {"kind": "llama"}, llama_results(item.test_plan, data)
+                else:
+                    report, cases = read_report(item.test_plan, data)
                 report["sram"] = {"profile": name, "restored_profile": self.profiles[previous], **plan["resources"]}
                 report["hbm"] = {"supported": self.max_rate is not None, "rate": rate, "restored_rate": restored,
                                  "scope": "full_experiment_plan", "bus_cycles": cycles, "read_bytes": read,
                                  "write_bytes": write, "read_limited_cycles": rlimited, "write_limited_cycles": wlimited,
                                  "observed_bytes_per_kcycle": (read + write) * 1000 / cycles if cycles else None}
+                if request.get("kind") == "hbm":
+                    report["hbm"] = {"scope": "per_case", "restored_rate": restored}
+                report["request"] = {key: val for key, val in request.items() if key != "op" and val is not None}
                 value = (report, cases)
         return reply | {"result": value, "elapsed_seconds": monotonic() - item.received}
 
@@ -218,6 +250,8 @@ class Service:
             raise ValueError("unknown operation")
         if self.closing or self.error or len(self.inflight) >= 32:
             raise ValueError(self.error or "service is busy or stopping")
+        if op == "test" and request.get("kind", "vision") not in ("vision", "hbm", "llama"):
+            raise ValueError("unknown test kind")
         if op == "test" and len(self.tests) >= 32:
             raise ValueError("collect finished tests before submitting more")
         if op == "infer" and request["model"] not in self.board.models:
@@ -242,7 +276,7 @@ class Service:
                 raise ValueError(f"invalid {key}")
         self.next_id += 1
         item = Pending(self.next_id, request, asyncio.get_running_loop().create_future(), monotonic(),
-                       None if op in ("infer", "chat") else b"")
+                       None if op in ("infer", "chat", "test") else b"")
         self.inflight[item.id] = item
         self.pending.append(item)
         if op == "test":
@@ -274,7 +308,12 @@ class Service:
                 raise ValueError("expected a request object")
             op = request["op"]
             if op == "status":
-                reply = self.board.snapshot | {"error": self.error, "pending_config": [
+                active_test = self.board.snapshot.get("test_id")
+                reply = self.board.snapshot | {"error": self.error, "tests": [
+                    {"id": test_id, "state": ("failed" if future.result().get("error") else "completed")
+                     if future.done() else ("running" if active_test == test_id else "queued")}
+                    for test_id, future in self.tests.items()
+                ], "pending_config": [
                     {"id": item.id, **{key: value for key, value in item.request.items() if key != "op"}}
                     for item in self.inflight.values() if item.request["op"] in ("set", "rebalance")
                 ]}
@@ -282,7 +321,32 @@ class Service:
                 reply = await asyncio.shield(self.tests[request["id"]])
                 self.tests.pop(request["id"], None)
             else:
+                if op == "test":
+                    request["sram_profile"] = request.get("sram_profile") or "default"
                 item = self.register(request)
+                if op == "test":
+                    profile = self.board.plan["profiles"][request["sram_profile"]]
+                    if request.get("kind") == "hbm":
+                        plan = self.board.plan["membw"][request["case"]].copy()
+                        plan["rates"] = request.get("rates") or plan["rates"]
+                        if self.board.max_rate is None or not 1 <= len(plan["rates"]) <= 32 or any(
+                                type(rate) is not int or not 0 <= rate <= self.board.max_rate for rate in plan["rates"]):
+                            raise ValueError("invalid HBM rates")
+                        payload = struct.pack(f"<{len(plan['rates']) + 1}I", plan["id"], *plan["rates"])
+                        plan["output_bytes"] = len(plan["rates"]) * (48 + MEMBW_REPORT.size)
+                    elif request.get("kind") == "llama":
+                        info = self.board.client_info
+                        if info["llama"] is None or request["sram_profile"] != "default":
+                            raise ValueError("Llama tests require the mixed image and default SRAM profile")
+                        payload, plan = await asyncio.to_thread(prepare_llama, request["scenario"],
+                                                                Path(info["data"]), Path(info["checkpoint"]),
+                                                                info["llama"])
+                    else:
+                        payload, plan = await asyncio.to_thread(prepare_vision, request, profile,
+                                                                Path(self.board.client_info["data"]))
+                    if len(payload) > self.board.output - 128 or plan["output_bytes"] + SERVE_BW_REPORT.size > self.board.max_output:
+                        raise ValueError("test exceeds board transport capacity")
+                    item.payload, item.test_plan = payload, plan
                 if item.payload is None:
                     writer.write(json.dumps({"prepare": self.board.client_info}).encode() + b"\n")
                     await writer.drain()
@@ -295,6 +359,8 @@ class Service:
             reply = {"error": str(error)}
         finally:
             if item and item.payload is None:
+                if item.request["op"] == "test":
+                    self.tests.pop(item.id, None)
                 item.payload = b""
         try:
             writer.write(json.dumps(reply).encode() + b"\n")
@@ -424,6 +490,18 @@ def main():
     for name in ("status", "stop"):
         ops.add_parser(name)
     test = ops.add_parser("test")
+    test.add_argument("--kind", choices=("vision", "hbm", "llama"), default="vision")
+    test.add_argument("--case")
+    test.add_argument("--scenario", type=str)
+    test.add_argument("--rates", nargs="+", type=hbm_rate)
+    test.add_argument("--models", nargs="+", choices=SERVE_MODELS)
+    test.add_argument("--samples", nargs="+", metavar="MODEL=ID")
+    test.add_argument("--matrix", action="store_true")
+    test.add_argument("--warmup", type=int)
+    test.add_argument("--iterations", type=int)
+    test.add_argument("--core-ratio", choices=RATIOS)
+    test.add_argument("--core-masks", nargs=2, type=lambda value: int(value, 0))
+    test.add_argument("--quota-kib", nargs=2, type=int)
     config = ops.add_parser("config").add_subparsers(dest="config_op", required=True)
     settings = config.add_parser("set")
     settings.add_argument("--policy", choices=POLICIES)
@@ -446,17 +524,33 @@ def main():
     infer = ops.add_parser("infer")
     infer.add_argument("model", choices=SERVE_MODELS)
     infer.add_argument("sample", type=int)
-    ops.add_parser("wait").add_argument("id", type=int)
+    test.add_argument("--plan", type=Path)
+    wait = ops.add_parser("wait")
+    wait.add_argument("id", type=int)
+    wait.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.op == "pack":
         pack(args)
     elif args.op == "start":
         start(args)
     else:
-        request = {k: v for k, v in vars(args).items() if k != "socket"}
+        request = {k: v for k, v in vars(args).items() if k not in ("socket", "output", "plan")}
+        if args.op == "test" and args.plan:
+            plan = json.loads(args.plan.read_text())
+            if not isinstance(plan, dict) or "op" in plan:
+                parser.error("expected an experiment plan object")
+            request.update(plan)
         if request["op"] == "config":
             request["op"] = request.pop("config_op")
         reply = asyncio.run(call(args.socket, request))
+        if args.op == "wait" and args.output and "result" in reply:
+            from .static_report import save_service_matrix
+
+            args.output.mkdir(parents=True, exist_ok=True)
+            (args.output / "report.json").write_text(json.dumps(reply, indent=2) + "\n")
+            _, cases = reply["result"]
+            if cases and all(case.get("name", "").startswith("repeat_") for case in cases):
+                save_service_matrix(cases, args.output)
         print(json.dumps(reply))
         return int(reply.get("error") is not None)
     return 0

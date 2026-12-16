@@ -128,7 +128,7 @@ make app APP_SRCS=/path/to/experiment.c APP_ELF=build/experiment.elf
 
 ## CNPU 推理实验
 
-当前 PointNet、MobileNetV2 的构建和提交命令见 [CNPU 软件指南](software/cnpu_software/README.md#quad-实验)。实验 ELF 在提交 CNPU 上下文前读取设备指纹，要求硬件与编译目标相符。历史 MLP 流程及测量结果对应当时的源码，见文末记录。
+Quad CNPU 的在线推理和板上实验统一通过 [CNPU 常驻服务](software/cnpu_software/README.md#cnpu-常驻服务) 运行。服务 ELF 在提交 CNPU 上下文前读取设备指纹，校验硬件与编译目标。历史 MLP 流程及测量结果对应当时的源码，见文末记录。
 
 ## 常见故障怎么处理
 

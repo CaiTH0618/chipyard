@@ -7,4 +7,7 @@ int serve_llama_start(unsigned session, const uint32_t *tokens, unsigned count);
 int serve_llama_step(uint32_t *output, uint32_t *bytes);
 int serve_llama_rewind(unsigned session, unsigned prefix);
 
+int serve_llama_test(const uint32_t *packet, unsigned words, uint8_t *output,
+                     unsigned capacity, unsigned *bytes);
+
 #endif

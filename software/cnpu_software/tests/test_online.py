@@ -12,7 +12,7 @@ from cnpu_fixtures import quad
 from offline.backend.binder import FIELDS, ImageBinder, Lease, RELOCATION, write_relocations
 from offline.backend.program import EVENT, INPUT, KV_APPEND, LD, OUTPUT, ROPE, SHARED_BUS, SHARED_LOCAL, ST, WEIGHTS, WORK, Program
 from offline.sim.interpreter import Interpreter
-from online.host.runner import CASE_BYTES, MAGIC, DEFAULT_PAIR, REPORT, WINDOW, compare_solo, default_cases, read_report, read_window, run, solo_key
+from online.host.runner import CASE_BYTES, MAGIC, DEFAULT_PAIR, REPORT, WINDOW, compare_solo, default_cases, read_report, read_window, solo_key
 from offline.backend.resources import Limits
 from online.host.wire import write_header
 
@@ -152,21 +152,6 @@ class OnlineABI(unittest.TestCase):
 
 
 class OnlineWindow(unittest.TestCase):
-    def test_rejects_a_stale_elf_before_calling_cfos(self):
-        target = quad()
-        limits = Limits()
-        with TemporaryDirectory() as directory:
-            build = Path(directory)
-            online = build / "online"
-            online.mkdir()
-            (online / "plan.json").write_text(json.dumps({
-                "program_tag": target.program_tag, "target_tag": target.contract_tag,
-                "report_magic": MAGIC, "resources": limits.record(), "resources_sha256": limits.digest(),
-            }))
-            (online / "app.elf").write_bytes(b"\x7fELF\x00old app")
-            with self.assertRaisesRegex(ValueError, "does not match the current plan"):
-                run(build, target, timeout=1, dry_run=True)
-
     def test_accuracy_can_be_reported_without_failing_the_run(self):
         name = DEFAULT_PAIR[0]
         offset = REPORT.size + CASE_BYTES

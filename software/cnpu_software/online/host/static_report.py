@@ -316,3 +316,34 @@ def summarize(directories, output, *, legacy_columns=False):
                         "mem_bw_bytes_per_kcycle": runs[0]["bandwidth"]})
     (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"Static-partition summary written to {output}")
+
+
+def save_service_matrix(cases, output):
+    """Summarize one complete resident-service matrix report."""
+    runs = {}
+    for case in cases:
+        repeat, label = case["name"].split("/", 1)
+        _, first, second, _ = label.split("_", 3)
+        ratio = f"{first}:{second}"
+        run = runs.setdefault((ratio, repeat), {"ratio": ratio, "repeat": int(repeat.split("_")[1]),
+                                               "pairs": {}, "solos": {}})
+        resources = case["resources"][0]
+        if len(resources) == 2:
+            names = tuple(resources)
+            run["names"] = names
+            run["pairs"][tuple(resources[name]["lease_bytes"] for name in names)] = case
+        else:
+            name, resource = next(iter(resources.items()))
+            run["solos"][solo_key(name, resource)] = case
+
+    pair_rows, solo_rows = [], []
+    for run in runs.values():
+        pair_rows.extend(pair_row(run, quota, case, ("model_a", "model_b")) for quota, case in run["pairs"].items())
+        solo_rows.extend(solo_row(run, key, case) for key, case in run["solos"].items())
+    pairs = aggregate(pair_rows, ("core_ratio", "model_a", "model_b", "model_a_lease_mib", "model_b_lease_mib"),
+                      PAIR_METRICS)
+    solos = aggregate(solo_rows, ("core_ratio", "model", "mask", "lease_mib", "lease_offset", "event_base"),
+                      SOLO_METRICS)
+    write_csv(output / "pair_results.csv", pairs)
+    write_csv(output / "solo_results.csv", solos)
+    (output / "summary.json").write_text(json.dumps({"pairs": pairs, "solos": solos}, indent=2) + "\n")

@@ -1,18 +1,10 @@
-"""Build and run synthetic MemBWController cases through CFOS."""
-import argparse
-import csv
+"""Compile synthetic HBM workloads and decode their resident-service reports."""
 import json
 from pathlib import Path
 import random
-import re
 import struct
-import subprocess
-import sys
 
 HERE = Path(__file__).resolve().parent
-SOFTWARE = HERE.parents[1]
-ROOT = SOFTWARE.parents[1]
-sys.path.insert(0, str(SOFTWARE))
 
 from offline.backend.contract import write_c_header
 from offline.backend.program import DMA_COPY_1D, ENTRY, INPUT, LD, ST, WORK, Program, read_header
@@ -31,8 +23,6 @@ JOB = struct.Struct("<20I")
 PATCH = struct.Struct("<II")
 REPORT_WORDS = 7 + 2 * (1 + MAX_ROUNDS + MAX_JOBS)
 REPORT = struct.Struct(f"<{REPORT_WORDS}Q")
-DEFAULT_BUILD = ROOT / "build/cnpu_software"
-CFOS = ROOT / "software/cfos/cfos.py"
 
 
 def emit_header(target, out):
@@ -227,27 +217,19 @@ def compile_case(case, target):
     return plan, plan.encode(rounds)
 
 
-COUNTERS = re.compile(
-    r"^MemBW cap=(off|[0-9]+ B/kcycle), observed=[0-9.]+ B/kcycle, mbus_cycles=(\d+), "
-    r"read_bytes=(\d+), write_bytes=(\d+), read_limit_cycles=(\d+), write_limit_cycles=(\d+)$", re.M)
-
-
-def report_row(log, result, case, plan, rate):
-    match = COUNTERS.search(log)
-    if not match or match[1] != ("off" if rate == 0 else f"{rate} B/kcycle"):
-        raise RuntimeError("CFOS did not return counters for the requested limit")
-    cycles, read, write, read_limited, write_limited = map(int, match.groups()[1:])
-    magic, error, fault, elapsed, pointer_sum, checked, flush_cycles, *streams = REPORT.unpack(result.read_bytes())
+def report_row(stats, result, case, plan, rate):
+    cycles, read, write, read_limited, write_limited = stats
+    magic, error, fault, elapsed, pointer_sum, checked, flush_cycles, *streams = REPORT.unpack(result)
     rounds = case["rounds"]
     nodes = case.get("nodes", 0)
-    if (magic != MAGIC or error or fault or not cycles or not elapsed or checked != len(plan.checks)
+    if (magic != MAGIC or error or fault or not cycles or not elapsed or checked != plan["checks"]
             or pointer_sum != rounds * nodes * (nodes - 1) // 2):
         raise RuntimeError(f"invalid experiment report: error={error}, fault={fault}")
     # A data beat already admitted in bypass can carry into the measurement on either channel.
     if rate and 1000 * max(0, read + write - 64) > rate * cycles:
         raise RuntimeError("CFOS counters exceeded the configured shared budget")
-    app_read = (sum(plan.read) * rounds if not nodes else 0)
-    app_write = sum(plan.write) * rounds
+    app_read = (sum(plan["read"]) * rounds if not nodes else 0)
+    app_write = sum(plan["write"]) * rounds
     # The CPU and CNPU use the inclusive L2. DMA payload and downstream AXI
     # traffic may differ through cache hits, fills, writebacks and instruction fetches.
     if ((nodes and read < nodes * rounds * 32)
@@ -262,105 +244,36 @@ def report_row(log, result, case, plan, rate):
     for i in range(2):
         width = 1 + MAX_ROUNDS + MAX_JOBS
         count, *timings = streams[i * width:(i + 1) * width]
-        if count != (rounds if plan.streams[i] or i == 0 and nodes else 0):
+        if count != (rounds if plan["streams"][i] or i == 0 and nodes else 0):
             raise RuntimeError(f"stream {i} did not complete the requested rounds")
         ordered = sorted(timings[:count])
         row.update({f"stream{i}_rounds": count,
                     f"stream{i}_p50_cycles": ordered[(count - 1) // 2] if count else "",
                     f"stream{i}_p95_cycles": ordered[(95 * count + 99) // 100 - 1] if count else "",
                     f"stream{i}_stage_cycles": json.dumps(timings[MAX_ROUNDS:]),
-                    f"stream{i}_dma_read_bytes": plan.read[i] * rounds,
-                    f"stream{i}_dma_write_bytes": plan.write[i] * rounds})
+                    f"stream{i}_dma_read_bytes": plan["read"][i] * rounds,
+                    f"stream{i}_dma_write_bytes": plan["write"][i] * rounds})
     return row
 
 
-def run(args, target):
-    matrix = json.loads(args.matrix.read_text())
-    cases = matrix["cases"]
-    names = {case["name"] for case in cases}
-    if len(names) != len(cases) or set(args.case) - names or any(not re.fullmatch(r"[a-z0-9-]+", name) for name in names):
-        raise ValueError("case names must be unique, valid directory names, and selected cases must exist")
-    args.out.mkdir(parents=True, exist_ok=True)
-    rows = []
-    summary = args.out / "summary.csv"
-    if summary.exists():
-        raise ValueError(f"choose a fresh output directory; {summary} already exists")
-    summary.touch(exist_ok=False)
-    for case in cases:
-        if args.case and case["name"] not in args.case:
-            continue
-        plan, payload = compile_case(case, target)
-        base = args.out / case["name"]
-        base.mkdir(exist_ok=True)
-        inputs = base / "input.bin"
-        inputs.write_bytes(payload)
-        rates = args.rate or matrix["sweeps"][case["sweep"]]
-        if not rates or any(type(rate) is not int or not 0 <= rate <= 64000 for rate in rates):
-            raise ValueError("rate must be between 0 and 64000 B/kcycle")
-        for rep in range(args.repeats):
-            baseline = None
-            for index, rate in enumerate(rates):
-                tag = f"{rep:02d}-{index:02d}-{rate}"
-                log = base / f"{tag}.log"
-                result = base / f"{tag}.bin"
-                command = [str(args.python), str(CFOS), "--device", args.device, "--timeout", str(args.timeout),
-                           "run", str(args.elf), "--harts", "1", "--input", str(inputs),
-                           "--output", str(result), "--output-bytes", str(REPORT.size),
-                           "--mem-bw-bytes-per-kcycle", str(rate)]
-                if not args.board:
-                    command.append("--dry-run")
-                process = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                log.write_text(process.stdout)
-                if process.returncode:
-                    raise RuntimeError(f"{case['name']} failed at {rate} B/kcycle; see {log}")
-                row = dict(case=case["name"], repeat=rep, index=index, cap_b_per_kcycle=rate,
-                           mode="board" if args.board else "dry-run", log=str(log))
-                if args.board:
-                    row.update(report_row(process.stdout, result, case, plan, rate))
-                    observed = row["axi_b_per_kcycle"]
-                    if rate == 0 and baseline is None:
-                        baseline = observed
-                    reference = min(baseline, rate) if baseline is not None and rate else baseline
-                    row.update(reference_b_per_kcycle=reference,
-                               fraction_of_reference=observed / reference if reference else None)
-                with summary.open("a", newline="") as file:
-                    writer = csv.DictWriter(file, row)
-                    if not rows:
-                        writer.writeheader()
-                    writer.writerow(row)
-                rows.append(row)
-    print(f"{len(rows)} runs recorded in {summary}")
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--target", type=Path, default=DEFAULT_BUILD / "target.json")
-    modes = parser.add_subparsers(dest="mode", required=True)
-    header = modes.add_parser("header")
-    header.add_argument("output", type=Path)
-    sweep = modes.add_parser("sweep")
-    sweep.add_argument("--matrix", type=Path, default=HERE / "cases.json")
-    sweep.add_argument("--elf", type=Path, default=DEFAULT_BUILD / "mem_bw/experiment.elf")
-    sweep.add_argument("--out", type=Path, required=True)
-    sweep.add_argument("--case", action="append", default=[])
-    sweep.add_argument("--rate", type=int, action="append")
-    sweep.add_argument("--repeats", type=int, default=3)
-    sweep.add_argument("--timeout", type=float, default=120)
-    sweep.add_argument("--device", default="/dev/xdma0")
-    sweep.add_argument("--python", type=Path, default=ROOT / "software/cfos/.venv/bin/python")
-    sweep.add_argument("--board", action="store_true", help="submit to a running CFOS session; default is local dry run")
-    args = parser.parse_args()
-    try:
-        target = Target.load(args.target)
-        if args.mode == "header":
-            emit_header(target, args.output)
-        elif args.repeats >= 1 and args.timeout > 0:
-            run(args, target)
-        else:
-            parser.error("repeats and timeout must be positive")
-    except (OSError, RuntimeError, ValueError, struct.error) as exc:
-        parser.exit(1, f"{exc}\n")
-
-
-if __name__ == "__main__":
-    main()
+def pack_cases(directory, target):
+    matrix = json.loads((HERE / "cases.json").read_text())
+    emit_header(target, directory / "membw_target.h")
+    rows, catalog = [], {}
+    with (directory / "membw.bin").open("wb") as output:
+        for case in matrix["cases"]:
+            plan, payload = compile_case(case, target)
+            offset = align(output.tell(), 64)
+            output.write(bytes(offset - output.tell()))
+            output.write(payload)
+            catalog[case["name"]] = {
+                "id": len(rows), "case": case, "rates": matrix["sweeps"][case["sweep"]],
+                "checks": len(plan.checks), "read": plan.read, "write": plan.write,
+                "streams": [bool(stream) for stream in plan.streams],
+            }
+            rows.append((offset, len(payload)))
+    (directory / "membw_cases.h").write_text(
+        f"#define MEMBW_BUFFER_BYTES {max(size for _, size in rows)}u\n"
+        "static const struct membw_case membw_cases[] = {\n"
+        + "".join(f"    {{{offset}u, {size}u}},\n" for offset, size in rows) + "};\n")
+    return catalog

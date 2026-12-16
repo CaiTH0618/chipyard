@@ -346,7 +346,8 @@ static void accumulate(struct window_report *out, const struct segment_timing *t
 }
 
 static int run_scenario(struct report *report, struct scenario_report *out, const struct scenario *scenario,
-                        const struct cfos_args *args)
+                        const struct cfos_args *args, const unsigned model_ids[2],
+                        const uintptr_t inputs[2], unsigned output_bytes)
 {
     const struct stream *streams = scenario->phase[0];
     if (!valid_phase(streams) || !scenario->min_iters || scenario->switch_after >= scenario->min_iters)
@@ -359,14 +360,14 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
                 return BAD_PLAN;
             continue;
         }
-        if (configurations[streams[i].config].model != i)
+        if (configurations[streams[i].config].model != model_ids[i])
             return BAD_PLAN;
         uint32_t offset = scenario->output[i];
-        if (offset > asset_output_bytes || models[i].logits_bytes > asset_output_bytes - offset
-                || models[i].logits_bytes > models[i].output_bytes || models[i].output_bytes > LOGITS_STRIDE)
+        if (offset > output_bytes || models[model_ids[i]].logits_bytes > output_bytes - offset
+                || models[model_ids[i]].logits_bytes > models[model_ids[i]].output_bytes || models[model_ids[i]].output_bytes > LOGITS_STRIDE)
             return BAD_PLAN;
         if (scenario->switch_after && (scenario->phase[1][i].config == NONE
-                || configurations[scenario->phase[1][i].config].model != i
+                || configurations[scenario->phase[1][i].config].model != model_ids[i]
                 || configurations[streams[i].config].count != configurations[scenario->phase[1][i].config].count))
             return BAD_PLAN;
     }
@@ -425,7 +426,7 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
                 continue;
             uint8_t *saved = (uint8_t *)args->output + scenario->output[i];
             uint64_t hash = UINT64_C(0xcbf29ce484222325);
-            for (unsigned j = 0; j < models[i].logits_bytes; ++j) {
+            for (unsigned j = 0; j < models[model_ids[i]].logits_bytes; ++j) {
                 uint8_t byte = ((volatile const uint8_t *)current_logits[i])[j];
                 saved[j] = byte;
                 hash = (hash ^ byte) * UINT64_C(0x100000001b3);
@@ -508,7 +509,7 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
                 cursors[i].whole_phase = !cursors[i].seg;
             }
             struct image core[4] = {0}, shared = {0};
-            error = prepare_bound(i, i, next, &cursors[i], (uintptr_t)args->input + models[i].input, 0,
+            error = prepare_bound(i, model_ids[i], next, &cursors[i], inputs[i], 0,
                                   &job.timing, core, &shared);
             if (!error)
                 error = launch(i, &job, core, shared);
@@ -573,28 +574,63 @@ int experiment_init(const struct cfos_args *args, struct report *report)
     return experiment_prepare(report);
 }
 
-int experiment_run(const struct cfos_args *args)
+#ifdef CNPU_SERVE
+int experiment_test(const struct cfos_args *args, unsigned capacity, unsigned *written)
 {
+    const struct test_plan *plan = args->input;
+    const unsigned input_sizes[] = SERVE_INPUT_SIZES;
+    if (args->input_size < sizeof(*plan) || !plan->count || plan->count > MAX_TEST_CASES)
+        return BAD_PLAN;
+    unsigned input_start = sizeof(*plan) + plan->count * sizeof(struct scenario);
+    if (input_start > args->input_size)
+        return BAD_PLAN;
+    uintptr_t inputs[2] = {0};
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned model = plan->model[i], offset = plan->input[i];
+        if (model == NONE)
+            continue;
+        if (model >= MODEL_COUNT || offset < input_start || (offset & 63)
+                || offset > args->input_size || input_sizes[model] > args->input_size - offset)
+            return BAD_PLAN;
+        inputs[i] = (uintptr_t)plan + offset;
+    }
+    const struct scenario *scenes = (const void *)(plan + 1);
+    unsigned end = sizeof(struct report) + plan->count * sizeof(struct scenario_report);
+    if (end > capacity)
+        return BAD_PLAN;
+    for (unsigned j = 0; j < plan->count; ++j) {
+        if (!valid_phase(scenes[j].phase[0]) || scenes[j].switch_after
+                || !scenes[j].min_iters || scenes[j].min_iters > 10000 || scenes[j].warmup_iters > 10000)
+            return BAD_PLAN;
+        for (unsigned i = 0; i < 2; ++i) {
+            unsigned config = scenes[j].phase[0][i].config, offset = scenes[j].output[i];
+            if (config == NONE)
+                continue;
+            unsigned model = plan->model[i];
+            if (!inputs[i] || configurations[config].model != model
+                    || offset < end || offset > capacity || models[model].logits_bytes > capacity - offset)
+                return BAD_PLAN;
+            end = offset + models[model].logits_bytes;
+        }
+    }
     struct report *report = args->output;
     struct scenario_report *cases = (void *)(report + 1);
     uint64_t start = cycle();
-    for (unsigned i = 0; i < asset_scenario_count; ++i) {
+    for (unsigned i = 0; i < plan->count; ++i) {
         cases[i] = (struct scenario_report){0};
-        int error = run_scenario(report, &cases[i], &scenarios[i], args);
+        int error = run_scenario(report, &cases[i], &scenes[i], args, plan->model, inputs, capacity);
         if (error) {
             report->failed_case = i;
-            if (!report->error)
-                report->error = error;
-            report->total_cycles = cycle() - start;
+            report->error = error;
             return error;
         }
         ++report->done;
     }
     report->total_cycles = cycle() - start;
+    *written = end;
     return 0;
 }
 
-#ifdef CNPU_SERVE
 int experiment_select(unsigned profile)
 {
     if (profile >= PROFILE_COUNT)

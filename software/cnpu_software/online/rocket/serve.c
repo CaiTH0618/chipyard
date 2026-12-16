@@ -1,6 +1,7 @@
 #include "cfos.h"
 #include "experiment.h"
 #include "membw.h"
+#include "membw_bench.h"
 #include "assets.h"
 #include "serve_wire.h"
 #include "serve_llama.h"
@@ -14,11 +15,12 @@ struct test_bw {
 };
 /* Keep room for the largest chat reply even with small vision/test assets. */
 #define CHAT_OUTPUT_BYTES ((1024 + 2) * sizeof(uint32_t) + 5 * sizeof(uint64_t))
-#define VISION_OUTPUT_BYTES (OUTPUT_BYTES + sizeof(struct test_bw) + 3 * sizeof(uint64_t))
+#define VISION_OUTPUT_BYTES (sizeof(struct test_bw) + sizeof(struct report) + MAX_TEST_CASES * (sizeof(struct scenario_report) + 2 * LOGITS_STRIDE + 128))
+#define TEST_INPUT_BYTES (2 * INPUT_BYTES + MAX_TEST_CASES * sizeof(struct scenario) + 192)
 struct request_slot {
     _Alignas(64) volatile struct online_command command;
     _Alignas(64) volatile struct online_result result;
-    _Alignas(64) uint8_t input[INPUT_BYTES];
+    _Alignas(64) uint8_t input[TEST_INPUT_BYTES];
     _Alignas(64) uint8_t output[VISION_OUTPUT_BYTES > CHAT_OUTPUT_BYTES ? VISION_OUTPUT_BYTES : CHAT_OUTPUT_BYTES];
 };
 static struct request_slot slots[REQUEST_SLOTS];
@@ -30,7 +32,9 @@ static int exclusive_vision;
 static struct vision_progress progress[REQUEST_SLOTS];
 static uint32_t vision_order[REQUEST_SLOTS];
 static int chat_slot = -1;
+#if SERVE_HAS_LLAMA
 static uint32_t chat_order;
+#endif
 static unsigned chat_bypasses;
 static unsigned chat_yields;
 static unsigned priority_yields[REQUEST_SLOTS];
@@ -243,11 +247,46 @@ static int rebalance(struct online_command cmd)
     return 0;
 }
 
+static int run_bandwidth(const struct cfos_args *args, struct membw device,
+                         const uint32_t *plan, unsigned bytes, uint8_t *output, unsigned *written)
+{
+    if (!device.base || bytes < 8 || bytes % 4 || bytes > 33 * 4)
+        return 9;
+    unsigned count = bytes / 4 - 1, bench_bytes = membw_bench_report_bytes();
+    unsigned stride = sizeof(struct membw_stats) + bench_bytes + 8;
+    if (count * stride > VISION_OUTPUT_BYTES - sizeof(struct test_bw))
+        return 9;
+    for (unsigned i = 0; i < count; ++i)
+        if (plan[i + 1] > device.max)
+            return 9;
+    for (unsigned i = 0; i < count; ++i) {
+        uint32_t rate = plan[i + 1], cap[2] = {rate, 0};
+        _Alignas(64) uint8_t report[2048];
+        unsigned size = membw_bench_prepare(plan[0]);
+        if (!size || !membw_set(device, rate))
+            return 9;
+        int error = membw_bench(args, size, report, sizeof(report));
+        struct membw_stats stats = membw_finish(device);
+        if (error)
+            return error;
+        memcpy(output, cap, sizeof(cap));
+        memcpy(output + sizeof(cap), &stats, sizeof(stats));
+        memcpy(output + sizeof(cap) + sizeof(stats), report, bench_bytes);
+        output += stride;
+    }
+    *written = count * stride;
+    return 0;
+}
+
 static int run_test(const struct cfos_args *args, struct membw device, const struct report *startup,
                     unsigned slot, struct online_command cmd, struct online_result *result)
 {
     unsigned profile = inherit(state.profile, cmd.profile), rate = inherit(state.rate, cmd.rate);
     if (profile >= PROFILE_COUNT || (cmd.rate != SERVE_INHERIT && (!device.base || rate > device.max)))
+        return 9;
+    if (cmd.bytes > TEST_INPUT_BYTES)
+        return 9;
+    if (!cmd.bytes)
         return 9;
     state.test = cmd.id;
     state.pause = cmd.id;
@@ -255,12 +294,14 @@ static int run_test(const struct cfos_args *args, struct membw device, const str
     while (test_ack != cmd.id)
         fence();
     int error = 9;
+    unsigned written = 0;
     struct test_bw measurement = {.profile = profile, .restored_profile = state.profile};
     if (membw_set(device, rate)) {
         if (experiment_select(profile))
             return CFOS_EXIT_DIRTY;
         struct cfos_args io = *args;
-        io.input = profiles[profile].test_input;
+        io.input = slots[slot].input;
+        io.input_size = cmd.bytes;
         io.output = slots[slot].output + sizeof(measurement);
         struct report *report = io.output;
         *report = *startup;
@@ -268,10 +309,19 @@ static int run_test(const struct cfos_args *args, struct membw device, const str
         report->run_id = args->run_id;
         report->failed_case = NONE;
         measurement.rate = membw_rate(device);
-        error = experiment_run(&io);
+        if (cmd.model == 1)
+            error = run_bandwidth(args, device, io.input, cmd.bytes, io.output, &written);
+#if SERVE_HAS_LLAMA
+        else if (cmd.model == 2 && !profile && !(cmd.bytes % 4))
+            error = serve_llama_test(io.input, cmd.bytes / 4, io.output,
+                                     sizeof(slots[slot].output) - sizeof(measurement), &written);
+#endif
+        else if (!cmd.model)
+            error = experiment_test(&io, sizeof(slots[slot].output) - sizeof(measurement), &written);
         if (error == CFOS_EXIT_DIRTY)
             return error;
-        measurement.stats = membw_finish(device);
+        if (cmd.model != 1)
+            measurement.stats = membw_finish(device);
         if (experiment_select(state.profile))
             return CFOS_EXIT_DIRTY;
     }
@@ -280,7 +330,7 @@ static int run_test(const struct cfos_args *args, struct membw device, const str
     measurement.restored = membw_rate(device);
     if (!error) {
         memcpy(slots[slot].output, &measurement, sizeof(measurement));
-        result->bytes = sizeof(measurement) + profiles[profile].output_bytes;
+        result->bytes = sizeof(measurement) + written;
     }
     state.test = state.pause = 0;
     fence();

@@ -2,15 +2,67 @@
 import hashlib
 import json
 import math
+from functools import lru_cache
 
+from offline.backend.program import INPUT, KV_APPEND, OUTPUT, ROPE, WEIGHTS, WORK
 from offline.backend.resources import Limits
 from offline.backend.kernels import rotary
 from offline.backend.kernels.attention import function_table
 from offline.backend.target import align
 from offline.bundle import file_digest
 from offline.models import llama_3_2_1b as llama
-from .llama_chat import CACHE_BYTES, WORK_BYTES, WindowPackets
+from .llama import append_segments
+from .wire import WIRE
 from offline.llama_windows import ResidentWindows
+
+CACHE_BYTES = 2 * llama.LAYERS * llama.CACHE_TOKENS * llama.CACHE_PITCH
+WORK_BYTES = CACHE_BYTES + (64 << 20)
+CAPS = {"CHAT_ROWS": llama.TOKENS, "CHAT_LAYERS": llama.LAYERS,
+        "CHAT_SEGMENTS": llama.LAYERS + 1, "CHAT_BINDINGS": 256, "CHAT_GROUPS": 4096,
+        "CHAT_PROGRAM_BYTES": 12 << 20, "CHAT_RELOC_BYTES": 8 << 20,
+        "CHAT_CONSTANT_BYTES": ResidentWindows.constant_capacity}
+
+
+class WindowPackets:
+    def __init__(self, windows):
+        self.windows = windows
+
+    @lru_cache(maxsize=8)
+    def image(self, window, *, runtime_context=0):
+        path, bundle = self.windows.compile(window, runtime_context=runtime_context)
+        _, target, limits = self.windows.contract
+        payloads = {name: (path / name).read_bytes() for name in ("programs.bin", "relocations.bin")}
+        constants = (path / "constants.bin").read_bytes()
+        segments, groups, bindings, programs, relocations = [], [], [], bytearray(), bytearray()
+
+        def check_weight(image, site, addend, size):
+            base = self.windows.bytes
+            stop = addend + size
+            if not (0 <= addend < stop <= base or base <= addend < stop <= base + len(constants)):
+                raise ValueError("weight DMA crosses a resident allocation")
+            return addend
+
+        geometry = bundle["tensors"][bundle["input"]]
+        output = bundle["tensors"][bundle["output"]]
+        bounds = {WEIGHTS: self.windows.bytes + len(constants), WORK: bundle["work_bytes"],
+                  INPUT: geometry["rows"] * geometry["pitch"],
+                  OUTPUT: output["rows"] * output["pitch"] if window.emit_logits else 0}
+        if runtime_context:
+            bounds.update({KV_APPEND: CACHE_BYTES, ROPE: window.rows * llama.HEAD_DIM * 4})
+            bundle = dict(bundle, segments=[s for s in bundle["segments"] if "attention" not in s])
+        append_segments(bundle, payloads, target, limits.shared_spm_pool_bytes, segments, groups,
+                        bindings, programs, relocations, check_weight, share_templates=True, hbm_limits=bounds)
+        sizes = (len(segments), len(bindings), len(groups), len(relocations), len(programs), len(constants))
+        maximums = (CAPS["CHAT_BINDINGS"], CAPS["CHAT_GROUPS"],
+                    CAPS["CHAT_RELOC_BYTES"], CAPS["CHAT_PROGRAM_BYTES"], CAPS["CHAT_CONSTANT_BYTES"])
+        expected = llama.LAYERS * (3 if runtime_context else 1) + window.emit_logits
+        if (len(segments) != expected or bundle["work_bytes"] > WORK_BYTES
+                or any(size > limit for size, limit in zip(sizes[1:], maximums, strict=True))):
+            raise ValueError("window exceeds the resident image capacities")
+        tables = b"".join(WIRE[kind].pack(*row) for kind, rows in
+                          (("segment", segments), ("binding", bindings), ("patch_group", groups)) for row in rows)
+        return sizes + (bundle["work_bytes"],), (tables, relocations, programs, constants), geometry
+
 
 CONTEXT = 1024
 SESSIONS = 2
@@ -26,7 +78,7 @@ def pack_llama(path, source, target):
         raise ValueError("Llama embedding checksum mismatch")
     folder = path.parent / "llama"
     windows = ResidentWindows(source, target, Limits(), folder)
-    packets = WindowPackets.from_windows(windows)
+    packets = WindowPackets(windows)
     # Every row count has one program, including an optional scoring segment.
     # Prefix positions do not affect these assets.
     binary = folder / "windows.bin"

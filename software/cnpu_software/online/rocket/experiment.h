@@ -36,7 +36,6 @@ static inline void complete(struct stream_report *out, int *whole, uint64_t now)
 
 struct cfos_args;
 int experiment_init(const struct cfos_args *args, struct report *report);
-int experiment_run(const struct cfos_args *args);
 #ifdef CNPU_SERVE
 struct experiment_assets {
     const uint8_t *weights;
@@ -55,6 +54,7 @@ struct experiment_assets {
 };
 extern const struct experiment_assets profiles[];
 int experiment_select(unsigned profile);
+int experiment_test(const struct cfos_args *args, unsigned capacity, unsigned *written);
 struct online_result;
 int experiment_placement(unsigned model, unsigned mask, unsigned bytes, unsigned offset,
                          unsigned event, unsigned event_budget, struct stream *stream);

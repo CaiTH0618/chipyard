@@ -18,12 +18,12 @@ struct resident_window {
 extern const uint8_t llama_windows[];
 extern uint8_t *const llama_weights_address;
 #define llama_weights llama_weights_address
-_Alignas(64) static uint8_t work[SERVE_LLAMA_SESSIONS][SERVE_LLAMA_WORK];
+_Alignas(64) static uint8_t work[SERVE_LLAMA_SESSIONS + 1][SERVE_LLAMA_WORK];
 _Alignas(64) static uint8_t input[SERVE_LLAMA_CHUNK * 4096];
 _Alignas(64) static uint16_t logits[128256];
 _Alignas(64) static uint8_t scratch[4][12u << 20];
 static struct patch_group groups[4096];
-static unsigned committed[SERVE_LLAMA_SESSIONS];
+static unsigned committed[SERVE_LLAMA_SESSIONS + 1];
 static uint64_t cycle(void)
 {
     uint64_t value;
@@ -107,10 +107,10 @@ static int run_static(unsigned i)
     return error;
 }
 
-int serve_llama_start(unsigned session, const uint32_t *packet, unsigned count)
+static int start_turn(unsigned session, const uint32_t *packet, unsigned count)
 {
     uint64_t start = cycle();
-    if (session >= SERVE_LLAMA_SESSIONS || count < 2 || count > SERVE_LLAMA_CONTEXT + 1)
+    if (session > SERVE_LLAMA_SESSIONS || count < 2 || count > SERVE_LLAMA_CONTEXT + 1)
         return 10;
     unsigned budget = packet[0], before = committed[session], rows = count - 1 + !before;
     if (!budget || budget > SERVE_LLAMA_CONTEXT || before + rows + budget > SERVE_LLAMA_CONTEXT)
@@ -130,6 +130,11 @@ int serve_llama_start(unsigned session, const uint32_t *packet, unsigned count)
     turn.offset = turn.produced = turn.window.rows = 0;
     turn.timing = (struct llama_timing){0};
     return 0;
+}
+
+int serve_llama_start(unsigned session, const uint32_t *packet, unsigned count)
+{
+    return session < SERVE_LLAMA_SESSIONS ? start_turn(session, packet, count) : 10;
 }
 
 int serve_llama_step(uint32_t *output, uint32_t *bytes)
@@ -195,5 +200,65 @@ int serve_llama_step(uint32_t *output, uint32_t *bytes)
 failed:
     committed[turn.session] = turn.before;
     return error;
+}
+
+static uint64_t kv_hash(unsigned session, unsigned prefix)
+{
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    for (unsigned layer = 0; layer < SERVE_LLAMA_LAYERS; ++layer)
+        for (unsigned kv = 1; kv <= 2; ++kv) {
+            const uint8_t *base = work[session] + attention_offsets[layer][kv];
+            for (unsigned i = 0; i < prefix * SERVE_LLAMA_CACHE_PITCH; ++i)
+                hash = (hash ^ base[i]) * UINT64_C(0x100000001b3);
+        }
+    return hash;
+}
+
+int serve_llama_test(const uint32_t *packet, unsigned words, uint8_t *output,
+                     unsigned capacity, unsigned *bytes)
+{
+    if (!words || !packet[0] || packet[0] > 8)
+        return 10;
+    unsigned turns = *packet++, cursor = 0;
+    --words;
+    const unsigned session = SERVE_LLAMA_SESSIONS;
+    committed[session] = 0;
+    for (unsigned i = 0; i < turns; ++i) {
+        if (words < 2 || packet[0] > 3 || packet[1] > words - 2 || packet[1] < 2)
+            return 10;
+        unsigned flags = packet[0], count = packet[1], budget = packet[2];
+        if (!budget || budget > SERVE_LLAMA_CONTEXT)
+            return 10;
+        unsigned logits_bytes = (flags & 2) ? sizeof(logits) : 0;
+        if (capacity - cursor < 32 + (budget + 2) * sizeof(uint32_t)
+                + sizeof(struct llama_timing) + logits_bytes)
+            return 10;
+        if (flags & 1)
+            committed[session] = 0;
+        unsigned before = committed[session], reply_bytes = 0;
+        uint64_t old_hash = kv_hash(session, before);
+        int error = start_turn(session, packet + 2, count);
+        if (error)
+            return error;
+        uint8_t *out = output + cursor;
+        while (!reply_bytes) {
+            error = serve_llama_step((void *)(out + 32), &reply_bytes);
+            if (error)
+                return error;
+        }
+        if (old_hash != kv_hash(session, before))
+            return 10;
+        uint64_t hashes[] = {old_hash, kv_hash(session, committed[session])};
+        uint32_t header[] = {reply_bytes, logits_bytes, 0, 0};
+        memcpy(out, header, sizeof(header));
+        memcpy(out + sizeof(header), hashes, sizeof(hashes));
+        if (logits_bytes)
+            memcpy(out + 32 + reply_bytes, logits, logits_bytes);
+        cursor += 32 + reply_bytes + logits_bytes;
+        packet += 2 + count;
+        words -= 2 + count;
+    }
+    *bytes = cursor;
+    return words ? 10 : 0;
 }
 #endif
