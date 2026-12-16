@@ -5,8 +5,8 @@ import base64
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass
+from hashlib import sha256
 import json
-import mmap
 import os
 from pathlib import Path
 import struct
@@ -16,8 +16,9 @@ from time import monotonic
 from benchmarks.mem_bw.assets import REPORT as MEMBW_REPORT, report_row
 from offline.backend.target import Target
 from offline.models import MODELS, export
-from .runner import CFOS, SERVE_MODELS, RATIOS, app_marker, read_report
-from .serve_profiles import pack_profiles
+from .runner import CFOS, RATIOS, read_report
+from .serve_assets import OFFER, prepare_registry
+from .serve_profiles import pack_profiles, write_runtime
 from .serve_tests import llama_results, prepare_llama, prepare_vision
 from .wire import (ONLINE_COMMAND, ONLINE_RESULT, REQUEST_SLOTS, SERVE_BW_REPORT, SERVE_CHAT,
                    SERVE_INFER, SERVE_INHERIT, SERVE_MAGIC, SERVE_MAIL, SERVE_MESSAGE, SERVE_RESET,
@@ -51,6 +52,8 @@ class Board:
         self.channel, self.plan = channel, plan
         self.profiles = list(plan["profiles"])
         self.models = {row["name"]: row for row in plan["profiles"][self.profiles[0]]["models"]}
+        self.model_ids = {name: i for i, name in enumerate(self.models)}
+        self.models = {name: val for name, val in self.models.items() if name in plan["registered"]}
         self.client_info = {"data": str(data.resolve()), "checkpoint": str(checkpoint.resolve()),
                             "models": self.models, "llama": plan.get("llama")}
         hello = SERVE_MESSAGE.unpack(channel.receive(SERVE_MESSAGE.size))
@@ -71,6 +74,7 @@ class Board:
             "run_id": self.channel.run, "max_hbm_rate": self.max_rate, "hbm_rate": rate,
             "models": [*self.models, *(("llama_3_2_1b",) if self.plan.get("llama") else ())],
             "sram_profile": self.profiles[profile], "config_version": version,
+            "model_profiles": {name: row["profiles"] for name, row in self.plan["registered"].items()},
             "policy": POLICIES[policy], "vision_execution": ("serial", "dual")[dual],
             "core_masks": masks, "core_ratio": ":".join(str(mask.bit_count()) for mask in masks),
             "shared_split_kib": "equal" if split == SERVE_INHERIT else split // 1024,
@@ -83,7 +87,7 @@ class Board:
     def header(self, address, item):
         request = item.request
         op = request["op"]
-        model = list(self.models).index(request["model"]) if op == "infer" else request.get("session", 0)
+        model = self.model_ids[request["model"]] if op == "infer" else request.get("session", 0)
         if op == "test":
             model = {"vision": 0, "hbm": 1, "llama": 2}[request.get("kind", "vision")]
         masks = request.get("core_masks")
@@ -157,6 +161,11 @@ class Board:
 
     def decode(self, item, status, payload, context, order, started, done):
         reply = {"id": item.id, "dispatch_order": order}
+        if status & 0x20000 and item.request["op"] == "set":
+            missing = [name for name, i in self.model_ids.items() if status & (1 << i)]
+            if status & (1 << 16):
+                missing.append("llama_3_2_1b")
+            return reply | {"error": "models lack programs for requested SRAM profile", "missing_models": missing}
         if status:
             return reply | {"error": f"Rocket rejected request with status {status}"}
         request = item.request
@@ -336,12 +345,18 @@ class Service:
                         plan["output_bytes"] = len(plan["rates"]) * (48 + MEMBW_REPORT.size)
                     elif request.get("kind") == "llama":
                         info = self.board.client_info
-                        if info["llama"] is None or request["sram_profile"] != "default":
-                            raise ValueError("Llama tests require the mixed image and default SRAM profile")
+                        llama = self.board.plan["registered"].get("llama_3_2_1b")
+                        if not llama or request["sram_profile"] not in llama["profiles"]:
+                            raise ValueError("Llama lacks test programs for the requested SRAM profile")
                         payload, plan = await asyncio.to_thread(prepare_llama, request["scenario"],
                                                                 Path(info["data"]), Path(info["checkpoint"]),
                                                                 info["llama"])
                     else:
+                        chosen = request.get("models") or list(self.board.models)[:2]
+                        if not chosen or any(name not in self.board.models or request["sram_profile"] not in
+                                             self.board.plan["registered"][name]["profiles"] for name in chosen):
+                            raise ValueError("test models lack programs for the requested SRAM profile")
+                        request["models"] = chosen
                         payload, plan = await asyncio.to_thread(prepare_vision, request, profile,
                                                                 Path(self.board.client_info["data"]))
                     if len(payload) > self.board.output - 128 or plan["output_bytes"] + SERVE_BW_REPORT.size > self.board.max_output:
@@ -393,12 +408,9 @@ def start(args):
     if args.socket.exists() or args.socket.is_symlink():
         raise ValueError(f"socket path already exists: {args.socket}")
     assets = args.build / "online"
-    plan_bytes = (assets / "plan.json").read_bytes()
     elf = assets / "app.elf"
-    with elf.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as image:
-        if image.find(app_marker(plan_bytes).encode()) < 0:
-            raise ValueError("service ELF does not match its manifest")
-    plan = json.loads(plan_bytes)
+    config = json.loads(args.config.read_text())
+    plan, descriptor, files, size = prepare_registry(assets, config)
     sys.path.insert(0, str(CFOS))
     from cfos import Session
     from console import open_console
@@ -411,13 +423,33 @@ def start(args):
         image = parse(stream, layout)
         session = Session(XDMA(stack, args.device), layout)
         with open_console(session, stream, image, BUFFER_BYTES, args.timeout) as channel:
+            magic, base, capacity = OFFER.unpack(channel.receive(OFFER.size))
+            if magic != SERVE_MAGIC or size > capacity:
+                channel.finish()
+                raise ValueError("startup assets do not fit the Rocket service arena")
+            try:
+                for offset, length, path, expected in files:
+                    digest = sha256()
+                    with path.open("rb") as asset:
+                        for start in range(0, length, 1 << 20):
+                            chunk = asset.read(min(1 << 20, length - start))
+                            if not chunk:
+                                raise ValueError(f"asset shrank while uploading: {path}")
+                            digest.update(chunk)
+                            session.board.write(base + offset + start, chunk)
+                    if digest.hexdigest() != expected:
+                        raise ValueError(f"asset changed while uploading: {path}")
+            except (ValueError, OSError):
+                channel.finish()
+                raise
+            channel.send(descriptor)
             board = Board(channel, args.data, plan, args.checkpoint)
             asyncio.run(listen(Service(board), args.socket))
 
 
 def pack(args):
     target = Target.load(args.target)
-    pack_profiles(args.build, args.data, target, args.limits, with_llama=not args.vision_only)
+    pack_profiles(args.build, args.data, target, args.limits)
 
 
 def encode_input(request, info):
@@ -478,8 +510,11 @@ def main():
         command = ops.add_parser(name)
         command.add_argument("--build", type=Path, required=True)
         command.add_argument("--data", type=Path, required=True)
+    runtime = ops.add_parser("runtime")
+    runtime.add_argument("--build", type=Path, required=True)
+    runtime.add_argument("--target", type=Path, required=True)
     build = ops.choices["pack"]
-    build.add_argument("--vision-only", action="store_true")
+    ops.choices["start"].add_argument("--config", type=Path, default=Path(__file__).resolve().parents[2] / "configs/serve-mixed.json")
     build.add_argument("--target", type=Path, required=True)
     build.add_argument("--limits", type=Path)
     build.add_argument("--models", type=Path, help=argparse.SUPPRESS)
@@ -494,7 +529,7 @@ def main():
     test.add_argument("--case")
     test.add_argument("--scenario", type=str)
     test.add_argument("--rates", nargs="+", type=hbm_rate)
-    test.add_argument("--models", nargs="+", choices=SERVE_MODELS)
+    test.add_argument("--models", nargs="+", metavar="MODEL")
     test.add_argument("--samples", nargs="+", metavar="MODEL=ID")
     test.add_argument("--matrix", action="store_true")
     test.add_argument("--warmup", type=int)
@@ -522,14 +557,16 @@ def main():
         command.add_argument("--hbm-rate", type=hbm_rate)
         command.add_argument("--sram-profile")
     infer = ops.add_parser("infer")
-    infer.add_argument("model", choices=SERVE_MODELS)
+    infer.add_argument("model", metavar="MODEL")
     infer.add_argument("sample", type=int)
     test.add_argument("--plan", type=Path)
     wait = ops.add_parser("wait")
     wait.add_argument("id", type=int)
     wait.add_argument("--output", type=Path)
     args = parser.parse_args()
-    if args.op == "pack":
+    if args.op == "runtime":
+        write_runtime(args.build / "online", Target.load(args.target))
+    elif args.op == "pack":
         pack(args)
     elif args.op == "start":
         start(args)

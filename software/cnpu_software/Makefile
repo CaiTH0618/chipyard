@@ -96,15 +96,15 @@ llama-dialogue: target
 	    --target "$(TARGET_JSON)" --limits "$(if $(SRAM_LIMITS),$(abspath $(SRAM_LIMITS)),$(BUILD_DIR)/resources.json)" \
 	    --scenario "$(LLAMA_SCENARIO)" --build "$(BUILD_DIR)/llama/dialogue"
 
-SERVE_LLAMA ?= 1
-.PHONY: serve-app serve-elf
-serve-app: target
-	$(PYTHON) -B -m online.host.serve pack --build "$(BUILD_DIR)/serve" \
-	    --target "$(TARGET_JSON)" --data "$(CNPU_DATA_ROOT)" $(SRAM_ARGS) $(if $(filter 0,$(SERVE_LLAMA)),--vision-only)
-	$(MAKE) serve-elf
+.PHONY: serve-app serve-pack serve-elf
+serve-app: serve-pack serve-elf
 
-serve-elf:
+serve-pack: target
+	$(PYTHON) -B -m online.host.serve pack --build "$(BUILD_DIR)/serve" \
+	    --target "$(TARGET_JSON)" --data "$(CNPU_DATA_ROOT)" $(SRAM_ARGS)
+
+serve-elf: target
+	$(PYTHON) -B -m online.host.serve runtime --build "$(BUILD_DIR)/serve" --target "$(TARGET_JSON)"
 	$(MAKE) -C "$(CFOS)" app BUILD="$(BUILD_DIR)/serve/sdk" APP_ELF="$(BUILD_DIR)/serve/online/app.elf" \
-	    APP_LIBS="-Wl,--undefined=cnpu_plan" \
-	    APP_SRCS="$(ONLINE_ROCKET)/serve.c $(ONLINE_ROCKET)/serve_scheduler.c $(ONLINE_ROCKET)/serve_llama.c $(ONLINE_ROCKET)/serve_llama_attention.c $(ONLINE_ROCKET)/llama_bind.c $(ONLINE_ROCKET)/membw.c $(ONLINE_ROCKET)/membw_bench.c $(ONLINE_ROCKET)/experiment.c $(ONLINE_ROCKET)/runtime.c $(BUILD_DIR)/serve/online/assets.S firmware/string.c $(addprefix $(FDT)/,fdt.c fdt_ro.c fdt_addresses.c)" \
+	    APP_SRCS="$(ONLINE_ROCKET)/serve.c $(ONLINE_ROCKET)/serve_registry.c $(ONLINE_ROCKET)/serve_scheduler.c $(ONLINE_ROCKET)/serve_llama.c $(ONLINE_ROCKET)/serve_llama_attention.c $(ONLINE_ROCKET)/llama_bind.c $(ONLINE_ROCKET)/membw.c $(ONLINE_ROCKET)/membw_bench.c $(ONLINE_ROCKET)/experiment.c $(ONLINE_ROCKET)/runtime.c firmware/string.c $(addprefix $(FDT)/,fdt.c fdt_ro.c fdt_addresses.c)" \
 	    APP_FLAGS="-DCNPU_SERVE -DLEASE_BYTES=1048576 -DVOCAB=128256 -I$(BUILD_DIR)/serve/online -I$(CHIPYARD_ROOT)/generators/cnpu/software/include -Ifirmware -isystem $(FDT) -Wno-sign-compare"

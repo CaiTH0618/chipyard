@@ -13,6 +13,7 @@ class OnlineMailboxTest(unittest.IsolatedAsyncioTestCase):
         board = Board.__new__(Board)
         board.plan = {"vision_timing": True}
         board.models = {"pointnet": {"output_cols": 2}}
+        board.model_ids = {name: i for i, name in enumerate(board.models)}
         item = SimpleNamespace(id=1, request={"op": "infer", "model": "pointnet"}, received=0)
         logits = b"\x00\x00\x00\x3c"
         reply = board.decode(item, 0, logits + VISION_TIMING.pack(3, 7, 4), 0, 1, 10, 20)
@@ -23,6 +24,7 @@ class OnlineMailboxTest(unittest.IsolatedAsyncioTestCase):
         board = Board.__new__(Board)
         board.base, board.stride = 0x10000, 0x1000
         board.models = {"pointnet": {}}
+        board.model_ids = {name: i for i, name in enumerate(board.models)}
         board.refresh = Mock(return_value=0)
         board.channel = SimpleNamespace(timeout=1)
         board.dma = Mock()

@@ -431,7 +431,8 @@ static int run_case(const struct cfos_args *args)
 
 struct membw_case { unsigned offset, size; };
 #include "membw_cases.h"
-extern const uint8_t membw_payloads[];
+extern const uint8_t *asset_base;
+const uint8_t *registry_membw(uint64_t *bytes);
 _Alignas(64) static uint8_t payload[MEMBW_BUFFER_BYTES];
 
 unsigned membw_bench_prepare(unsigned id)
@@ -439,6 +440,10 @@ unsigned membw_bench_prepare(unsigned id)
     if (id >= sizeof(membw_cases) / sizeof(membw_cases[0]))
         return 0;
     struct membw_case entry = membw_cases[id];
+    uint64_t capacity;
+    const uint8_t *membw_payloads = registry_membw(&capacity);
+    if (entry.offset > capacity || entry.size > capacity - entry.offset)
+        return 0;
     memcpy(payload, membw_payloads + entry.offset, entry.size);
     return entry.size;
 }

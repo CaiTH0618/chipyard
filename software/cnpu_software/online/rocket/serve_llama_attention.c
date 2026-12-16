@@ -1,6 +1,5 @@
 #include "assets.h"
 
-#if SERVE_HAS_LLAMA
 #include "serve_llama_attention.h"
 #include "cnpu_contract.h"
 
@@ -229,4 +228,3 @@ void llama_attention_bind(uintptr_t work, const uint32_t offsets[4])
         }
     }
 }
-#endif

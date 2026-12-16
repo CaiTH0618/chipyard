@@ -119,38 +119,17 @@ def pack_llama(path, source, target):
         output.write(bytes(lut_offset - output.tell()))
         lut = function_table(-256, -4, math.exp, above=0x3c00)
         output.write(lut.ljust(align(len(lut), target.dma_beat), b"\0"))
-    header = path / "serve_llama_assets.h"
-    header.write_text(f"#define SERVE_LLAMA_BOS 128000u\n"
-                      f"#define SERVE_LLAMA_EOS {manifest['llama']['eos_token_id']}u\n"
-                      f"#define SERVE_LLAMA_CONTEXT {CONTEXT}\n"
-                      f"#define SERVE_LLAMA_SESSIONS {SESSIONS}\n"
-                      f"#define SERVE_LLAMA_WORK {WORK_BYTES}\n"
-                      f"#define SERVE_LLAMA_CHUNK {llama.TOKENS}u\n"
-                      f"#define SERVE_LLAMA_CACHE_PITCH {llama.CACHE_PITCH}u\n"
-                      f"#define SERVE_LLAMA_ROPE_PITCH {llama.HEAD_DIM * 4}u\n"
-                      f"#define SERVE_LLAMA_ROPE_OFFSET {rope_offset}u\n"
-                      f"#define SERVE_LLAMA_LUT_OFFSET {lut_offset}u\n"
-                      f"#define SERVE_LLAMA_LAYERS {llama.LAYERS}u\n"
-                      f"#define SERVE_LLAMA_WEIGHT_BYTES {windows.bytes}ULL\n"
-                      "static const struct resident_window resident_windows[] = {\n"
-                      + "".join("    {" + ", ".join(map(str, row)) + "},\n" for row in rows) + "};\n"
-                      + "static const uint32_t attention_offsets[][4] = {\n"
-                      + "".join("    {" + ", ".join(map(str, row)) + "},\n" for row in attention) + "};\n")
-    with (path / "assets.S").open("a") as assembly:
-        for section, symbol, file in ((".rodata.cnpu", "llama_windows", binary),
-                                      (".cnpu.weights", "llama_embedding", embedding_path),
-                                      (".cnpu.weights", "llama_weights", windows.image)):
-            assembly.write(f'.section {section},"a",@progbits\n.balign 64\n.global {symbol}\n'
-                           f'{symbol}:\n.incbin {json.dumps(str(file.resolve()))}\n')
-    with (path / "assets.S").open("a") as assembly:
-        for name in ("llama_embedding", "llama_weights"):
-            assembly.write(f'.section .rodata.cnpu,"a",@progbits\n.balign 8\n'
-                           f'.global {name}_address\n{name}_address:\n.quad {name}\n')
     return {"context": CONTEXT, "sessions": SESSIONS, "windows": len(rows), "chunk_tokens": llama.TOKENS,
             "subgraph_counts": {"prefill": 2 * llama.LAYERS, "scoring": 2 * llama.LAYERS + 1},
             "timing": "subgraph",
             "window_bytes": binary.stat().st_size, "window_sha256": file_digest(binary),
-            "weight_sha256": windows.sha256, "cache_bytes": CACHE_BYTES,
+            "weight_sha256": windows.sha256, "weights_file_sha256": file_digest(windows.image), "cache_bytes": CACHE_BYTES,
+            "weight_bytes": windows.bytes, "shared_bytes": windows.contract[2].shared_spm_pool_bytes,
+            "eos": manifest["llama"]["eos_token_id"],
+            "rope": rope_offset, "lut": lut_offset, "rows": rows, "attention": attention,
+            "files": {"windows": str(binary.resolve()), "weights": str(windows.image.resolve()),
+                      "embedding": str(embedding_path.resolve())},
+            "embedding_sha256": embedding["sha256"],
             "source_sha256": file_digest(source / "manifest.json")}
 
 

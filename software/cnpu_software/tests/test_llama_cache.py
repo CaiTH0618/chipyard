@@ -39,7 +39,7 @@ class TestLlamaCache(unittest.TestCase):
             root = Path(tmp)
             write_c_header(root / "cnpu_contract.h")
             write_header(root / "cnpu_wire.h")
-            (root / "assets.h").write_text("#define SERVE_HAS_LLAMA 1\n")
+            (root / "assets.h").write_text("")
             library = root / "attention.so"
             subprocess.run([os.environ.get("HOST_CC", "cc"), "-shared", "-fPIC", "-O2", "-Wall", "-Wextra",
                             "-Werror", "-I", tmp, str(source), "-o", str(library)], check=True)

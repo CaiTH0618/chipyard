@@ -1,0 +1,40 @@
+{
+  "models": [
+    {
+      "id": "pointnet",
+      "cost": 12,
+      "profiles": [
+        "default",
+        "shared-512k",
+        "private-256k"
+      ]
+    },
+    {
+      "id": "mobilenet_v2",
+      "cost": 28,
+      "profiles": [
+        "default",
+        "shared-512k",
+        "private-256k"
+      ]
+    },
+    {
+      "id": "resnet50",
+      "cost": 45,
+      "profiles": [
+        "default",
+        "shared-512k",
+        "private-256k"
+      ]
+    },
+    {
+      "id": "vit_b_16",
+      "cost": 150,
+      "profiles": [
+        "default",
+        "shared-512k",
+        "private-256k"
+      ]
+    }
+  ]
+}

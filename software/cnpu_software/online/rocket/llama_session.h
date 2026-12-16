@@ -16,7 +16,7 @@ struct llama_assets {
     struct patch_state *states;
     unsigned binding_count, group_count, relocation_bytes, program_bytes;
     uint8_t *scratch;
-    unsigned scratch_stride;
+    unsigned scratch_stride, private_bytes, shared_bytes;
 };
 
 int llama_bind(const struct llama_assets *assets, const struct llama_segment *segment,

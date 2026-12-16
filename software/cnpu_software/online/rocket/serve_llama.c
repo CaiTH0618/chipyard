@@ -5,19 +5,18 @@
 #include "assets.h"
 #include <string.h>
 
-#if SERVE_HAS_LLAMA
+#include "serve_registry.h"
 
 struct serve_llama_request { uint32_t prefix, rows, score; };
-
-struct resident_window {
-    uint32_t segments, bindings, groups, relocation_bytes, program_bytes,
-             constant_bytes, tables, relocations, programs, constants;
+enum {
+    SERVE_LLAMA_CONTEXT = 1024, SERVE_LLAMA_SESSIONS = 2, SERVE_LLAMA_WORK = 128u << 20,
+    SERVE_LLAMA_CHUNK = LLAMA_WINDOW_COUNT, SERVE_LLAMA_LAYERS = LLAMA_LAYER_COUNT,
+    SERVE_LLAMA_CACHE_PITCH = 1024, SERVE_LLAMA_ROPE_PITCH = 256, SERVE_LLAMA_BOS = 128000,
 };
-#include "serve_llama_assets.h"
-
-extern const uint8_t llama_windows[];
-extern uint8_t *const llama_weights_address;
-#define llama_weights llama_weights_address
+#define llama_windows (asset_base + registry.llama.windows.offset)
+#define llama_weights ((uint8_t *)asset_base + registry.llama.weights.offset)
+#define resident_windows registry.llama.rows
+#define attention_offsets registry.llama.attention
 _Alignas(64) static uint8_t work[SERVE_LLAMA_SESSIONS + 1][SERVE_LLAMA_WORK];
 _Alignas(64) static uint8_t input[SERVE_LLAMA_CHUNK * 4096];
 _Alignas(64) static uint16_t logits[128256];
@@ -54,13 +53,13 @@ int serve_llama_rewind(unsigned session, unsigned prefix)
 
 static int prepare_window(const uint32_t *tokens, unsigned rows, unsigned score)
 {
-    extern const uint8_t *const llama_embedding_address;
+    const uint8_t *llama_embedding_address = asset_base + registry.llama.embedding.offset;
     uint64_t start = cycle();
     unsigned prefix = committed[turn.session];
     turn.window = (struct serve_llama_request){prefix, rows, score};
     turn.next = 0;
     int error = llama_attention_prepare(prefix, rows,
-                                         (uintptr_t)llama_windows + SERVE_LLAMA_LUT_OFFSET, turn.attention);
+                                         (uintptr_t)llama_windows + registry.llama.lut, turn.attention);
     if (error)
         return error;
     for (unsigned i = 0; i < rows; ++i)
@@ -71,7 +70,7 @@ static int prepare_window(const uint32_t *tokens, unsigned rows, unsigned score)
     const struct llama_segment *segments = (const void *)(llama_windows + window->tables);
     const struct binding *bindings = (const void *)(segments + window->segments);
     memcpy(groups, bindings + window->bindings, window->groups * sizeof(groups[0]));
-    memcpy(llama_weights + SERVE_LLAMA_WEIGHT_BYTES, llama_windows + window->constants, window->constant_bytes);
+    memcpy(llama_weights + registry.llama.weight_bytes, llama_windows + window->constants, window->constant_bytes);
     turn.timing.prepare += cycle() - start;
     return 0;
 }
@@ -88,12 +87,13 @@ static int run_static(unsigned i)
         .programs = (uint8_t *)llama_windows + window->programs, .binding_count = window->bindings,
         .group_count = window->groups, .relocation_bytes = window->relocation_bytes,
         .program_bytes = window->program_bytes, .scratch = scratch[0], .scratch_stride = sizeof(scratch[0]),
+        .private_bytes = experiment_private_limit(), .shared_bytes = registry.llama.shared_bytes,
     };
     const uint64_t values[SYMBOLS] = {
         [WEIGHTS] = (uintptr_t)llama_weights, [WORK] = (uintptr_t)work[session],
         [INPUT] = (uintptr_t)input, [OUTPUT] = (uintptr_t)logits, [SHARED_BUS] = SHARED_BASE,
         [KV_APPEND] = (uintptr_t)work[session] + request->prefix * SERVE_LLAMA_CACHE_PITCH,
-        [ROPE] = (uintptr_t)llama_windows + SERVE_LLAMA_ROPE_OFFSET + request->prefix * SERVE_LLAMA_ROPE_PITCH,
+        [ROPE] = (uintptr_t)llama_windows + registry.llama.rope + request->prefix * SERVE_LLAMA_ROPE_PITCH,
     };
     struct image core[4];
     uint64_t start = cycle();
@@ -102,7 +102,7 @@ static int run_static(unsigned i)
             return 10;
     turn.timing.relocate += cycle() - start;
     start = cycle();
-    int error = experiment_llama_segment(core, segments[i].event_count);
+    int error = experiment_llama_segment(core, segments[i].event_count, registry.llama.shared_bytes);
     turn.timing.device += cycle() - start;
     return error;
 }
@@ -161,7 +161,7 @@ int serve_llama_step(uint32_t *output, uint32_t *bytes)
             llama_attention_bind((uintptr_t)work[turn.session], attention_offsets[layer]);
             turn.timing.relocate += cycle() - start;
             start = cycle();
-            error = experiment_llama_segment(turn.attention, 0);
+            error = experiment_llama_segment(turn.attention, 0, registry.llama.shared_bytes);
             turn.timing.device += cycle() - start;
         }
         if (!error)
@@ -183,7 +183,7 @@ int serve_llama_step(uint32_t *output, uint32_t *bytes)
     turn.window.rows = 0;
     if (turn.offset < turn.rows)
         return 0;
-    if (turn.produced < turn.budget && token != SERVE_LLAMA_EOS) {
+    if (turn.produced < turn.budget && token != registry.llama.eos) {
         output[2 + turn.produced++] = token;
         error = prepare_window(&token, 1, 1);
         if (error)
@@ -261,4 +261,3 @@ int serve_llama_test(const uint32_t *packet, unsigned words, uint8_t *output,
     *bytes = cursor;
     return words ? 10 : 0;
 }
-#endif

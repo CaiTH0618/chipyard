@@ -12,7 +12,7 @@ class RocketScheduler(unittest.TestCase):
         rocket = Path(__file__).resolve().parents[1] / "online" / "rocket"
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            write_serve_header(root / "serve_wire.h", (64, 64))
+            write_serve_header(root / "serve_wire.h")
             source = root / "test.c"
             source.write_text("""
 #include <assert.h>

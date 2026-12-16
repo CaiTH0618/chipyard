@@ -8,7 +8,7 @@
 enum error { BAD_INPUT = 1, BAD_HARDWARE, BAD_PLAN, PATCH_FAILED, CONTEXT_REJECTED, CONTEXT_FAULT, CONTEXT_TIMEOUT };
 
 #ifdef CNPU_SERVE
-#include "serve_profiles.h"
+#include "serve_registry.h"
 #include "serve_wire.h"
 static unsigned selected_profile;
 _Alignas(64) static uint8_t online_images[10][MAX_IMAGE_BYTES];
@@ -578,7 +578,7 @@ int experiment_init(const struct cfos_args *args, struct report *report)
 int experiment_test(const struct cfos_args *args, unsigned capacity, unsigned *written)
 {
     const struct test_plan *plan = args->input;
-    const unsigned input_sizes[] = SERVE_INPUT_SIZES;
+
     if (args->input_size < sizeof(*plan) || !plan->count || plan->count > MAX_TEST_CASES)
         return BAD_PLAN;
     unsigned input_start = sizeof(*plan) + plan->count * sizeof(struct scenario);
@@ -589,8 +589,8 @@ int experiment_test(const struct cfos_args *args, unsigned capacity, unsigned *w
         unsigned model = plan->model[i], offset = plan->input[i];
         if (model == NONE)
             continue;
-        if (model >= MODEL_COUNT || offset < input_start || (offset & 63)
-                || offset > args->input_size || input_sizes[model] > args->input_size - offset)
+        if (!registry_vision(model, selected_profile) || offset < input_start || (offset & 63)
+                || offset > args->input_size || registry.entries[model].input_bytes > args->input_size - offset)
             return BAD_PLAN;
         inputs[i] = (uintptr_t)plan + offset;
     }
@@ -633,7 +633,7 @@ int experiment_test(const struct cfos_args *args, unsigned capacity, unsigned *w
 
 int experiment_select(unsigned profile)
 {
-    if (profile >= PROFILE_COUNT)
+    if (profile >= registry.profile_count)
         return BAD_PLAN;
     for (unsigned i = 0; i < 2; ++i)
         if (read_reg(context(i) + CNPU_CTX_STATUS) != CNPU_JOB_IDLE)
@@ -760,9 +760,14 @@ done:
 #endif
 
 #ifdef CNPU_SERVE
-int experiment_llama_segment(const struct image core[4], unsigned events)
+unsigned experiment_private_limit(void)
 {
-    if (!lease(0, 15, 0, 1u << 20, 0, events))
+    return asset_private_bytes;
+}
+
+int experiment_llama_segment(const struct image core[4], unsigned events, unsigned shared_bytes)
+{
+    if (!lease(0, 15, 0, shared_bytes, 0, events))
         return CONTEXT_REJECTED;
     struct flight job = {.timing.mask = 15};
     struct report report = {0};

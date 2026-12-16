@@ -1,4 +1,5 @@
 """Compile synthetic HBM workloads and decode their resident-service reports."""
+from contextlib import ExitStack
 import json
 from pathlib import Path
 import random
@@ -256,24 +257,29 @@ def report_row(stats, result, case, plan, rate):
     return row
 
 
-def pack_cases(directory, target):
+def pack_cases(directory, target, *, headers=False, payloads=True):
     matrix = json.loads((HERE / "cases.json").read_text())
-    emit_header(target, directory / "membw_target.h")
-    rows, catalog = [], {}
-    with (directory / "membw.bin").open("wb") as output:
+    if headers:
+        emit_header(target, directory / "membw_target.h")
+    rows, catalog, length = [], {}, 0
+    with ExitStack() as stack:
+        output = stack.enter_context((directory / "membw.bin").open("wb")) if payloads else None
         for case in matrix["cases"]:
             plan, payload = compile_case(case, target)
-            offset = align(output.tell(), 64)
-            output.write(bytes(offset - output.tell()))
-            output.write(payload)
+            offset = align(length, 64)
+            if output:
+                output.write(bytes(offset - length))
+                output.write(payload)
+            length = offset + len(payload)
             catalog[case["name"]] = {
                 "id": len(rows), "case": case, "rates": matrix["sweeps"][case["sweep"]],
                 "checks": len(plan.checks), "read": plan.read, "write": plan.write,
                 "streams": [bool(stream) for stream in plan.streams],
             }
             rows.append((offset, len(payload)))
-    (directory / "membw_cases.h").write_text(
-        f"#define MEMBW_BUFFER_BYTES {max(size for _, size in rows)}u\n"
-        "static const struct membw_case membw_cases[] = {\n"
-        + "".join(f"    {{{offset}u, {size}u}},\n" for offset, size in rows) + "};\n")
+    if headers:
+        (directory / "membw_cases.h").write_text(
+            f"#define MEMBW_BUFFER_BYTES {max(size for _, size in rows)}u\n"
+            "static const struct membw_case membw_cases[] = {\n"
+            + "".join(f"    {{{offset}u, {size}u}},\n" for offset, size in rows) + "};\n")
     return catalog

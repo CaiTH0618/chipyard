@@ -46,13 +46,10 @@ struct experiment_assets {
     const struct model *models;
     const struct segment *segments;
     const struct configuration *configurations;
-    const struct scenario *scenarios;
-    const uint8_t *test_input;
-    unsigned binding_count, config_count, segment_count, scenario_count;
-    unsigned relocation_bytes, output_bytes, private_bytes, shared_bytes;
+    unsigned binding_count, config_count, segment_count;
+    unsigned relocation_bytes, private_bytes, shared_bytes;
     const unsigned *configs;
 };
-extern const struct experiment_assets profiles[];
 int experiment_select(unsigned profile);
 int experiment_test(const struct cfos_args *args, unsigned capacity, unsigned *written);
 struct online_result;
@@ -67,7 +64,8 @@ int experiment_start(unsigned i, struct stream stream, const void *input, unsign
 /* 0: running, 1: complete, 2: yielded at an idle boundary, or CFOS_EXIT_DIRTY. */
 int experiment_step(unsigned i, uint8_t *output, struct online_result *result, int yield);
 int experiment_prepare(struct report *report);
-int experiment_llama_segment(const struct image core[4], unsigned events);
+unsigned experiment_private_limit(void);
+int experiment_llama_segment(const struct image core[4], unsigned events, unsigned shared_bytes);
 #endif
 
 #endif

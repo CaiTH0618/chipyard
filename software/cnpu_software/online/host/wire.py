@@ -48,7 +48,7 @@ def write_header(path):
         lines.extend(("};", f'_Static_assert(sizeof(struct {name}) == {WIRE[name].size}, "{name} wire layout");'))
     path.write_text("\n".join((*lines, "#endif", "")))
 
-SERVE_MAGIC = 0x38565253
+SERVE_MAGIC = 0x39565253
 MAX_TEST_CASES = 144
 TEST_PLAN = struct.Struct("<5I")
 SERVE_READY, SERVE_INFER, SERVE_TEST, SERVE_STOP, SERVE_SET, SERVE_CHAT, SERVE_RESET, SERVE_REBALANCE = range(8)
@@ -62,14 +62,13 @@ ONLINE_RESULT = struct.Struct("<6I2Q")
 REQUEST_SLOTS = 8
 
 
-def write_serve_header(path, input_sizes):
+def write_serve_header(path):
     fields = {
         "MAX_TEST_CASES": MAX_TEST_CASES, "SERVE_MAGIC": SERVE_MAGIC, "SERVE_INFER": SERVE_INFER,
         "SERVE_TEST": SERVE_TEST, "SERVE_STOP": SERVE_STOP,
         "SERVE_CHAT": SERVE_CHAT, "SERVE_RESET": SERVE_RESET, "SERVE_SET": SERVE_SET,
         "SERVE_REBALANCE": SERVE_REBALANCE,
         "SERVE_INHERIT": f"{SERVE_INHERIT}u", "REQUEST_SLOTS": REQUEST_SLOTS,
-        "SERVE_INPUT_SIZES": "{" + ", ".join(map(str, input_sizes)) + "}",
     }
     path.write_text("".join(f"#define {key} {value}\n" for key, value in fields.items())
                     + """struct test_plan { uint32_t count, model[2], input[2]; };

@@ -219,14 +219,15 @@ make -C tests/vcu128_cnpu_mxu_run llama-cache \
 ## CNPU 常驻服务
 
 在 Chipyard 环境中构建 `make -C software/cnpu_software serve-app`。该入口从导出数据生成
-四个视觉模型的服务模型包，产物位于 `build/cnpu_software/serve/online/`。
+模型资产目录和通用服务 ELF，启动文件位于 `build/cnpu_software/serve/online/`。
+`make serve-pack` 单独构建资产，`make serve-elf` 单独构建程序。
 Host Python 需要 NumPy 和 CFOS 的 `pyelftools`，板端需要支持 console 的 CFOS。
 从 `software/cnpu_software` 启动服务，其他终端使用同一目录或传入同一个绝对
 `--socket` 路径。
 
 ```sh
 python3 -B -m online.host.serve start --build ../../build/cnpu_software/serve \
-  --data "$HOME/proj/SimpleNNs/for_npu"
+  --data "$HOME/proj/SimpleNNs/for_npu" --config configs/serve-mixed.json
 python3 -B -m online.host.serve infer pointnet 0
 python3 -B -m online.host.serve infer mobilenet_v2 0
 python3 -B -m online.host.serve infer resnet50 0
@@ -291,7 +292,7 @@ CFOS 退出日志里的 `cap` 字段显示启动 ELF 时传给 CFOS 的配置。
 
 ### 在线 SRAM 档位
 
-`serve-app` 在同一个 ELF 中预装 `default`（每核 128 KiB，SharedSPM 池 1 MiB）、
+资产目录提供 `default`（每核 128 KiB，SharedSPM 池 1 MiB）、
 `shared-512k`（每核 128 KiB，池 512 KiB）和 `private-256k`（每核 256 KiB，
 池 1 MiB）。`status` 列出已装载的档位。构建时从模型导出数据编译 256 KiB 变体，
 并复用默认模型包中的 SharedSPM 变体。
@@ -307,7 +308,7 @@ python3 -B -m online.host.serve test --sram-profile private-256k --hbm-rate off
 
 ### 混合对话服务与调度
 
-`serve-app` 同时装载四个视觉模型和 Llama 3.2 1B。Host 的 Python 环境需提供
+默认启动清单 `configs/serve-mixed.json` 注册四个视觉模型和 Llama 3.2 1B。Host 的 Python 环境需提供
 `transformers`，启动时用 `--checkpoint` 指定与导出一致的 tokenizer。
 服务预装 1–32 token 的程序模板，支持每会话 1024 token 的上下文。Rocket 按实际输入长度
 选择模板，超过 32 token 才分批预填充，只有最后一批计算词表分数。生成阶段仍逐 token
@@ -330,8 +331,13 @@ python3 -B -m online.host.serve config set --policy sjf
 仍是派发约束。结果包含 Rocket 派发序号，以及从 Host 受理到收到结果的耗时。
 视觉结果同时记录板端的启动和结束周期。
 
-仅部署视觉模型时，可以用 `make serve-app SERVE_LLAMA=0` 构建。该构建保留三个
-在线 SRAM 档位，也可以切换 FIFO/SJF。
+只注册视觉模型时，用同一 ELF 加载 `--config configs/serve-vision.json`。清单中的
+`models` 数组决定注册集合。每项的 `id` 对应资产目录的模型，`profiles` 列出实际提供
+程序的全局 SRAM 档位，`cost` 用于调度估价。Host 在启动时校验并装载资产到 HBM，
+Rocket 按清单注册、确认就绪后才开放 CLI。Llama 的权重和窗口资产只在清单注册它时装载。
+更改清单后重启服务进程即可，沿用当前 CFOS 会话。
+在线切档要求全部注册模型都有对应程序，管理回包会列出缺少程序的模型。
+独占测试只校验本次参加的模型。
 
 
 ### 在线视觉上下文

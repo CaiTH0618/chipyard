@@ -6,6 +6,7 @@
 #include "serve_wire.h"
 #include "serve_llama.h"
 #include "serve_scheduler.h"
+#include "serve_registry.h"
 #include <stddef.h>
 #include <string.h>
 
@@ -32,15 +33,13 @@ static int exclusive_vision;
 static struct vision_progress progress[REQUEST_SLOTS];
 static uint32_t vision_order[REQUEST_SLOTS];
 static int chat_slot = -1;
-#if SERVE_HAS_LLAMA
 static uint32_t chat_order;
-#endif
 static unsigned chat_bypasses;
 static unsigned chat_yields;
 static unsigned priority_yields[REQUEST_SLOTS];
 static unsigned transitions[REQUEST_SLOTS];
 
-static const unsigned sizes[] = SERVE_INPUT_SIZES;
+
 
 _Static_assert(offsetof(struct request_slot, result) == 64, "result offset");
 _Static_assert(offsetof(struct request_slot, input) == 128, "input offset");
@@ -92,10 +91,9 @@ static unsigned request_cost(unsigned i)
             fence();
             memcpy(&budget, slots[i].input, sizeof(budget));
         }
-        return 250 * (cmd->bytes / 4 + (budget < 1024 ? budget : 1024));
+        return registry.llama.cost * (cmd->bytes / 4 + (budget < 1024 ? budget : 1024));
     }
-    static const unsigned costs[] = {12, 28, 45, 150};
-    return cmd->model < MODEL_COUNT ? costs[cmd->model] : 0;
+    return cmd->model < registry.vision_count ? registry.entries[cmd->model].cost : 0;
 }
 
 static int choose(void)
@@ -121,7 +119,7 @@ static int choose(void)
 
 static int dispatch_vision(unsigned slot, struct online_command cmd, struct online_result *result)
 {
-    if (cmd.model >= MODEL_COUNT || cmd.bytes != sizes[cmd.model]) {
+    if (!registry_vision(cmd.model, state.profile) || cmd.bytes != registry.entries[cmd.model].input_bytes) {
         result->status = 1;
         return 1;
     }
@@ -209,10 +207,12 @@ static int configure(struct membw device, struct online_command cmd)
     uint32_t masks = inherit(state.masks, cmd.masks), split = inherit(state.split, cmd.split);
     if (cmd.split == SERVE_INHERIT - 1)
         split = SERVE_INHERIT;
-    if (profile >= PROFILE_COUNT || (SERVE_HAS_LLAMA && profile) || policy > 2 || dual > 1
+    if (profile >= registry.profile_count || policy > 2 || dual > 1
             || masks > 255 || !(masks & 15) || !(masks >> 4) || (masks & (masks >> 4) & 15)
             || !valid_split(profile, split) || (cmd.rate != SERVE_INHERIT && (!device.base || rate > device.max)))
         return 9;
+    if (registry_missing(profile))
+        return 0x20000 | registry_missing(profile);
     if (cmd.rate != SERVE_INHERIT && !membw_set(device, rate))
         return membw_set(device, state.rate) ? 9 : CFOS_EXIT_DIRTY;
     int error = experiment_select(profile);
@@ -282,7 +282,7 @@ static int run_test(const struct cfos_args *args, struct membw device, const str
                     unsigned slot, struct online_command cmd, struct online_result *result)
 {
     unsigned profile = inherit(state.profile, cmd.profile), rate = inherit(state.rate, cmd.rate);
-    if (profile >= PROFILE_COUNT || (cmd.rate != SERVE_INHERIT && (!device.base || rate > device.max)))
+    if (profile >= registry.profile_count || (cmd.rate != SERVE_INHERIT && (!device.base || rate > device.max)))
         return 9;
     if (cmd.bytes > TEST_INPUT_BYTES)
         return 9;
@@ -311,11 +311,9 @@ static int run_test(const struct cfos_args *args, struct membw device, const str
         measurement.rate = membw_rate(device);
         if (cmd.model == 1)
             error = run_bandwidth(args, device, io.input, cmd.bytes, io.output, &written);
-#if SERVE_HAS_LLAMA
-        else if (cmd.model == 2 && !profile && !(cmd.bytes % 4))
+        else if (cmd.model == 2 && (registry.llama.profiles & (1u << profile)) && !(cmd.bytes % 4))
             error = serve_llama_test(io.input, cmd.bytes / 4, io.output,
                                      sizeof(slots[slot].output) - sizeof(measurement), &written);
-#endif
         else if (!cmd.model)
             error = experiment_test(&io, sizeof(slots[slot].output) - sizeof(measurement), &written);
         if (error == CFOS_EXIT_DIRTY)
@@ -345,11 +343,8 @@ int cfos_entry(const struct cfos_args *args)
     int error = experiment_init(args, &startup);
     if (error)
         return error;
-    for (unsigned i = 1; i < PROFILE_COUNT; ++i)
-        if ((error = experiment_select(i)) || (error = experiment_prepare(&startup)))
-            return error;
-    if ((error = experiment_select(0)))
-        return error;
+    if (registry_boot(args) || experiment_select(0))
+        return 1;
     struct membw device = membw_discover(args->dtb);
     state.rate = membw_rate(device);
     struct {
@@ -419,7 +414,6 @@ int cfos_entry(const struct cfos_args *args)
             continue;
         }
         int slot = choose();
-#if SERVE_HAS_LLAMA
         if (chat_slot >= 0 && active[0] < 0 && active[1] < 0
                 && (state.policy != 2 || chat_bypasses >= 2 || slot < 0 || slots[slot].command.op != SERVE_INFER
                     || request_cost(slot) >= request_cost(chat_slot))) {
@@ -440,7 +434,6 @@ int cfos_entry(const struct cfos_args *args)
         if (chat_slot >= 0 && (state.policy != 2 || chat_bypasses >= 2 || slot < 0
                 || slots[slot].command.op != SERVE_INFER || request_cost(slot) >= request_cost(chat_slot)))
             continue;
-#endif
         if (slot < 0 || slots[slot].command.ready != slots[slot].command.id)
             continue;
         fence();
@@ -464,11 +457,10 @@ int cfos_entry(const struct cfos_args *args)
             case SERVE_TEST:
                 result.status = run_test(args, device, &startup, slot, cmd, &result);
                 break;
-#if SERVE_HAS_LLAMA
             case SERVE_CHAT:
                 if (chat_slot >= 0)
                     continue;
-                result.status = cmd.bytes % 4 || cmd.bytes > INPUT_BYTES ? 10 :
+                result.status = !(registry.llama.profiles & (1u << state.profile)) || cmd.bytes % 4 || cmd.bytes > INPUT_BYTES ? 10 :
                     serve_llama_start(cmd.model, (const void *)slots[slot].input, cmd.bytes / 4);
                 if (!result.status) {
                     chat_slot = slot;
@@ -479,9 +471,8 @@ int cfos_entry(const struct cfos_args *args)
                 }
                 break;
             case SERVE_RESET:
-                result.status = serve_llama_rewind(cmd.model, 0);
+                result.status = registry.llama.profiles ? serve_llama_rewind(cmd.model, 0) : 10;
                 break;
-#endif
             case SERVE_STOP:
                 complete_request(slot, result);
                 return 0;

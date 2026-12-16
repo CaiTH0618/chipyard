@@ -11,6 +11,7 @@ SECTIONS {
     PROVIDE(__global_pointer$ = ADDR(.data) + 0x800);
     .bss (NOLOAD) : ALIGN(16) { *(.bss .bss.* .sbss*) *(COMMON) } :data
     .cnpu.weights : ALIGN(64) { *(.cnpu.weights) } :weights
+    PROVIDE(__cfos_image_end = .);
     ASSERT(. <= CFOS_APP_END, "experiment image exceeds its memory window")
     /DISCARD/ : { *(.comment) *(.eh_frame*) *(.note.GNU-stack) }
 }
