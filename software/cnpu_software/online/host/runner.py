@@ -65,6 +65,8 @@ def default_cases(limits=Limits(), core_ratio=None, repeat=0, *, pair=DEFAULT_PA
     pool = limits.shared_spm_pool_bytes
     quotas = ((0, 0), (0, pool), (pool // 4, 3 * pool // 4), (pool // 2, pool // 2),
               (3 * pool // 4, pool // 4), (pool, 0))
+    if not pool:
+        quotas = ((0, 0),)
     available = tuple(quota for quota in quotas if all(
         size in limits.shared_spm_lease_sizes_bytes for size in quota))
     if supported_only:

@@ -48,19 +48,20 @@ def write_header(path):
         lines.extend(("};", f'_Static_assert(sizeof(struct {name}) == {WIRE[name].size}, "{name} wire layout");'))
     path.write_text("\n".join((*lines, "#endif", "")))
 
-SERVE_MAGIC = 0x3A565253
+SERVE_MAGIC = 0x3C565253
 MAX_TEST_CASES = 144
 TEST_PLAN = struct.Struct("<5I")
 SERVE_READY, SERVE_INFER, SERVE_TEST, SERVE_STOP, SERVE_SET, SERVE_CHAT, SERVE_RESET, SERVE_REBALANCE = range(8)
 SERVE_INHERIT = (1 << 32) - 1
 SERVE_BW_REPORT = struct.Struct("<4I5Q")
+SERVE_CASE_BW = struct.Struct("<5Q")
 SERVE_MESSAGE = struct.Struct("<5I")
 SERVE_MAIL = struct.Struct("<3Q4I")
-SERVE_STATE = struct.Struct("<14I")
-ONLINE_COMMAND = struct.Struct("<12I")
+SERVE_STATE = struct.Struct("<15I")
+ONLINE_COMMAND = struct.Struct("<13I")
 TEST_CANCEL_OFFSET = 0x1300
 SERVE_CANCELLED, SERVE_INPUT_TIMEOUT, SERVE_INPUT_FAILED = range(0x100, 0x103)
-ONLINE_RESULT = struct.Struct("<6I2Q")
+ONLINE_RESULT = struct.Struct("<6I5Q")
 REQUEST_SLOTS = 8
 
 
@@ -78,15 +79,15 @@ def write_serve_header(path):
                     + """struct test_plan { uint32_t count, model[2], input[2]; };
 struct serve_message { uint32_t magic, op, id, value, bytes; };
 struct online_command {
-    uint32_t id, ready, op, model, bytes, profile, rate, policy, dual, masks, split, terminal;
+    uint32_t id, ready, op, model, bytes, profile, rate, policy, dual, masks, split, granularity, terminal;
 };
 struct online_result {
     uint32_t id, status, bytes, context, order, transitions;
-    uint64_t started, done;
+    uint64_t started, done, ready, dispatched, paused;
 };
 struct serve_state {
     uint32_t pause, rate, profile, version, policy, dual, masks, split;
-    uint32_t active[2], queued, test, test_profile, test_rate;
+    uint32_t active[2], queued, test, test_profile, test_rate, granularity;
 };
 int serve_test_cancelled(void);
 """)

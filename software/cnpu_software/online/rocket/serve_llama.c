@@ -138,7 +138,7 @@ int serve_llama_start(unsigned session, const uint32_t *packet, unsigned count)
     return session < SERVE_LLAMA_SESSIONS ? start_turn(session, packet, count) : 10;
 }
 
-int serve_llama_step(uint32_t *output, uint32_t *bytes)
+int serve_llama_step(uint32_t *output, uint32_t *bytes, unsigned *boundary)
 {
     int error;
     if (!turn.window.rows) {
@@ -173,8 +173,10 @@ int serve_llama_step(uint32_t *output, uint32_t *bytes)
     uint64_t elapsed = cycle() - started;
     if (elapsed > turn.timing.longest)
         turn.timing.longest = elapsed;
-    if (++turn.next < 2 * SERVE_LLAMA_LAYERS + turn.window.score)
+    *boundary = ++turn.next;
+    if (turn.next < 2 * SERVE_LLAMA_LAYERS + turn.window.score)
         return 0;
+    *boundary = 0; /* Complete prefill batch or decode step. */
     unsigned token = turn.window.score ? llama_greedy(logits) : NONE;
     if (turn.window.score && token == NONE) {
         error = 10;
@@ -247,7 +249,8 @@ int serve_llama_test(const uint32_t *packet, unsigned words, uint8_t *output,
                 committed[session] = 0;
                 return SERVE_CANCELLED;
             }
-            error = serve_llama_step((void *)(out + 32), &reply_bytes);
+            unsigned boundary;
+            error = serve_llama_step((void *)(out + 32), &reply_bytes, &boundary);
             if (error)
                 return error;
         }

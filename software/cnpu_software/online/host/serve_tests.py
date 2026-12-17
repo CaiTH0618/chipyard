@@ -7,8 +7,8 @@ import struct
 from offline.backend.target import align
 from offline.models import MODELS, export
 
-from .runner import DEFAULT_PAIR, RATIOS, default_cases, resolve_pair
-from .wire import MAX_TEST_CASES, TEST_PLAN, WIRE
+from .runner import DEFAULT_PAIR, RATIOS, default_cases, read_report, resolve_pair
+from .wire import MAX_TEST_CASES, SERVE_CASE_BW, TEST_PLAN, WIRE
 
 NONE = (1 << 32) - 1
 
@@ -49,6 +49,10 @@ def vision_plan(request, profile, packed_inputs, references):
         scenes = [(f"solo_{name}", {name: lease}) for name, lease in resources.items()]
         scenes.append(("pair", resources))
 
+    if request.get("case") is not None:
+        scenes = [(name, resources) for name, resources in scenes if name == request["case"]]
+        if not scenes:
+            raise ValueError(f"unknown vision test case: {request['case']}")
     if request.get("matrix") and minimum < 2:
         raise ValueError("matrix throughput requires at least two measured iterations")
     if len(scenes) > MAX_TEST_CASES:
@@ -90,7 +94,22 @@ def vision_plan(request, profile, packed_inputs, references):
         scenarios.append({"name": label, "min_iters": minimum, "phases": [flows], "outputs": outputs})
     experiment = {"name": "single_model"} if len(names) == 1 else {"pair": names}
     return bytes(packet), {"experiment": experiment, "scenarios": scenarios, "output_bytes": cursor,
-                           "models": [models[n][1] | {"reference_hex": references[n].hex()} for n in names]}
+                            "case_hbm_bytes": len(scenarios) * SERVE_CASE_BW.size,
+                            "models": [models[n][1] | {"reference_hex": references[n].hex()} for n in names]}
+
+
+def vision_results(plan, data, rate, supported):
+    boundary = plan["output_bytes"]
+    if len(data) != boundary + plan["case_hbm_bytes"]:
+        raise ValueError("incorrect vision test report size")
+    report, cases = read_report(plan, data[:boundary])
+    for case, stats in zip(cases, SERVE_CASE_BW.iter_unpack(data[boundary:]), strict=True):
+        cycles, read, write, rlimited, wlimited = stats
+        case["hbm"] = {"supported": supported, "scope": "full_scenario", "rate": rate,
+                       "bus_cycles": cycles, "read_bytes": read, "write_bytes": write,
+                       "read_limited_cycles": rlimited, "write_limited_cycles": wlimited,
+                       "observed_bytes_per_kcycle": (read + write) * 1000 / cycles if cycles else None}
+    return report, cases
 
 
 def prepare_vision(request, profile, source):

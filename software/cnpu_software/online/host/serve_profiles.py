@@ -8,7 +8,8 @@ from .runner import DEFAULT_PAIR, SERVE_MODELS, pack_assets
 from benchmarks.mem_bw.assets import pack_cases
 from .wire import write_header, write_serve_header
 
-PROFILES = ("default", "shared-512k", "private-256k")
+PROFILES = ("default", "shared-512k", "private-256k", "private-384k")
+PRIVATE_ONLY = Limits(384 * KIB, 0, (0,))
 
 
 SERVICE_CAPACITY = {"WORK_BYTES": 96 << 20, "REQUEST_WORK_BYTES": 48 << 20,
@@ -38,12 +39,14 @@ def pack_profiles(build, data, target, limits=None):
     reduced = Limits(128 * KIB, half, (0, half // 2, half))
     expanded = Limits(256 * KIB, base.shared_spm_pool_bytes, base.shared_spm_lease_sizes_bytes)
     default_models, private_models = build / "serve-models", build / "private-models"
-    for root, profile in ((default_models, base), (private_models, expanded)):
+    private_only_models = build / "private-only-models"
+    for root, profile in ((default_models, base), (private_models, expanded), (private_only_models, PRIVATE_ONLY)):
         for name in SERVE_MODELS:
             compile_bundle(name, data / name, target, root / name, limits=profile, serve=True,
                            configurations={n: profile.shared_spm_lease_sizes_bytes for n in range(1, 5)})
     plans, assets = [], []
-    for name, root, profile in zip(PROFILES, (default_models, default_models, private_models), (base, reduced, expanded), strict=True):
+    roots = (default_models, default_models, private_models, private_only_models)
+    for name, root, profile in zip(PROFILES, roots, (base, reduced, expanded, PRIVATE_ONLY), strict=True):
         stage = build / name
         stage.mkdir(parents=True, exist_ok=True)
         limits_file = stage / "resources.json"

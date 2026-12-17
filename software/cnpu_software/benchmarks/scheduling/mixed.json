@@ -1,0 +1,4 @@
+[
+  {"at_ms": 0, "op": "chat", "session": 0, "tokens": [2001, 2002, 2003, 2004], "max_tokens": 1},
+  {"at_ms": 1000, "op": "infer", "model": "pointnet", "sample": 0}
+]

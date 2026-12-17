@@ -17,10 +17,10 @@ from time import monotonic
 from benchmarks.mem_bw.assets import REPORT as MEMBW_REPORT, report_row
 from offline.backend.target import Target
 from offline.models import MODELS, export
-from .runner import CFOS, RATIOS, read_report
+from .runner import CFOS, RATIOS
 from .serve_assets import OFFER, prepare_registry
 from .serve_profiles import pack_profiles, write_runtime
-from .serve_tests import llama_results, prepare_llama, prepare_vision
+from .serve_tests import llama_results, prepare_llama, prepare_vision, vision_results
 from .wire import (ONLINE_COMMAND, ONLINE_RESULT, REQUEST_SLOTS, SERVE_BW_REPORT, SERVE_CHAT,
                    SERVE_INFER, SERVE_INHERIT, SERVE_MAGIC, SERVE_MAIL, SERVE_MESSAGE, SERVE_RESET,
                    SERVE_REBALANCE, SERVE_SET, SERVE_STATE, SERVE_STOP, SERVE_TEST,
@@ -30,9 +30,12 @@ BUFFER_BYTES = 1 << 20
 LOCAL_LIMIT = 8 << 20
 WORD = struct.Struct("<I")
 POLICIES = ("fifo", "sjf", "preempt")
+GRANULARITIES = {"request": 0, "coarse": 4, "subgraph": 1}
+GRANULARITY_NAMES = {value: name for name, value in GRANULARITIES.items()}
 LLAMA_TIMING = struct.Struct("<4Q")
 LLAMA_SUBGRAPH_TIMING = struct.Struct("<5Q")
 VISION_TIMING = struct.Struct("<3Q")
+VISION_SCHEDULING = struct.Struct("<4Q")
 OPS = {"infer": SERVE_INFER, "chat": SERVE_CHAT, "test": SERVE_TEST, "set": SERVE_SET,
        "reset": SERVE_RESET, "stop": SERVE_STOP, "rebalance": SERVE_REBALANCE}
 
@@ -41,7 +44,11 @@ USER_OPS = {"infer", "chat"}
 ADMIN_OPS = (OPS.keys() - USER_OPS) | {"status", "wait", "cancel"}
 TERMINAL = {SERVE_CANCELLED: ("cancelled", "request cancelled"),
             SERVE_INPUT_TIMEOUT: ("failed", "timed out waiting for input"),
-            SERVE_INPUT_FAILED: ("failed", "input preparation failed")}
+             SERVE_INPUT_FAILED: ("failed", "input preparation failed")}
+
+
+def vision_lease(encoded):
+    return {"mask": encoded & 15, "offset_bytes": (encoded & 0xffffffff) >> 4, "bytes": encoded >> 32}
 
 
 @dataclass
@@ -84,7 +91,7 @@ class Board:
 
     def refresh(self):
         raw = SERVE_STATE.unpack(self.dma.read(self.state_address, SERVE_STATE.size))
-        pause, rate, profile, version, policy, dual, masks, split, a, b, queued, test, test_profile, test_rate = raw
+        pause, rate, profile, version, policy, dual, masks, split, a, b, queued, test, test_profile, test_rate, granularity = raw
         masks = [masks & 15, masks >> 4]
         self.snapshot = {
             "run_id": self.channel.run, "max_hbm_rate": self.max_rate, "hbm_rate": rate,
@@ -92,6 +99,7 @@ class Board:
             "sram_profile": self.profiles[profile], "config_version": version,
             "model_profiles": {name: row["profiles"] for name, row in self.plan["registered"].items()},
             "policy": POLICIES[policy], "vision_execution": ("serial", "dual")[dual],
+            "granularity": GRANULARITY_NAMES[granularity],
             "core_masks": masks, "core_ratio": ":".join(str(mask.bit_count()) for mask in masks),
             "shared_split_kib": "equal" if split == SERVE_INHERIT else split // 1024,
             "active": [{"id": key, "context": i} for i, key in enumerate((a, b)) if key],
@@ -114,13 +122,14 @@ class Board:
         split = request.get("shared_split_kib")
         split = SERVE_INHERIT if split is None else SERVE_INHERIT - 1 if split == "equal" else 1024 * split
         profile, rate, policy, dual = (request.get(key) for key in
-                                     ("sram_profile", "hbm_rate", "policy", "vision_execution"))
+                                      ("sram_profile", "hbm_rate", "policy", "vision_execution"))
+        granularity = request.get("boundary", "subgraph") if op == "rebalance" else request.get("granularity")
         fields = ONLINE_COMMAND.pack(item.id, 0, OPS[op], model, 0,
                                      SERVE_INHERIT if profile is None else self.profiles.index(profile),
                                      SERVE_INHERIT if rate is None else rate,
                                      SERVE_INHERIT if policy is None else POLICIES.index(policy),
                                      SERVE_INHERIT if dual is None else ("serial", "dual").index(dual),
-                                     packed_masks, split, item.terminal)
+                                     packed_masks, split, GRANULARITIES.get(granularity, SERVE_INHERIT), item.terminal)
         self.dma.write(address + WORD.size, fields[WORD.size:])
         self.dma.write(address, fields[:WORD.size])
 
@@ -149,7 +158,7 @@ class Board:
             address = self.base + index * self.stride
             if WORD.unpack(self.dma.read(address + 64, WORD.size))[0] == item.id:
                 raw = ONLINE_RESULT.unpack(self.dma.read(address + 64, ONLINE_RESULT.size))
-                identifier, status, count, context, order, transitions, started, done = raw
+                identifier, status, count, context, order, transitions, started, done, ready, dispatched, paused = raw
                 if identifier != item.id or count > self.max_output:
                     raise RuntimeError("invalid Rocket result")
                 payload = self.dma.read(address + self.output, count) if count else b""
@@ -161,8 +170,15 @@ class Board:
                     reply = {"id": item.id, "dispatch_order": order, "error": str(error)}
                 if transitions & 0xffff:
                     reply["subgraph_transitions"] = transitions & 0xffff
-                if transitions >> 16:
+                    if item.request["op"] == "chat":
+                        reply["last_yield_after_subgraph"] = transitions >> 16
+                if transitions >> 16 and item.request["op"] == "infer":
                     reply["core_masks_used"] = [mask for mask in range(1, 16) if transitions & (1 << (16 + mask))]
+                if item.request["op"] in ("infer", "chat", "rebalance"):
+                    reply["scheduling"] = {"ready_cycle": ready or None, "dispatched_cycle": dispatched or None,
+                                           "done_cycle": done, "paused_cycles": paused,
+                                           "queue_cycles": dispatched - ready if dispatched and ready else None,
+                                           "dispatched_to_done_cycles": done - dispatched if dispatched else None}
                 completed.append((item, reply))
                 del slots[index]
             elif not pause and monotonic() - item.published > self.channel.timeout:
@@ -221,9 +237,13 @@ class Board:
                 if self.plan.get("vision_timing"):
                     model = self.models[request["model"]]
                     logits_bytes = model["output_cols"] * 2
-                    if len(payload) != logits_bytes + VISION_TIMING.size:
+                    if len(payload) != logits_bytes + VISION_TIMING.size + VISION_SCHEDULING.size:
                         raise RuntimeError("invalid Rocket vision result")
                     bind, device, longest = VISION_TIMING.unpack_from(payload, logits_bytes)
+                    first, last, changes, boundary = VISION_SCHEDULING.unpack_from(payload, logits_bytes + VISION_TIMING.size)
+                    reply["leases"] = {"first": vision_lease(first), "last": vision_lease(last), "changes": changes}
+                    if boundary:
+                        reply["last_yield_after_subgraph"] = boundary
                     payload = payload[:logits_bytes]
                     reply["rocket_cycles"] = {"relocation": bind, "cnpu": device, "longest_subgraph": longest}
                 value = {"model": request["model"], "sample": request.get("sample"), "context": context,
@@ -247,9 +267,10 @@ class Board:
             case "stop":
                 value = {"stopped": True}
             case "set" | "rebalance":
-                _, rate, profile, version, policy, dual, masks, split, *_ = SERVE_STATE.unpack(payload)
+                _, rate, profile, version, policy, dual, masks, split, *_, granularity = SERVE_STATE.unpack(payload)
                 value = {"hbm_rate": rate, "sram_profile": self.profiles[profile], "config_version": version,
                          "policy": POLICIES[policy], "vision_execution": ("serial", "dual")[dual],
+                         "granularity": GRANULARITY_NAMES[granularity],
                          "core_masks": [masks & 15, masks >> 4],
                          "shared_split_kib": "equal" if split == SERVE_INHERIT else split // 1024}
             case "test":
@@ -275,7 +296,7 @@ class Board:
                 elif request.get("kind") == "llama":
                     report, cases = {"kind": "llama"}, llama_results(item.test_plan, data)
                 else:
-                    report, cases = read_report(item.test_plan, data)
+                    report, cases = vision_results(item.test_plan, data, rate, self.max_rate is not None)
                 report["sram"] = {"profile": name, "restored_profile": self.profiles[previous], **plan["resources"]}
                 report["hbm"] = {"supported": self.max_rate is not None, "rate": rate, "restored_rate": restored,
                                  "scope": "full_experiment_plan", "bus_cycles": cycles, "read_bytes": read,
@@ -283,6 +304,8 @@ class Board:
                                  "observed_bytes_per_kcycle": (read + write) * 1000 / cycles if cycles else None}
                 if request.get("kind") == "hbm":
                     report["hbm"] = {"scope": "per_case", "restored_rate": restored}
+                elif request.get("kind") != "llama":
+                    report["hbm"]["scope"] = "sum_of_scenarios"
                 if request.get("kind") == "hbm":
                     last = cases[-1]
                     self.last_hbm = {"test_id": item.id, "scope": "last_sweep_case",
@@ -324,6 +347,7 @@ class Service:
         if request.get("sram_profile") not in (None, *self.board.profiles):
             raise ValueError("unknown SRAM profile")
         for key, choices in (("policy", POLICIES), ("vision_execution", ("serial", "dual")),
+                             ("granularity", GRANULARITIES), ("boundary", ("request", "subgraph")),
                              ("core_ratio", RATIOS)):
             if request.get(key) is not None and request[key] not in choices:
                 raise ValueError(f"unknown {key}")
@@ -438,7 +462,8 @@ class Service:
             request["models"] = chosen
             payload, plan = await asyncio.to_thread(prepare_vision, request, profile,
                                                     Path(self.board.client_info["data"]))
-        if len(payload) > self.board.output - 128 or plan["output_bytes"] + SERVE_BW_REPORT.size > self.board.max_output:
+        reply_bytes = plan["output_bytes"] + plan.get("case_hbm_bytes", 0) + SERVE_BW_REPORT.size
+        if len(payload) > self.board.output - 128 or reply_bytes > self.board.max_output:
             raise ValueError("test exceeds board transport capacity")
         return payload, plan
 
@@ -477,6 +502,8 @@ class Service:
                 raise ValueError("operation is not allowed on this socket")
             if op == "status":
                 reply = self.status(request.get("test"))
+                if request.get("client_info") and request.get("test") is None:
+                    reply = reply | {"client_info": self.board.client_info}
             elif op == "cancel":
                 reply = self.cancel(request["id"])
             elif op == "wait":
@@ -616,21 +643,27 @@ def encode_input(request, info):
     return struct.pack(f"<{len(tokens) + 1}I", request["max_tokens"], *tokens), text.tokenizer
 
 
-async def call(path, request):
+async def call(path, request, *, prepared=None, timestamps=None):
     reader, writer = await asyncio.open_unix_connection(path, limit=LOCAL_LIMIT)
     try:
         sent = dict(request)
         sent.pop("text", None)
         sent.pop("max_tokens", None)
+        sent.pop("tokens", None)
+        if timestamps is not None:
+            timestamps["sent"] = monotonic()
         writer.write(json.dumps(sent).encode() + b"\n")
         await writer.drain()
         reply = json.loads(await reader.readline())
         if "prepare" in reply:
             try:
-                payload, tokenizer = await asyncio.to_thread(encode_input, request, reply["prepare"])
+                payload, tokenizer = (prepared if prepared is not None else
+                                      await asyncio.to_thread(encode_input, request, reply["prepare"]))
             except (ValueError, KeyError, OSError, struct.error) as error:
                 return {"error": str(error)}
             writer.write(base64.b64encode(payload) + b"\n")
+            if timestamps is not None:
+                timestamps["input_sent"] = monotonic()
             await writer.drain()
             reply = json.loads(await reader.readline())
             if tokenizer and "result" in reply:
@@ -677,7 +710,7 @@ def main():
     ops.add_parser("cancel").add_argument("id", type=int)
     test = ops.add_parser("test")
     test.add_argument("--kind", choices=("vision", "hbm", "llama"), default="vision")
-    test.add_argument("--case")
+    test.add_argument("--case", help="HBM workload or exact vision scenario name (e.g. pair)")
     test.add_argument("--scenario", type=str)
     test.add_argument("--rates", nargs="+", type=hbm_rate)
     test.add_argument("--models", nargs="+", metavar="MODEL")
@@ -691,11 +724,13 @@ def main():
     config = ops.add_parser("config").add_subparsers(dest="config_op", required=True)
     settings = config.add_parser("set")
     settings.add_argument("--policy", choices=POLICIES)
+    settings.add_argument("--granularity", choices=GRANULARITIES)
     settings.add_argument("--vision-execution", choices=("serial", "dual"))
     settings.add_argument("--core-ratio", choices=RATIOS)
     settings.add_argument("--core-masks", nargs=2, type=lambda value: int(value, 0))
     settings.add_argument("--shared-split-kib", type=lambda value: value if value == "equal" else int(value))
     rebalance = config.add_parser("rebalance")
+    rebalance.add_argument("--boundary", choices=("request", "subgraph"), default="subgraph")
     rebalance.add_argument("--core-ratio", choices=RATIOS)
     rebalance.add_argument("--core-masks", nargs=2, type=lambda value: int(value, 0))
     rebalance.add_argument("--shared-split-kib", type=lambda value: value if value == "equal" else int(value))
@@ -733,13 +768,15 @@ def main():
         endpoint = args.socket if request["op"] in USER_OPS else admin_socket(args.socket)
         reply = asyncio.run(call(endpoint, request))
         if args.op == "wait" and args.output and "result" in reply:
-            from .static_report import save_service_matrix
+            from .static_report import save_service_hbm, save_service_matrix
 
             args.output.mkdir(parents=True, exist_ok=True)
             (args.output / "report.json").write_text(json.dumps(reply, indent=2) + "\n")
-            _, cases = reply["result"]
-            if cases and all(case.get("name", "").startswith("repeat_") for case in cases):
-                save_service_matrix(cases, args.output)
+            report, cases = reply["result"]
+            if report["hbm"]["scope"] == "sum_of_scenarios":
+                save_service_hbm(report, cases, args.output)
+                if report["request"].get("matrix") and report["request"].get("case") is None:
+                    save_service_matrix(cases, args.output)
         print(json.dumps(reply))
         return int(reply.get("error") is not None)
     return 0

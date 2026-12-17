@@ -43,7 +43,7 @@ static int profile_load(unsigned index)
 {
     const struct profile_record *p = &registry.profiles[index];
     const struct asset_span *s = p->spans;
-    if (!p->private_bytes || p->private_bytes > PRIVATE_CAPACITY || !p->shared_bytes
+    if (!p->private_bytes || p->private_bytes > PRIVATE_CAPACITY
             || p->shared_bytes > SHARED_CAPACITY || p->shared_bytes % 256
             || !span_ok(s[0], 1) || !span_ok(s[1], 1) || !span_ok(s[2], 0)
             || !span_ok(s[3], 0) || !span_ok(s[4], (uint64_t)p->binding_count * sizeof(struct binding))

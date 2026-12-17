@@ -44,4 +44,4 @@ class ServeProfiles(unittest.TestCase):
         board.header(0x10000, item)
         body, identifier = board.dma.write.call_args_list
         values = ONLINE_COMMAND.unpack(identifier.args[1] + body.args[1])
-        self.assertEqual(values, (8, 0, SERVE_REBALANCE, 0, 0, *([SERVE_INHERIT] * 4), 0xe1, 262144, 0))
+        self.assertEqual(values, (8, 0, SERVE_REBALANCE, 0, 0, *([SERVE_INHERIT] * 4), 0xe1, 262144, 1, 0))

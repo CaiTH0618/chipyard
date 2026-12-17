@@ -318,6 +318,23 @@ def summarize(directories, output, *, legacy_columns=False):
     print(f"Static-partition summary written to {output}")
 
 
+def save_service_hbm(report, cases, output):
+    limits = report["sram"]
+    rows = []
+    for case in cases:
+        row = {"scenario": case["name"], "sram_profile": limits["profile"],
+               "private_bytes_per_core": limits["private_spad_bytes_per_core"],
+               "shared_pool_bytes": limits["shared_spm_pool_bytes"], **case["hbm"]}
+        resources = list(case["resources"][0].items())
+        for i in range(2):
+            name, lease = resources[i] if i < len(resources) else (None, {})
+            row[f"model_{i + 1}"] = name
+            for field in ("mask", "lease_bytes", "lease_offset", "event_base"):
+                row[f"{field}_{i + 1}"] = lease.get(field)
+        rows.append(row)
+    write_csv(output / "hbm_scenarios.csv", rows)
+
+
 def save_service_matrix(cases, output):
     """Summarize one complete resident-service matrix report."""
     runs = {}

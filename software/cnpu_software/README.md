@@ -221,7 +221,7 @@ make -C tests/vcu128_cnpu_mxu_run llama-cache \
 在 Chipyard 环境中构建 `make -C software/cnpu_software serve-app`。该入口从导出数据生成
 模型资产目录和通用服务 ELF，启动文件位于 `build/cnpu_software/serve/online/`。
 `make serve-pack` 单独构建资产，`make serve-elf` 单独构建程序。
-Host Python 需要 NumPy 和 CFOS 的 `pyelftools`，板端需要支持 console 的 CFOS。
+Host 运行服务需要 Python 3.11 或更新版本、NumPy 和 CFOS 的 `pyelftools`，板端需要支持 console 的 CFOS。
 从 `software/cnpu_software` 启动服务，其他终端使用同一目录或传入同一个绝对
 `--socket` 路径。CLI 用该路径连接用户入口，并自动派生管理路径，例如
 `cnpu-serve.sock` 对应 `cnpu-serve.admin.sock`。
@@ -256,7 +256,7 @@ Rocket 状态快照，计时结束后通过 CFOS 控制路径恢复传输。
 下列命令可在同一次 `start` 后连续提交。每次 `test` 返回 ID，`status` 显示已提交测试的状态，
 `status --test ID` 查询单项状态和临时配置，`wait ID` 取得报告。服务保留最近 32 项已终结测试的状态和结果。
 `cancel ID` 请求取消等待中的推理或测试。运行中的测试在安全边界排空后恢复在线配置，再返回取消结果。
-`status` 的 `last_hbm` 显示最近一次有效测量及其来源测试 ID。指定 `--output DIR` 会保存 JSON，完整视觉矩阵另外保存双路和独跑 CSV 及聚合 JSON。
+`status` 的 `last_hbm` 显示最近一次有效测量及其来源测试 ID。指定 `--output DIR` 会保存 JSON 和视觉测试的逐场景 `hbm_scenarios.csv`，完整视觉矩阵另外保存双路和独跑 CSV 及聚合 JSON。
 
 ```sh
 python3 -B -m online.host.serve test --models resnet50 --iterations 10
@@ -272,6 +272,8 @@ python3 -B -m online.host.serve wait 3 --output ../../build/cnpu_software/report
 六种配额组合，每个比例执行三种重复顺序，共 144 个场景（含匹配独跑）。用 `--core-ratio`
 可只跑一个核比例。各场景由 Rocket
 独立补单并记录共同稳态窗口，报告以同一次重复内的独跑为 Weighted Speedup 基线。
+普通双路计划默认包含两路匹配独跑和一个双流场景。用 `--case pair` 只跑双流，或用
+`--case solo_MODEL` 只跑指定模型的匹配独跑。单独运行双流时没有匹配独跑数据，报告不计算 Weighted Speedup。
 `--plan FILE` 可用 JSON 保存同名 CLI 字段，字段中的连字符写为下划线，配额和限速用整数。
 
 Llama 测试在独立 KV 工作区执行 JSON 的 `turns`。每轮支持 `user`、`max_new_tokens`、
@@ -291,8 +293,10 @@ FP16 参考文件，检查 Top-1、MAE 和最大误差。测试还校验追加�
 Rocket 写入并读回确认后，命令才返回生效版本。等待期间 `status` 显示原配置及待生效的变更。
 
 `test --hbm-rate off` 可以仅为本次独占测试关闭限速；省略该参数时测试沿用
-开始时的在线上限。测试结束后先恢复在线上限，再放行后续请求。报告中的 `hbm`
-统计覆盖整份实验计划，包含热身和排空；旧场景的稳态统计口径照常使用。
+开始时的在线上限。测试结束后先恢复在线上限，再放行后续请求。视觉测试为每个场景
+单独重设限速和计数，排空后锁存。场景 `hbm` 统计覆盖热身、稳态和排空，是受控内存端口
+的读写合计；顶层 `hbm` 是各场景之和。它和只覆盖稳态的 `window_cycles` 及完成数
+口径不同。Llama 测试继续报告整份计划的 HBM 统计。
 每个测试的实际限速值见报告的 `hbm.rate`，恢复值见 `hbm.restored_rate`。
 CFOS 退出日志里的 `cap` 字段显示启动 ELF 时传给 CFOS 的配置。
 
@@ -300,8 +304,9 @@ CFOS 退出日志里的 `cap` 字段显示启动 ELF 时传给 CFOS 的配置。
 
 资产目录提供 `default`（每核 128 KiB，SharedSPM 池 1 MiB）、
 `shared-512k`（每核 128 KiB，池 512 KiB）和 `private-256k`（每核 256 KiB，
-池 1 MiB）。`status` 列出已装载的档位。构建时从模型导出数据编译 256 KiB 变体，
-并复用默认模型包中的 SharedSPM 变体。
+池 1 MiB）。此外，`configs/serve-vision-storage.json` 注册 `private-384k`（每核 384 KiB，零 SharedSPM），
+作为全私有对照。`status` 列出已装载档位。`shared-512k` 复用默认包中兼容的变体；
+两种扩大私有容量的档位按各自预算编译。
 
 ```sh
 python3 -B -m online.host.serve config set --sram-profile shared-512k --hbm-rate 2560
@@ -311,6 +316,18 @@ python3 -B -m online.host.serve test --sram-profile private-256k --hbm-rate off
 组合设置在前序完整请求结束后一次生效。只指定一个字段时沿用另一个字段。
 测试结果的 `sram` 记录测试档位、软件限额和恢复档位；各场景仍记录实际租约。
 测试结束后恢复在线 SRAM 和带宽配置，再放行后续请求。
+
+用 `start --config configs/serve-vision-storage.json` 启动存储对照服务。四核全部参与时，
+`default` 的每核 128 KiB 加 1 MiB 共享池，与 `private-384k` 的
+每核 384 KiB 都是 **1.5 MiB 软件可用 SRAM**。以下用同样的两个核掩码和 HBM 上限只跑双流；
+分别用 `wait ID --output DIR` 获取报告：
+
+```sh
+python3 -B -m online.host.serve test --models resnet50 vit_b_16 --core-ratio 2:2 \
+  --sram-profile default --quota-kib 512 512 --hbm-rate 2560 --warmup 1 --iterations 2 --case pair
+python3 -B -m online.host.serve test --models resnet50 vit_b_16 --core-ratio 2:2 \
+  --sram-profile private-384k --quota-kib 0 0 --hbm-rate 2560 --warmup 1 --iterations 2 --case pair
+```
 
 ### 混合对话服务与调度
 
@@ -393,3 +410,29 @@ Llama 在四核子图边界让出板卡，恢复时继续使用四核和原批�
 推理回包可查看 `subgraph_transitions` 和 `core_masks_used`。视觉的 `longest_subgraph`
 记录板端提交后到完成轮询的周期；Llama 的同名字段包含整个调度子图内的镜像绑定、
 提交和等待（注意力子图包含三次硬件提交）。这两个耗时口径不能直接横向比较。
+
+### 在线调度对照与请求回放
+
+所有档位使用相同的离线模型资产。`config set --policy sjf --granularity request`
+只重排就绪请求；`coarse` 允许视觉在每四个子图后、Llama 在每个预填充批次或解码步后让出；
+`subgraph` 允许在每个安全子图边界让出。`fifo` 用于整请求对照；原 `--policy preempt`
+仍默认采用 SJF 排序加子图抢占。`config rebalance --boundary request|subgraph`
+独立选择双路视觉分配的生效边界，省略时使用 `subgraph`。
+
+从本目录启动常驻服务，在没有其他客户端提交工作的情况下运行：
+
+```sh
+python3 -B -m online.host.serve_replay --trace benchmarks/scheduling/vision.json \
+  --policy sjf --granularity coarse --rebalance-boundary fixed --output /tmp/vision-coarse.json
+python3 -B -m online.host.serve_replay --trace benchmarks/scheduling/mixed.json \
+  --policy sjf --granularity subgraph --output /tmp/mixed-subgraph.json
+```
+
+`fixed` 跳过轨迹里的资源变更；改用 `request` 或 `subgraph` 可回放同一条重分配命令。
+回放先准备输入并重置轨迹使用的 Llama 会话，然后按 `at_ms` 独立发送请求。
+报告给出发送与输入发送时刻、逐请求延迟、按模型完成数和吞吐，以及 Rocket 观察到的
+就绪、首次派发、终结和暂停周期。就绪周期以 Rocket 轮询到输入为准；同步执行 Llama
+子图期间到达的输入，要等 Rocket 回到服务循环才会被观察到。视觉回包同时记录首末租约及实际变更次数；
+`last_yield_after_subgraph` 是最近一次让出前已完成的子图数，Llama 的 0 表示窗口边界。
+可用 `--baseline REPORT.json` 对齐同一轨迹上的推理事件，报告每条请求的延迟比。
+延迟和吞吐以本次短轨迹的实际完成为准，不适合作为尾延迟统计。

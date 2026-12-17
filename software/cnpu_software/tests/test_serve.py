@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call as call_mock
 
-from online.host.serve import Board, Pending, Service, VISION_TIMING, WORD, admin_socket, call, listen
+from online.host.serve import Board, Pending, Service, VISION_SCHEDULING, VISION_TIMING, WORD, admin_socket, call, listen
 from online.host.wire import (ONLINE_COMMAND, SERVE_CANCELLED, SERVE_INFER, SERVE_INHERIT,
                               SERVE_INPUT_TIMEOUT, SERVE_TEST, TEST_CANCEL_OFFSET)
 
@@ -20,7 +20,10 @@ class OnlineMailboxTest(unittest.IsolatedAsyncioTestCase):
         board.model_ids = {name: i for i, name in enumerate(board.models)}
         item = SimpleNamespace(id=1, request={"op": "infer", "model": "pointnet"}, received=0)
         logits = b"\x00\x00\x00\x3c"
-        reply = board.decode(item, 0, logits + VISION_TIMING.pack(3, 7, 4), 0, 1, 10, 20)
+        lease = 5 | (524288 << 32)
+        reply = board.decode(item, 0, logits + VISION_TIMING.pack(3, 7, 4)
+                             + VISION_SCHEDULING.pack(lease, lease, 0, 0), 0, 1, 10, 20)
+        self.assertEqual(reply["leases"]["first"], {"mask": 5, "offset_bytes": 0, "bytes": 524288})
         self.assertEqual(reply["result"]["logits_fp16_hex"], logits.hex())
         self.assertEqual(reply["rocket_cycles"], {"relocation": 3, "cnpu": 7, "longest_subgraph": 4})
 
@@ -44,7 +47,7 @@ class OnlineMailboxTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(test.sent)
         descriptor = ONLINE_COMMAND.unpack(WORD.pack(1) + board.dma.write.call_args_list[0].args[1])
         self.assertEqual(descriptor[:5], (1, 0, SERVE_INFER, 0, 0))
-        self.assertEqual(descriptor[5:], (SERVE_INHERIT,) * 6 + (0,))
+        self.assertEqual(descriptor[5:], (SERVE_INHERIT,) * 7 + (0,))
         first.payload = b"input"
         board.cycle(deque(), slots)
         self.assertEqual(board.dma.write.call_args_list[-3:], [

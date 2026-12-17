@@ -8,6 +8,7 @@
 enum error { BAD_INPUT = 1, BAD_HARDWARE, BAD_PLAN, PATCH_FAILED, CONTEXT_REJECTED, CONTEXT_FAULT, CONTEXT_TIMEOUT };
 
 #ifdef CNPU_SERVE
+#include "membw.h"
 #include "serve_registry.h"
 #include "serve_wire.h"
 static unsigned selected_profile;
@@ -579,15 +580,18 @@ int experiment_init(const struct cfos_args *args, struct report *report)
 }
 
 #ifdef CNPU_SERVE
-int experiment_test(const struct cfos_args *args, unsigned capacity, unsigned *written)
+int experiment_test(const struct cfos_args *args, unsigned capacity, unsigned *written,
+                    struct membw device, unsigned rate, struct membw_stats *total)
 {
     const struct test_plan *plan = args->input;
 
     if (args->input_size < sizeof(*plan) || !plan->count || plan->count > MAX_TEST_CASES)
         return BAD_PLAN;
     unsigned input_start = sizeof(*plan) + plan->count * sizeof(struct scenario);
-    if (input_start > args->input_size)
+    unsigned stats_bytes = plan->count * sizeof(struct membw_stats);
+    if (input_start > args->input_size || stats_bytes > capacity)
         return BAD_PLAN;
+    capacity -= stats_bytes;
     uintptr_t inputs[2] = {0};
     for (unsigned i = 0; i < 2; ++i) {
         unsigned model = plan->model[i], offset = plan->input[i];
@@ -619,21 +623,35 @@ int experiment_test(const struct cfos_args *args, unsigned capacity, unsigned *w
     }
     struct report *report = args->output;
     struct scenario_report *cases = (void *)(report + 1);
+    /* Keep the normal report and logits layout; append ordered HBM snapshots. */
+    uint8_t *stats = (uint8_t *)args->output + end;
     uint64_t start = cycle();
     for (unsigned i = 0; i < plan->count; ++i) {
         if (serve_test_cancelled())
             return SERVE_CANCELLED;
         cases[i] = (struct scenario_report){0};
+        if (!membw_set(device, rate))
+            return BAD_PLAN;
         int error = run_scenario(report, &cases[i], &scenes[i], args, plan->model, inputs, capacity);
+        if (error == CFOS_EXIT_DIRTY)
+            return error;
+        /* run_scenario drains the contexts before returning. FINISH clears the cap. */
+        struct membw_stats scene = membw_finish(device);
+        total->cycles += scene.cycles;
+        total->read_bytes += scene.read_bytes;
+        total->write_bytes += scene.write_bytes;
+        total->read_limited_cycles += scene.read_limited_cycles;
+        total->write_limited_cycles += scene.write_limited_cycles;
         if (error) {
             report->failed_case = i;
             report->error = error;
             return error;
         }
+        memcpy(stats + i * sizeof(scene), &scene, sizeof(scene));
         ++report->done;
     }
     report->total_cycles = cycle() - start;
-    *written = end;
+    *written = end + stats_bytes;
     return 0;
 }
 
@@ -690,13 +708,20 @@ int experiment_start(unsigned i, struct stream stream, const void *input, unsign
     if (!commit(i, &stream))
         return CONTEXT_REJECTED;
     progress->lease_masks |= 1u << stream.mask;
+    uint64_t lease = stream.mask | ((uint64_t)stream.lease_offset << 4)
+        | ((uint64_t)configurations[stream.config].lease_bytes << 32);
+    if (!progress->first_lease)
+        progress->first_lease = lease;
+    else if (lease != progress->last_lease)
+        ++progress->lease_changes;
+    progress->last_lease = lease;
     *job = (struct online_job){.stream = stream, .input = (uintptr_t)input, .occupied = 1,
                                .arena = (uintptr_t)request_work[slot], .progress = progress};
     job->cursor.seg = progress->next;
     return 0;
 }
 
-int experiment_step(unsigned i, uint8_t *output, struct online_result *result, int yield)
+int experiment_step(unsigned i, uint8_t *output, struct online_result *result, unsigned yield_stride)
 {
     struct online_job *job = &online_jobs[i];
     const struct configuration *config = &configurations[job->stream.config];
@@ -715,10 +740,11 @@ int experiment_step(unsigned i, uint8_t *output, struct online_result *result, i
             if (error || advance(&job->cursor, config->count))
                 goto done;
             job->progress->next = job->cursor.seg;
-            if (yield) {
+            if (yield_stride && job->cursor.seg % yield_stride == 0) {
                 if (!commit(i, NULL))
                     return CFOS_EXIT_DIRTY;
                 job->occupied = 0;
+                job->progress->last_yield = job->cursor.seg;
                 return 2;
             }
         } else {
@@ -760,6 +786,10 @@ done:
         const uint64_t timing[] = {job->progress->bind, job->progress->device, job->progress->longest};
         memcpy(output + result->bytes, timing, sizeof(timing));
         result->bytes += sizeof(timing);
+        const uint64_t scheduling[] = {job->progress->first_lease, job->progress->last_lease,
+                                       job->progress->lease_changes, job->progress->last_yield};
+        memcpy(output + result->bytes, scheduling, sizeof(scheduling));
+        result->bytes += sizeof(scheduling);
     }
     return 1;
 }
