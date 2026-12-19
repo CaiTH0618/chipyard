@@ -107,14 +107,14 @@ def append_kernel(destination, source, posts):
     posts.update(emitted)
 
 
-def compose(stages, target, weight, tensors, cores):
-    programs = [Program(target) for _ in range(cores)]
+def compose(stages, target, weight, tensors, cores, **program_options):
+    programs = [Program(target, **program_options) for _ in range(cores)]
     counters = [Counter() for _ in programs]
     for index, stage in enumerate(stages):
         tiles = stage.tiles(target, cores)
         for role, (program, posts) in enumerate(zip(programs, counters, strict=True)):
             if role < len(tiles):
-                kernel = Program(target)
+                kernel = Program(target, **program_options)
                 try:
                     stage.emit(kernel, weight, tensors, tensors[stage.name], tiles[role])
                 except ValueError as error:

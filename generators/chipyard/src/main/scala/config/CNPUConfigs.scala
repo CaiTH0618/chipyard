@@ -86,3 +86,9 @@ class VCU128QuadCNPUSharedSPMConfig extends Config(
     sharedSPM = CNPUConfigParams.vcu128SharedSPM.sharedSPM.map(_.copy(
       capacityBytes = 4 * 1024 * 1024, nSlices = 8, beatBytes = 32)))) ++
   new VCU128DualRocketCNPUSharedSPMConfig)
+
+/** Four-core Verilator target for the reshape instruction profile. */
+class QuadShapedCNPUConfig extends Config(
+  new Config((site, here, up) => {
+    case cnpu.CNPUKey => up(cnpu.CNPUKey, site).map(_.copy(mxu = cnpu.MXUConfig.reshape))
+  }) ++ new VCU128QuadCNPUSharedSPMConfig)

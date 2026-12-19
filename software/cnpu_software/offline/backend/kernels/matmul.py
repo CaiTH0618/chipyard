@@ -60,6 +60,12 @@ def pack_panel(weight, bias, k, k_padded, col, cols, valid, lanes):
 def emit(program, weights, src, dst, *, postprocess=None, weight=None, bias=None,
          transform=None, residual=None, tile=None):
     target = program.target
+    if target.shaped:
+        from . import shaped_matmul
+        tile = tile or Tile(0, dst.rows, 0, dst.pitch(target) // 2)
+        shaped_matmul.emit(program, weights, src, dst, tile, weight=weight, bias=bias,
+                           transform=transform, postprocess=postprocess, residual=residual)
+        return
     m, n, k_block = target.mxu_shape
     beat = target.dma_beat
     local_alignment = max(*target.mxu_beats, beat)

@@ -55,7 +55,7 @@ class Interpreter:
             raise ValueError("simulated regions exceed the HBM window")
 
     def decode(self, image, address_sites, *, lease=None, shared=False, local_sites=(), event_sites=(), event_range=None):
-        count, directory = read_header(image)
+        count, directory = read_header(image, self.target.program_tag)
         if count not in ((1, 2) if shared else (4,)):
             raise ValueError("invalid CNPU program header")
         if event_range is None:
@@ -86,7 +86,7 @@ class Interpreter:
         dma = {DMA_COPY_1D, DMA_COPY_2D}
         vector = {VALUES[name] for name in ("VLD", "VST", "VFILL", "VCVT", "VADD", "VSUB", "VMUL", "VMIN", "VMAX",
                                              "VFLUT", "VFLUT_LOAD", "VRSQRT", "VNORM")}
-        legal = (dma, {VALUES["MXU_CFG"], VALUES["MXU_RUN"]}, vector, dma)
+        legal = (dma, {VALUES["MXU_CFG"], VALUES["MXU_RUN_SHAPED" if self.target.shaped else "MXU_RUN"]}, vector, dma)
         for stream, instructions in enumerate(streams):
             for index, (opcode, payload) in enumerate(instructions):
                 if opcode == VALUES["WAIT"]:
@@ -357,7 +357,7 @@ class Interpreter:
                             memory[source:source + size] = raw[dest:dest + size]
                 elif opcode == VALUES["MXU_CFG"]:
                     write_config(config, payload & 255, payload >> 8)
-                elif opcode == VALUES["MXU_RUN"]:
+                elif opcode == VALUES["MXU_RUN_SHAPED" if self.target.shaped else "MXU_RUN"]:
                     run = decode_run(self.target, config, payload)
                     dtype = "<f4" if run.output_bytes == 4 else "<f2"
                     # Form views per microblock even when zero strides make a large shape legal.
@@ -387,7 +387,11 @@ class Interpreter:
                             if not run.geometry:
                                 bv = np.ndarray((cols, run.k), dtype="<f2", buffer=raw,
                                                 offset=b_offset, strides=b_strides)
-                                value = accumulate_products(av, bv, value)
+                                if self.target.shaped:
+                                    for step in range(run.k):
+                                        value = value + av[:, step, None].astype(np.float32) * bv[None, :, step].astype(np.float32)
+                                else:
+                                    value = accumulate_products(av, bv, value)
                             else:
                                 for ky, base in enumerate(run.halo):
                                     for kx in range(3):

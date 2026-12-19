@@ -4,14 +4,26 @@ import java.nio.{ByteBuffer, ByteOrder}
 
 import chisel3._
 import chisel3.util.{HasBlackBoxInline, log2Ceil, log2Up}
-import chipyard.iobinders.AXI4InPort
+import chipyard.iobinders.{AXI4InPort, AXI4MemPort}
 import cnpu.{CNPUContract, CNPUKey, CNPUParams}
 import freechips.rocketchip.amba.axi4.{AXI4Bundle, AXI4BundleParameters}
+import freechips.rocketchip.system.SimAXIMem
+import org.chipsalliance.diplomacy.lazymodule.LazyModule
 import org.chipsalliance.cde.config.Parameters
 
 /** Drives the deployed Quad configuration through its host AXI port. */
 class QuadMXURunHarness(implicit parameters: Parameters)
-    extends TestHarness()(new WithQuadMXURunDriver ++ parameters)
+    extends TestHarness()(new WithQuadMXURunDriver ++ new WithQuadReplayMemory ++ parameters)
+
+private class WithQuadReplayMemory extends HarnessBinder({
+  case (th: TestHarness, port: AXI4MemPort, chipId: Int) if chipId == 0 =>
+    // Timed fixtures address the first 2 GiB. Keep the same AXI memory
+    // model while allocating only the bank that the trace loader uses.
+    val size = port.params.master.size.min(BigInt(2) << 30)
+    val mem = LazyModule(new SimAXIMem(port.edge, size = size)(Parameters.empty))
+    withClock(port.io.clock) { Module(mem.module) }
+    mem.io_axi4.head <> port.io.bits
+})
 
 private class WithQuadMXURunDriver extends HarnessBinder({
   case (th: TestHarness, port: AXI4InPort, chipId: Int) if chipId == 0 =>
@@ -32,7 +44,11 @@ private class QuadMXURunAccesses(target: CNPUParams) {
   private val c = 128
   private val poison = 0x55aa
   private val dmaBytes = 32
-  private val coreIds = Seq(0, 3)
+  private val shaped = target.mxu.shaped
+  private val coreIds = if (shaped) (0 until 4).toSeq else Seq(0, 3)
+  private def contextIndex(i: Int): Int = i % target.nContexts
+  private val shapedA = hbm + 0x800
+  private val shapedB = hbm + 0x900
 
   case class Access(address: Long, bytes: Int, value: BigInt, write: Boolean, poll: Boolean = false)
 
@@ -61,16 +77,20 @@ private class QuadMXURunAccesses(target: CNPUParams) {
     def cfg(index: Int, value: Int): Long = inst(CNPUContract("MXU_CFG"), value.toLong << 8 | index)
     def waitEvent(id: Int): Long = inst(0x11, 1L << 24 | id)
     def postEvent(id: Int): Long = inst(0x19, id)
-    val (aLocal, bLocal, cLocal) = if (index == 0) (a, b, c) else (0x100, 0x200, 0x300)
-    val operands = if (index == 0) Seq((input(index), aLocal, dmaBytes), (hbm + 0x200, bLocal, 64))
+    val (aLocal, bLocal, cLocal) = if (shaped) (0, 0x100, 0x200) else if (index == 0) (a, b, c) else (0x100, 0x200, 0x300)
+    val operands = if (shaped) Seq((shapedA, aLocal, 192), (shapedB, bLocal, 192))
+      else if (index == 0) Seq((input(index), aLocal, dmaBytes), (hbm + 0x200, bLocal, 64))
       else Seq((hbm + 0x400, aLocal, 96), (hbm + 0x500, bLocal, 192))
     val bind = operands ++ Seq((hbm + 0x280, cLocal, dmaBytes), (output(index), cLocal, dmaBytes))
-    val run = inst(CNPUContract("MXU_RUN"), (aLocal / 2).toLong | (bLocal / 2).toLong << 18 | (cLocal / 2).toLong << 36)
-    val geometry = if (index == 0) Seq(cfg(6, 3), cfg(8, 1), cfg(11, 64))
+    val run = inst(CNPUContract(if (shaped) "MXU_RUN_SHAPED" else "MXU_RUN"),
+      (aLocal / 2).toLong | (bLocal / 2).toLong << 18 | (cLocal / 2).toLong << 36 |
+        (if (shaped) (index % 3).toLong << 54 else 0L))
+    val geometry = if (shaped) Seq(cfg(6, 3)) else if (index == 0) Seq(cfg(6, 3), cfg(8, 1), cfg(11, 64))
       else Seq(cfg(6, 1), cfg(8, 129), cfg(11, 192), cfg(12, 0), cfg(13, 0), cfg(14, 32))
     def streams(copy: Int => Long): Seq[Seq[Long]] = Seq(
       Seq(copy(0), copy(1), copy(2), postEvent(0)),
-      Seq(waitEvent(0), cfg(1, 32), cfg(2, 2), cfg(3, 2), cfg(4, 16), cfg(5, 1 | (5 << 16)),
+      Seq(waitEvent(0), cfg(1, if (shaped) 2 else 32), cfg(2, if (shaped) 64 else 2),
+        cfg(3, 2), cfg(4, if (shaped) 64 else 16), cfg(5, 1 | (5 << 16)),
         cfg(7, 32)) ++ geometry ++ Seq(run, postEvent(1)),
       Seq(inst(0x18, 7)), Seq(waitEvent(1), copy(3)))
     val header = CNPUContract("PROGRAM_HEADER_BYTES")
@@ -80,7 +100,7 @@ private class QuadMXURunAccesses(target: CNPUParams) {
     val code = streams(i => inst(0x20, descriptorStart + 16 * i))
     val data = ByteBuffer.allocate(descriptorStart + 16 * bind.size).order(ByteOrder.LITTLE_ENDIAN)
     data.putInt(CNPUContract("PROGRAM_MAGIC")).putShort(0.toShort).putShort(count.toShort)
-      .putInt(header).putInt(CNPUContract.programTag.toInt)
+      .putInt(header).putInt((if (shaped) CNPUContract.shapedProgramTag else CNPUContract.programTag).toInt)
     var pc = codeStart
     for ((stream, id) <- code.zipWithIndex) {
       val size = 8 * stream.size
@@ -93,12 +113,12 @@ private class QuadMXURunAccesses(target: CNPUParams) {
   }
 
   private def context(i: Int, register: String): Int =
-    windowBase + target.nCores * windowStride + i * CNPUContract("CTX_STRIDE") + CNPUContract(register)
+    windowBase + target.nCores * windowStride + contextIndex(i) * CNPUContract("CTX_STRIDE") + CNPUContract(register)
   private def setup(i: Int): Seq[Access] = {
     val mask = 1 << coreIds(i)
     val core = windowBase + coreIds(i) * windowStride
-    Seq(csr(context(i, "CTX_LEASE_MASK_BASE"), mask), csr(context(i, "CTX_SPM_OFFSET"), i * 0x40000),
-      csr(context(i, "CTX_SPM_BYTES"), 0x40000), csr(context(i, "CTX_EVENT_BASE"), i * 4), csr(context(i, "CTX_EVENT_COUNT"), 4),
+    Seq(csr(context(i, "CTX_LEASE_MASK_BASE"), mask), csr(context(i, "CTX_SPM_OFFSET"), contextIndex(i) * 0x40000),
+      csr(context(i, "CTX_SPM_BYTES"), 0x40000), csr(context(i, "CTX_EVENT_BASE"), contextIndex(i) * 4), csr(context(i, "CTX_EVENT_COUNT"), 4),
       csr(context(i, "CTX_COMMAND"), CNPUContract("CTX_COMMIT_LEASE")), csr(context(i, "CTX_RESULT"), 0, write = false),
       csr(core + CNPUContract("JOB_BASE_LO_OFFSET"), program(i) & 0xffffffffL), csr(core + CNPUContract("JOB_BASE_HI_OFFSET"), program(i) >>> 32),
       csr(core + CNPUContract("JOB_BYTES_OFFSET"), image(i).position()), csr(context(i, "CTX_RUN_MASK_BASE"), mask), csr(context(i, "CTX_TOKEN"), 16 + i))
@@ -109,11 +129,14 @@ private class QuadMXURunAccesses(target: CNPUParams) {
     val a1 = Seq.fill(48)(0x4000)
     val dw = Seq.fill(72)(0x3c00).padTo(96, 0)
     val packed = Seq(0x3c00, 0x4000, 0x4200, 0x7e00).flatMap(x => Seq.fill(8)(x))
-    val data = copyWords(input(0), halves(a0)) ++ copyWords(hbm + 0x400, halves(a1)) ++ copyWords(hbm + 0x500, halves(dw)) ++
+    val shapedData = halves(Seq(0x3c00, 0x4000, 0x4200).flatMap(value => Seq.fill(32)(value)))
+    val shapedPoison = copyWords(hbm + 0x280, halves(Seq.fill(16)(poison)))
+    val data = if (shaped) copyWords(shapedA, shapedData) ++ copyWords(shapedB, shapedData) ++ shapedPoison
+      else copyWords(input(0), halves(a0)) ++ copyWords(hbm + 0x400, halves(a1)) ++ copyWords(hbm + 0x500, halves(dw)) ++
       copyWords(hbm + 0x200, halves(packed)) ++ copyWords(hbm + 0x280, halves(Seq.fill(16)(poison)))
     val programs = coreIds.indices.flatMap(i => copyWords(program(i), image(i)))
     val outputs = coreIds.indices.flatMap { i =>
-      val expected = if (i == 0) 0x4b00 else 0x4c80
+      val expected = if (shaped || i == 0) 0x4b00 else 0x4c80
       copyWords(output(i), halves(Seq.fill(5)(expected).padTo(16, poison))).map(_.copy(write = false))
     }
     val tag = CNPUContract.targetTag(target)
@@ -121,12 +144,16 @@ private class QuadMXURunAccesses(target: CNPUParams) {
       csr(CNPUContract("CONTRACT_HI_OFFSET"), (tag >> 32).toLong, write = false),
       csr(CNPUContract("CORE_COUNT_OFFSET"), target.nCores, write = false),
       csr(CNPUContract("CTX_COUNT_OFFSET"), target.nContexts, write = false)) ++
-      data ++ programs ++ coreIds.indices.flatMap(setup) ++
-      coreIds.indices.map(i => csr(context(i, "CTX_COMMAND"), CNPUContract("JOB_START"))) ++
-      coreIds.indices.map(i => csr(context(i, "CTX_ACTIVE_TOKEN"), 16 + i, write = false)) ++
-      Seq(csr(CNPUContract("CTX_TERMINAL_MASK_OFFSET"), 3, write = false, poll = true)) ++
-      coreIds.indices.map(i => csr(context(i, "CTX_STATUS"), CNPUContract("JOB_DONE"), write = false)) ++ outputs ++
-      coreIds.indices.flatMap(i => Seq(csr(context(i, "CTX_COMMAND"), CNPUContract("JOB_ACK")), csr(context(i, "CTX_STATUS"), CNPUContract("JOB_IDLE"), write = false)))
+      data ++ programs ++ coreIds.indices.grouped(target.nContexts).toSeq.flatMap { wave =>
+        wave.flatMap(setup) ++
+          wave.map(i => csr(context(i, "CTX_COMMAND"), CNPUContract("JOB_START"))) ++
+          wave.map(i => csr(context(i, "CTX_ACTIVE_TOKEN"), 16 + i, write = false)) ++
+          Seq(csr(CNPUContract("CTX_TERMINAL_MASK_OFFSET"), 3, write = false, poll = true)) ++
+          wave.map(i => csr(context(i, "CTX_STATUS"), CNPUContract("JOB_DONE"), write = false)) ++
+          wave.flatMap(i => outputs.slice(i * 4, (i + 1) * 4)) ++
+          wave.flatMap(i => Seq(csr(context(i, "CTX_COMMAND"), CNPUContract("JOB_ACK")),
+            csr(context(i, "CTX_STATUS"), CNPUContract("JOB_IDLE"), write = false)))
+      }
   }
 }
 
@@ -228,7 +255,8 @@ private class QuadMXURunDriver(params: AXI4BundleParameters, target: CNPUParams)
   private val address = Mux(trace.io.enabled, trace.io.address(params.addrBits - 1, 0),
     VecInit(accesses.map(a => a.address.U(params.addrBits.W)))(pc))
   private val value = Mux(trace.io.enabled, trace.io.value, VecInit(accesses.map(_.value.U(64.W)))(pc))
-  private val size = Mux(trace.io.enabled, flags(2, 0), VecInit(accesses.map(a => log2Ceil(a.bytes).U(3.W)))(pc))
+  private val capture = trace.io.enabled && flags === 7.U
+  private val size = Mux(trace.io.enabled, Mux(capture, 3.U, flags(2, 0)), VecInit(accesses.map(a => log2Ceil(a.bytes).U(3.W)))(pc))
   private val write = Mux(trace.io.enabled, flags(3), VecInit(accesses.map(_.write.B))(pc))
   private val poll = Mux(trace.io.enabled, flags(4), VecInit(accesses.map(_.poll.B))(pc))
   private val timedStart = trace.io.enabled && flags(5)
@@ -292,7 +320,8 @@ private class QuadMXURunDriver(params: AXI4BundleParameters, target: CNPUParams)
       assert(actual === 1.U || actual === 2.U, cf"Quad segment did not complete: context status ${actual}%d")
       when (actual === value) { printf(cf"Quad segment cycles (START to DONE poll): ${cycle - started}%d\n") }
     }
-    assert(poll || actual === value,
+    when (capture) { printf(cf"Quad output ${address}%x ${actual}%x\n") }
+    assert(capture || poll || actual === value,
       cf"Quad AXI mismatch at address 0x${address}%x, expected 0x${value}%x, got 0x${actual}%x")
   }
 }

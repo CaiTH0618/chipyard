@@ -1,14 +1,17 @@
 """Check the service-specific profile packing and protocol."""
 import copy
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
 from online.host.serve import Board
 from online.host.runner import DEFAULT_PAIR, SERVE_MODELS, plan_pair
-from online.host.serve_profiles import merge_profiles
+from cnpu_fixtures import quad
+from offline.backend.contract import SHAPED_PROGRAM_TAG, SHAPES
+from online.host.serve_profiles import SERVICE_CAPACITY, merge_profiles, write_runtime
 from online.host.wire import ONLINE_COMMAND, SERVE_INHERIT, SERVE_REBALANCE, SERVE_SET
 
 
@@ -20,6 +23,26 @@ class ServeProfiles(unittest.TestCase):
         incompatible["models"][0]["serve_input"]["rows"] = 2
         with TemporaryDirectory() as directory, self.assertRaisesRegex(ValueError, "interface"):
             merge_profiles(Path(directory), 0, [row, incompatible], [])
+
+    def test_shaped_service_sizes_hbm_buffers_from_assets(self):
+        target = replace(quad(), config="QuadShapedCNPUConfig", mxu_shape=SHAPES[0],
+                         program_tag=SHAPED_PROGRAM_TAG)
+        model = {"name": "pointnet", "serve_input": {"rows": 1}, "output_cols": 40}
+        image_bytes = 7 << 20
+        work, request = 116 << 20, 64 << 20
+        limits = SERVICE_CAPACITY | {"MAX_IMAGE_BYTES": image_bytes, "WORK_BYTES": work,
+                                     "REQUEST_WORK_BYTES": request}
+        row = {"models": [model], "serve_assets": {"defines": limits, "input_sizes": [64]}}
+        with TemporaryDirectory() as folder, patch("online.host.serve_profiles.pack_cases", return_value={}):
+            directory = Path(folder)
+            merge_profiles(directory, target.contract_tag, [row] * 4, [], target=target)
+            write_runtime(directory, target, shape_policy="fixed")
+            with self.assertRaisesRegex(ValueError, "different MXU shape policies"):
+                write_runtime(directory, target, shape_policy="adaptive")
+            definitions = (directory / "assets.h").read_text()
+            for name, size in (("MAX_IMAGE_BYTES", image_bytes), ("WORK_BYTES", work),
+                               ("REQUEST_WORK_BYTES", request)):
+                self.assertIn(f"#define {name} {size}u", definitions)
 
     def test_set_profile_and_bandwidth_in_one_descriptor(self):
         board = Board.__new__(Board)

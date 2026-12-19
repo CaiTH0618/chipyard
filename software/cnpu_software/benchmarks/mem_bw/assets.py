@@ -27,7 +27,7 @@ REPORT = struct.Struct(f"<{REPORT_WORDS}Q")
 
 
 def emit_header(target, out):
-    write_c_header(out.with_name("cnpu_contract.h"))
+    write_c_header(out.with_name("cnpu_contract.h"), shaped=target.shaped)
     with out.open("w") as f:
         f.write("#ifndef MEMBW_TARGET_H\n#define MEMBW_TARGET_H\n")
         for key, value in {

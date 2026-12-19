@@ -23,10 +23,13 @@ from .models import MODELS
 
 def compile_bundle(model_name, source, target, output, *, fuse=True, layout="resident", limits=None,
                    configurations=None, validation_layers=None, window=None, resident_weights=None,
-                   runtime_context=0, serve=False):
+                   runtime_context=0, serve=False, shape_policy="fixed", shaped_pipeline=True):
     limits = limits if limits is not None else Limits()
     physical = target
     target = limits.effective_target(physical)
+    if shape_policy not in ("fixed", "adaptive") or shape_policy == "adaptive" and not target.shaped:
+        raise ValueError("invalid MXU shape policy for this target")
+    program_options = dict(shape_policy=shape_policy, shaped_pipeline=shaped_pipeline)
     capacities = limits.shared_spm_lease_sizes_bytes
     adapter = MODELS[model_name]
     if runtime_context and (resident_weights is None or window is None or model_name != "llama_3_2_1b"
@@ -39,7 +42,10 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
     if window is not None:
         features["window"] = window
     if resident_weights is None:
-        stages = adapter.lower(source, manifest, fuse=fuse, **features)
+        # The fused vision kernels rely on legacy spatial and strided MXU modes.
+        # Use their individual stages when generating shaped programs.
+        fused = fuse and not (target.shaped and model_name in ("vit_b_16", "mobilenet_v2"))
+        stages = adapter.lower(source, manifest, fuse=fused, **features)
     else:
         if (model_name != "llama_3_2_1b" or window is None or validation_layers is not None
                 or (source, physical, limits) != resident_weights.contract):
@@ -168,7 +174,7 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
                             placed, peak = place_activations(part, tensors, target, external, capacity if layout == "resident" else 0)
                             key = tuple(placed.items())
                             if key not in plans:
-                                composed = compose(part, target, weight, {**tensors, **placed}, cores)
+                                composed = compose(part, target, weight, {**tensors, **placed}, cores, **program_options)
                                 variant = {
                                     "core_count": cores, "shared_spm_lease_bytes": [], "shared_spm_bytes": peak,
                                     "dma_required": 0, "event_count": cores if len(part) > 1 else 0,
@@ -204,7 +210,7 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
                         roles = []
                         for tile in tiles:
                             if tile not in emitted:
-                                program = Program(target)
+                                program = Program(target, **program_options)
                                 stage.emit(program, weight, tensors, dst, tile)
                                 emitted[tile] = program, store(program)
                             program, binding = emitted[tile]
@@ -225,7 +231,7 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
                             pitch, reserved = reduction.layout(target, dst, len(row_tiles), stage.reduction)
                             partial = []
                             for role, tile in enumerate(row_tiles):
-                                program = Program(target)
+                                program = Program(target, **program_options)
                                 result = Tensor(1, dst.cols, SHARED_BUS, role * pitch)
                                 if stage.reduction == "avg":
                                     stage.emit(program, weight, tensors, result, tile, partial=True)
@@ -282,6 +288,8 @@ def compile_bundle(model_name, source, target, output, *, fuse=True, layout="res
                         for name, tensor in tensors.items()},
             "segments": segments, "images": images, "bindings": bindings,
         }
+        if target.shaped:
+            bundle.update(shape_policy=shape_policy, shaped_pipeline=shaped_pipeline)
         if serve:
             bundle["service_subgraphs"] = True
         if validation_layers is not None:
@@ -315,6 +323,8 @@ def main():
     parser.add_argument("--no-neighbor-fusion", action="store_true")
     parser.add_argument("--segment-layout", choices=("short", "hbm", "resident"), default="resident")
     parser.add_argument("--limits", type=Path)
+    parser.add_argument("--shape-policy", choices=("fixed", "adaptive"), default="fixed")
+    parser.add_argument("--no-shaped-pipeline", action="store_true")
     parser.add_argument("--full-resources-only", action="store_true")
     parser.add_argument("--validation-layer", action="store_true")
     parser.add_argument("--kv-window", nargs=2, type=int, metavar=("PREFIX", "TOKENS"))
@@ -333,7 +343,8 @@ def main():
         window = MODELS[args.model].Window(*args.kv_window, emit_logits=not args.kv_only)
     bundle = compile_bundle(args.model, args.data, target, args.output,
                             fuse=not args.no_neighbor_fusion, layout=args.segment_layout, limits=limits, configurations=selected,
-                            validation_layers=1 if args.validation_layer else None, window=window)
+                            validation_layers=1 if args.validation_layer else None, window=window,
+                            shape_policy=args.shape_policy, shaped_pipeline=not args.no_shaped_pipeline)
     print(f"{args.model}: {len(bundle['segments'])} segments, {len(bundle['images'])} unique images in {args.output}")
 
 

@@ -14,24 +14,34 @@ PRIVATE_ONLY = Limits(384 * KIB, 0, (0,))
 
 SERVICE_CAPACITY = {"WORK_BYTES": 96 << 20, "REQUEST_WORK_BYTES": 48 << 20,
                     "MAX_IMAGE_BYTES": 4 << 20, "INPUT_BYTES": 3 << 20, "LOGITS_STRIDE": 2048}
+SHAPED_BUFFER_FIELDS = ("WORK_BYTES", "REQUEST_WORK_BYTES", "MAX_IMAGE_BYTES")
 
 
-def write_runtime(directory, target):
+def write_runtime(directory, target, *, shape_policy=None):
     directory.mkdir(parents=True, exist_ok=True)
     limits = SERVICE_CAPACITY | {
         "SHARED_BASE": target.shared_spm_base, "GLOBAL_EVENTS": target.global_events,
         "TARGET_MMIO_BASE": target.mmio_base, "PRIVATE_CAPACITY": target.spad_bytes,
         "SHARED_CAPACITY": target.shared_spm_bytes, "PRIVATE_SPM_BYTES": 128 << 10,
     }
+    manifest = directory / "plan.json"
+    if target.shaped and manifest.is_file():
+        plan = json.loads(manifest.read_text())
+        if plan["target"] != target.contract_tag:
+            raise ValueError("service assets were built for another CNPU target")
+        if shape_policy is not None and plan.get("shape_policy") != shape_policy:
+            raise ValueError("service assets and Rocket runtime use different MXU shape policies")
+        for field in SHAPED_BUFFER_FIELDS:
+            limits[field] = plan.get(field.lower(), limits[field])
     (directory / "assets.h").write_text("".join(f"#define {key} {value}u\n" for key, value in limits.items())
                                          + f"#define TARGET_CONTRACT_TAG UINT64_C({target.contract_tag:#x})\n")
-    write_c_header(directory / "cnpu_contract.h")
+    write_c_header(directory / "cnpu_contract.h", shaped=target.shaped)
     write_header(directory / "cnpu_wire.h")
     write_serve_header(directory / "serve_wire.h")
     pack_cases(directory, target, headers=True, payloads=False)
 
 
-def pack_profiles(build, data, target, limits=None):
+def pack_profiles(build, data, target, limits=None, *, shape_policy="fixed"):
     base = Limits.load(limits)
     half = base.shared_spm_pool_bytes // 2
     if base.private_spad_bytes_per_core != 128 * KIB or half != 512 * KIB:
@@ -42,7 +52,7 @@ def pack_profiles(build, data, target, limits=None):
     private_only_models = build / "private-only-models"
     for root, profile in ((default_models, base), (private_models, expanded), (private_only_models, PRIVATE_ONLY)):
         for name in SERVE_MODELS:
-            compile_bundle(name, data / name, target, root / name, limits=profile, serve=True,
+            compile_bundle(name, data / name, target, root / name, limits=profile, serve=True, shape_policy=shape_policy,
                            configurations={n: profile.shared_spm_lease_sizes_bytes for n in range(1, 5)})
     plans, assets = [], []
     roots = (default_models, default_models, private_models, private_only_models)
@@ -56,10 +66,11 @@ def pack_profiles(build, data, target, limits=None):
         folder = stage / "online"
         plans.append(json.loads((folder / "plan.json").read_text()))
         assets.append(folder)
-    merge_profiles(build / "online", target.contract_tag, plans, assets, data=data, target=target)
+    merge_profiles(build / "online", target.contract_tag, plans, assets, data=data, target=target,
+                   shape_policy=shape_policy)
 
 
-def merge_profiles(directory, target_tag, plans, assets, *, data=None, target=None):
+def merge_profiles(directory, target_tag, plans, assets, *, data=None, target=None, shape_policy="fixed"):
     directory.mkdir(parents=True, exist_ok=True)
     definitions = [plan["serve_assets"]["defines"] for plan in plans]
     input_sizes = plans[0]["serve_assets"]["input_sizes"]
@@ -72,13 +83,22 @@ def merge_profiles(directory, target_tag, plans, assets, *, data=None, target=No
         if (model_interface(plan) != interface
                 or plan["serve_assets"]["input_sizes"] != input_sizes):
             raise ValueError("inconsistent model interface across SRAM profiles")
-    for key, capacity in SERVICE_CAPACITY.items():
+    capacities = SERVICE_CAPACITY.copy()
+    if target and target.shaped:
+        # Shaped lowering splits some fused graphs and emits extra operand
+        # packing. Size HBM workspaces and image slots from the packed assets.
+        for field in SHAPED_BUFFER_FIELDS:
+            capacities[field] = max(row[field] for row in definitions)
+    for key, capacity in capacities.items():
         if any(row[key] > capacity for row in definitions):
             raise ValueError(f"model assets exceed service capacity for {key}")
     manifest_data = {"profiles": dict(zip(PROFILES, plans, strict=True)), "vision_timing": True}
+    if target and target.shaped:
+        manifest_data.update({field.lower(): capacities[field] for field in SHAPED_BUFFER_FIELDS})
+        manifest_data["shape_policy"] = shape_policy
     if data is not None:
         from .serve_llama import pack_llama
-        manifest_data["llama"] = pack_llama(directory, data / "llama_3_2_1b", target)
+        manifest_data["llama"] = pack_llama(directory, data / "llama_3_2_1b", target, shape_policy=shape_policy)
     if target is not None:
         manifest_data["membw"] = pack_cases(directory, target)
     manifest_data["target"] = target_tag

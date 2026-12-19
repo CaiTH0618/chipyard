@@ -10,7 +10,12 @@ object CNPUSoftwareTarget {
     require(args.length <= 1, "expected at most one output JSON path")
     val outputPath = args.headOption.orElse(sys.env.get("CNPU_TARGET_OUTPUT"))
       .getOrElse(throw new IllegalArgumentException("set CNPU_TARGET_OUTPUT or pass the output JSON path"))
-    val config = new VCU128QuadCNPUSharedSPMConfig
+    val name = sys.env.getOrElse("CNPU_CONFIG", "VCU128QuadCNPUSharedSPMConfig")
+    val config = name match {
+      case "VCU128QuadCNPUSharedSPMConfig" => new VCU128QuadCNPUSharedSPMConfig
+      case "QuadShapedCNPUConfig" => new QuadShapedCNPUConfig
+      case _ => throw new IllegalArgumentException(s"unsupported CNPU target $name")
+    }
     val p = config(CNPUKey).get
     val bank = p.spad.bankWordBytes
     val mxu = p.mxu
@@ -20,9 +25,9 @@ object CNPUSoftwareTarget {
     require(memory.size == 1)
     val json =
       s"""{
-         |  "config": "VCU128QuadCNPUSharedSPMConfig",
+         |  "config": "$name",
          |  "contract_tag": ${CNPUContract.targetTag(p)},
-         |  "program_tag": ${CNPUContract.programTag},
+         |  "program_tag": ${if (mxu.shaped) CNPUContract.shapedProgramTag else CNPUContract.programTag},
          |  "mmio_base": ${p.baseAddress},
          |  "mmio_bytes": ${p.mmioBytes},
          |  "cores": ${p.nCores},

@@ -64,7 +64,7 @@ def evaluate(bundle, payloads, target, lease, work, embeddings, *, seed=0, cores
     return result
 
 
-def scripted_dialogue(source, physical, limits, build, tokenizer, turns):
+def scripted_dialogue(source, physical, limits, build, tokenizer, turns, *, shape_policy="fixed"):
     manifest = llama.read_manifest(source)
     config = manifest["llama"]
     tied = manifest["input_preprocessing"]["embedding_weight"]
@@ -80,7 +80,7 @@ def scripted_dialogue(source, physical, limits, build, tokenizer, turns):
         plan = llama.Window(base, len(tokens), emit_logits=emit_logits)
         output = build / f"kv_{plan.prefix}_{plan.rows}"
         compile_bundle(MODEL, source, physical, output, limits=limits, configurations=configuration,
-                       validation_layers=1, window=plan)
+                       validation_layers=1, window=plan, shape_policy=shape_policy)
         bundle, payloads, *_ = load_bundle(output, model=MODEL, source=source, expected_target=physical)
         end = bundle["work_bytes"]
         if end > len(work):
@@ -175,14 +175,15 @@ def main():
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--target", type=Path, required=True)
-    parser.add_argument("--limits", type=Path, required=True)
+    parser.add_argument("--limits", type=Path)
     parser.add_argument("--build", type=Path, required=True)
+    parser.add_argument("--shape-policy", choices=("fixed", "adaptive"), default="fixed")
     parser.add_argument("--scenario", type=Path, required=True)
     args = parser.parse_args()
     turns = json.loads(args.scenario.read_text())["turns"]
     tokenizer = AutoTokenizer.from_pretrained(args.checkpoint, local_files_only=True)
     result = scripted_dialogue(args.data, Target.load(args.target), Limits.load(args.limits),
-                               args.build, tokenizer, turns)
+                               args.build, tokenizer, turns, shape_policy=args.shape_policy)
     destination = args.build / "dialogue.json"
     destination.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
     print(destination)

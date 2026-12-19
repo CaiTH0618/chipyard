@@ -44,8 +44,143 @@ def softmax(program, scores, keys, queries, pitch):
         vector("VST", 0, address)
 
 
+def shaped_attention(program, weights, q, k, v, dst, tile, head_dim):
+    target = program.target
+    beat = target.dma_beat
+    keys = k.rows
+    pitch = head_dim * 2
+    if pitch % 64:
+        raise ValueError("shaped attention requires an aligned head width")
+    max_queries = min(32, target.vpu_reg_bytes // 4)
+    k_pitch = align(keys * 2, 64)
+    raw_q = align(keys * pitch, 64)
+    data = function_table(-256, -3, math.exp, above=0x3c00)
+    data = data.ljust(align(len(data), beat), b"\0")
+
+    def layout(queries, slots, score_slots=1):
+        packed_k = raw_q + slots * queries * pitch
+        packed_q = packed_k + head_dim * k_pitch
+        values = packed_q + head_dim * 64
+        scores = align(values + keys * pitch, 64)
+        result = scores + score_slots * keys * 64
+        one = result + queries * pitch
+        return packed_k, packed_q, values, scores, result, one, one + 64
+
+    pipeline = program.shaped_pipeline
+    queries = next((count for count in range(max_queries, 0, -1)
+                    if layout(count, 1)[-1] + len(data) <= target.spad_bytes), 0)
+    if not queries:
+        raise ValueError("shaped attention tile exceeds private Scratchpad")
+    slots = 2 if pipeline and layout(queries, 2)[-1] + len(data) <= target.spad_bytes else 1
+    paired = slots == 2 and layout(queries, slots, 2)[-1] + len(data) <= target.spad_bytes
+    packed_k, packed_q, values, scores, result, one, lut = layout(queries, slots, 2 if paired else 1)
+    table = weights(data)
+    identity = weights(b"\x00\x3c" + bytes(62))
+    ticket = 0
+
+    def pack(raw, destination, rows, packed_pitch):
+        for lane in range(rows):
+            program.mxu_shaped(raw + lane * pitch, one, destination + 2 * lane,
+                               rows=head_dim, cols=1, k=1, a_k=pitch, b_k=64, c_pitch=packed_pitch)
+
+    if paired:
+        # Issue the next QK while the VPU normalizes the previous score tile.
+        # The score slots cannot be reused until their corresponding PV ends.
+        mxu_done = queries_loaded = queries_consumed = 0
+        for head in range(tile.col_start, tile.col_stop, head_dim):
+            for first in range(tile.row_start, tile.row_stop, 2 * queries):
+                batch = []
+                new_head = first == tile.row_start
+                for slot, row in enumerate(range(first, min(first + 2 * queries, tile.row_stop), queries)):
+                    count = min(queries, tile.row_stop - row)
+                    q_base = raw_q + slot * queries * pitch
+                    score = scores + slot * keys * 64
+                    program.wait(LD, MXU, mxu_done if new_head else queries_consumed)
+                    if not queries_loaded:
+                        program.dma(LD, WEIGHTS, table, lut, len(data))
+                        program.dma(LD, WEIGHTS, identity, one, 64)
+                    if new_head and not slot:
+                        k.dma_rows(program, LD, 0, keys, 0, col=2 * head, size=pitch)
+                        v.dma_rows(program, LD, 0, keys, values, col=2 * head, size=pitch)
+                    q.dma_rows(program, LD, row, count, q_base, col=2 * head, size=pitch)
+                    queries_loaded += 1
+                    program.post(LD)
+                    program.wait(MXU, LD, queries_loaded)
+                    if new_head and not slot:
+                        pack(0, packed_k, keys, k_pitch)
+                    pack(q_base, packed_q, count, 64)
+                    program.mxu_shaped(packed_k, packed_q, score, rows=keys, cols=count, k=head_dim,
+                                       a_k=k_pitch, b_k=64, c_pitch=64)
+                    program.post(MXU)
+                    program.wait(VPU, MXU, mxu_done + slot + 1)
+                    if queries_loaded == 1:
+                        program.vector(VALUES["VFLUT_LOAD"], 0, 0, lut)
+                    softmax(program, score, keys, count, 64)
+                    program.post(VPU)
+                    batch.append((queries_loaded, row, count, score))
+                mxu_done += len(batch)
+                queries_consumed = mxu_done
+                for ticket, row, count, score in batch:
+                    program.wait(MXU, VPU, ticket)
+                    program.wait(MXU, ST, ticket - 1)
+                    program.mxu_shaped(score, values, result, rows=count, cols=head_dim, k=keys,
+                                       a_k=64, b_k=pitch, c_pitch=pitch)
+                    mxu_done += 1
+                    program.post(MXU)
+                    program.wait(ST, MXU, mxu_done)
+                    dst.dma_rows(program, ST, row, count, result, col=2 * head, size=pitch)
+                    program.post(ST)
+        return
+
+    for head in range(tile.col_start, tile.col_stop, head_dim):
+        for first in range(tile.row_start, tile.row_stop, queries):
+            count = min(queries, tile.row_stop - first)
+            new_head = first == tile.row_start
+            q_base = raw_q + ticket % slots * queries * pitch
+            if pipeline:
+                # The Q DMA can run while the previous score tile normalizes.
+                # Replacing K/V requires the prior head's final PV to finish.
+                consumed = 2 * ticket if new_head else 2 * (ticket + 1 - slots) - 1
+                program.wait(LD, MXU, max(0, consumed))
+            else:
+                program.wait(LD, ST, ticket)
+            if ticket == 0:
+                program.dma(LD, WEIGHTS, table, lut, len(data))
+                program.dma(LD, WEIGHTS, identity, one, 64)
+            if new_head:
+                k.dma_rows(program, LD, 0, keys, 0, col=2 * head, size=pitch)
+                v.dma_rows(program, LD, 0, keys, values, col=2 * head, size=pitch)
+            q.dma_rows(program, LD, first, count, q_base, col=2 * head, size=pitch)
+            program.post(LD)
+            ticket += 1
+            program.wait(MXU, LD, ticket)
+            if new_head:
+                pack(0, packed_k, keys, k_pitch)
+            pack(q_base, packed_q, count, 64)
+            program.mxu_shaped(packed_k, packed_q, scores, rows=keys, cols=count, k=head_dim,
+                               a_k=k_pitch, b_k=64, c_pitch=64)
+            program.post(MXU)
+            program.wait(VPU, MXU, 2 * ticket - 1)
+            if ticket == 1:
+                program.vector(VALUES["VFLUT_LOAD"], 0, 0, lut)
+            softmax(program, scores, keys, count, 64)
+            program.post(VPU)
+            program.wait(MXU, VPU, ticket)
+            if pipeline:
+                program.wait(MXU, ST, ticket - 1)
+            program.mxu_shaped(scores, values, result, rows=count, cols=head_dim, k=keys,
+                               a_k=64, b_k=pitch, c_pitch=pitch)
+            program.post(MXU)
+            program.wait(ST, MXU, 2 * ticket)
+            dst.dma_rows(program, ST, first, count, result, col=2 * head, size=pitch)
+            program.post(ST)
+
+
 def emit(program, weights, q, k, v, dst, tile, *, head_dim):
     target = program.target
+    if target.shaped:
+        shaped_attention(program, weights, q, k, v, dst, tile, head_dim)
+        return
     beat = target.dma_beat
     keys = k.rows
     head_pitch = 2 * head_dim
@@ -110,26 +245,35 @@ def causal_grouped(program, weights, q, k, v, dst, tile, *, head_dim, group_size
 
     def layout(batch):
         lanes = batch * group_size
-        pitch = align(2 * lanes, beat)
+        pitch = align(2 * lanes, 64 if target.shaped else beat)
         scores = align(lanes * width, beat)
+        if target.shaped:
+            scores += head_dim * 64
         result = scores + pitch * keys_max
         partial = result + lanes * width
         lut = partial + 2 * lanes * width
-        return pitch, scores, result, partial, lut, align(lut + len(data), beat)
+        return pitch, scores, result, partial, lut, align(lut + len(data), 64 if target.shaped else beat)
 
     batch = 1
     score_pitch, scores, result, partial, lut, cache = layout(batch)
-    resident = cache + 2 * keys_max * width <= target.spad_bytes
+    if target.shaped and (width % 64 or group_size > 32):
+        raise ValueError("shaped grouped attention needs aligned heads and at most 32 lanes")
+    resident = not target.shaped and cache + 2 * keys_max * width <= target.spad_bytes
     panel_rows = keys_max
     if not resident:
         panel_rows = 0
         # Pack the heads of several successive queries along the key-major score row.
         for count in range(min(4, tile.row_stop - tile.row_start), 0, -1):
-            if 4 * count * group_size > target.vpu_reg_bytes:
+            if 4 * count * group_size > target.vpu_reg_bytes or target.shaped and count * group_size > 32:
                 continue
             candidate = layout(count)
             panel = min(128, (target.spad_bytes - candidate[-1]) // (2 * width))
-            if count > 1:
+            if target.shaped:
+                # Two raw DMA slots, one MXU-owned packed K panel and an identity.
+                while panel and (candidate[-1] + 2 * panel * width +
+                                 head_dim * align(2 * panel, 64) + 64 > target.spad_bytes):
+                    panel -= 1
+            elif count > 1:
                 panel -= panel % target.mxu_shape[2]
             if panel > 0:
                 batch = count
@@ -138,7 +282,18 @@ def causal_grouped(program, weights, q, k, v, dst, tile, *, head_dim, group_size
                 break
     if panel_rows <= 0:
         raise ValueError("causal attention exceeds private Scratchpad")
+    if (target.shaped and program.shape_policy == "adaptive" and program.shaped_pipeline
+            and tile.row_stop - tile.row_start > batch
+            and cache + 2 * keys_max * width + head_dim * align(2 * keys_max, 64) + 64 <= target.spad_bytes):
+        # Every batch sees a growing prefix of the same keys and values.
+        # Keep the raw V rows and the transposed K rows for the whole head.
+        resident = True
+        panel_rows = keys_max
     table_offset = weights(data)
+    packed_k = cache + 2 * panel_rows * width
+    k_pitch = align(2 * panel_rows, 64)
+    one = packed_k + head_dim * k_pitch
+    identity = weights(b"\x00\x3c" + bytes(62)) if target.shaped else None
     loads = products = queries = 0
     consumed = [0, 0]
     first_head, last_head = tile.col_start // head_dim, tile.col_stop // head_dim
@@ -152,6 +307,8 @@ def causal_grouped(program, weights, q, k, v, dst, tile, *, head_dim, group_size
             program.wait(LD, ST, queries)
             if queries == 0:
                 program.dma(LD, WEIGHTS, table_offset, lut, len(data))
+                if target.shaped:
+                    program.dma(LD, WEIGHTS, identity, one, 64)
             q.dma_rows(program, LD, row, rows, 0, col=head * width, size=heads * width)
             if resident and row == tile.row_start:
                 k.dma_rows(program, LD, 0, keys_max, cache, col=group * width, size=width)
@@ -169,18 +326,39 @@ def causal_grouped(program, weights, q, k, v, dst, tile, *, head_dim, group_size
                         program.post(LD)
                         loads += 1
                         program.wait(MXU, LD, loads)
-                    if phase == 0:
+                    if target.shaped and phase == 0:
+                        packed_q = scores - head_dim * 64
+                        if index == 0:
+                            for lane in range(lanes):
+                                program.mxu_shaped(lane * width, one, packed_q + 2 * lane,
+                                                   rows=head_dim, cols=1, k=1, a_k=width,
+                                                   b_k=64, c_pitch=64)
+                        if not resident or row == tile.row_start:
+                            for lane in range(keys_max if resident else count):
+                                program.mxu_shaped(local + lane * width, one, packed_k + 2 * lane,
+                                                   rows=head_dim, cols=1, k=1, a_k=width,
+                                                   b_k=64, c_pitch=k_pitch)
+                        program.mxu_shaped(packed_k, packed_q, scores + first * score_pitch,
+                                           rows=count, cols=lanes, k=head_dim, a_k=k_pitch,
+                                           b_k=64, c_pitch=score_pitch)
+                    elif phase == 0:
                         program.mxu_run(local, 0, scores + first * score_pitch, rows=count, cols=lanes,
                                         k=head_dim, a_pitch=width, b_n=width, b_k=2, c_pitch=score_pitch)
                     else:
                         if index == 0:
                             program.wait(MXU, VPU, queries + 1)
                         last = first + count == keys
-                        program.mxu_run(scores + first * score_pitch, local, result if last else partial,
-                                        rows=lanes, cols=head_dim, k=count, a_pitch=2, a_k=score_pitch,
-                                        b_n=2, b_k=width, c_pitch=width if last else 2 * width,
-                                        initial=partial if first else 0, initial_mode=2 if first else 0,
-                                        initial_pitch=2 * width, fp32=not last)
+                        state = dict(c_pitch=width if last else 2 * width,
+                                     initial=partial if first else 0, initial_mode=2 if first else 0,
+                                     initial_pitch=2 * width, fp32=not last)
+                        if target.shaped:
+                            program.mxu_shaped(scores + first * score_pitch, local, result if last else partial,
+                                               rows=lanes, cols=head_dim, k=count, a_k=score_pitch,
+                                               b_k=width, **state)
+                        else:
+                            program.mxu_run(scores + first * score_pitch, local, result if last else partial,
+                                            rows=lanes, cols=head_dim, k=count, a_pitch=2, a_k=score_pitch,
+                                            b_n=2, b_k=width, **state)
                     program.post(MXU)
                     products += 1
                     consumed[slot] = products

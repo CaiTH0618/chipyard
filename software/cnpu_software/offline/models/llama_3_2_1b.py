@@ -56,6 +56,9 @@ class Stage:
     def tiles(self, target, cores):
         grain = {"rms_norm": self.cols, "rotary_embedding": HEAD_DIM,
                  "scaled_dot_product_attention": HEAD_DIM * (HEADS // KV_HEADS)}.get(self.kind, target.dma_beat // 2)
+        panel = streamed_matmul.SHAPED_WEIGHT_PANEL
+        if target.shaped and self.kind == "linear" and self.cols % panel == 0:
+            grain = panel
         return partition(self.rows, self.cols, cores, row_grain=(1 if self.kind == "rms_norm" else 32),
                          col_grain=grain, prefer_columns=self.kind == "scaled_dot_product_attention")
 

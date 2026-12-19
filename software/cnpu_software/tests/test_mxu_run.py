@@ -5,6 +5,7 @@ import numpy as np
 
 from cnpu_fixtures import decode, quad
 from offline.backend.audit import private_end
+from offline.backend.contract import SHAPED_PROGRAM_TAG, SHAPES
 from offline.backend.program import INPUT, LD, MXU, OUTPUT, ST, Program
 from offline.sim.interpreter import Interpreter, accumulate_products
 
@@ -48,6 +49,33 @@ class MXURunTest(unittest.TestCase):
         result = np.ndarray((5, 9), "<f4", buffer=expected, offset=4, strides=(44, 4))
         result[:] = a.astype(np.float32) @ b.astype(np.float32).T
         self.assertEqual(output, expected)
+
+    def test_shaped_tiles_accumulate_in_k_order(self):
+        target = replace(self.target, config="QuadShapedCNPUConfig", mxu_shape=SHAPES[0],
+                         program_tag=SHAPED_PROGRAM_TAG)
+        source = bytearray(512)
+        a = np.ndarray((4,), "<f2", buffer=source, strides=(64,))
+        b = np.ndarray((4,), "<f2", buffer=source, offset=256, strides=(64,))
+        a[:] = [65504, 1, -65504, 1]
+        b[:] = [65504, 1, 65504, 1]
+        for shape in range(len(SHAPES)):
+            with self.subTest(shape=shape):
+                output = bytearray(32)
+                machine = Interpreter(target, (b"", source, bytearray(), output))
+                words = Program(target)
+                words.dma(LD, INPUT, 0, 0, len(source))
+                words.post(LD)
+                words.wait(MXU, LD, 1)
+                words.mxu_shaped(0, 256, 512, rows=1, cols=1, k=4,
+                                 a_k=64, b_k=64, c_pitch=4, fp32=True, shape=shape)
+                words.post(MXU)
+                words.wait(ST, MXU, 1)
+                words.dma(ST, OUTPUT, 0, 512, 32)
+                machine.execute(decode(machine, words))
+                self.assertEqual(np.frombuffer(output, "<f4")[0], 1)
+                with self.assertRaisesRegex(ValueError, "shaped operand"):
+                    words.mxu_shaped(32, 256, 512, rows=1, cols=1, k=4,
+                                     a_k=64, b_k=64, c_pitch=4, fp32=True, shape=shape)
 
     def test_config_deltas_and_bad_ranges(self):
         fields = dict(rows=4, cols=8, k=4, a_pitch=32, b_n=2, b_k=16,

@@ -18,6 +18,10 @@ enum {
 #define llama_weights ((uint8_t *)asset_base + registry.llama.weights.offset)
 #define resident_windows registry.llama.rows
 #define attention_offsets registry.llama.attention
+#if CNPU_SHAPED_MXU
+static _Alignas(64) uint8_t packed_keys[SERVE_LLAMA_SESSIONS + 1][SERVE_LLAMA_LAYERS][LLAMA_PACKED_K_BYTES];
+static unsigned packed_through[SERVE_LLAMA_SESSIONS + 1][SERVE_LLAMA_LAYERS];
+#endif
 _Alignas(64) static uint8_t work[SERVE_LLAMA_SESSIONS + 1][SERVE_LLAMA_WORK];
 _Alignas(64) static uint8_t input[SERVE_LLAMA_CHUNK * 4096];
 _Alignas(64) static uint16_t logits[128256];
@@ -159,7 +163,12 @@ int serve_llama_step(uint32_t *output, uint32_t *bytes, unsigned *boundary)
         error = run_static(index);
         if (!error) {
             uint64_t start = cycle();
+#if CNPU_SHAPED_MXU
+            llama_attention_bind_cached((uintptr_t)work[turn.session], attention_offsets[layer],
+                                        packed_keys[turn.session][layer], &packed_through[turn.session][layer]);
+#else
             llama_attention_bind((uintptr_t)work[turn.session], attention_offsets[layer]);
+#endif
             turn.timing.relocate += cycle() - start;
             start = cycle();
             error = experiment_llama_segment(turn.attention, 0, registry.llama.shared_bytes);

@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import json
 
-from .contract import PROGRAM_TAG, fingerprint
+from .contract import PROGRAM_TAG, SHAPED_PROGRAM_TAG, SHAPES, fingerprint
 
 
 def align(size, alignment):
@@ -37,17 +37,21 @@ class Target:
     contexts: int
     vpu_row_buffer_bytes: int
 
+    @property
+    def shaped(self):
+        return self.config == "QuadShapedCNPUConfig"
+
     @classmethod
     def from_record(cls, record):
-        if (record.get("program_tag") != PROGRAM_TAG or type(record.get("contract_tag")) is not int
+        if (record.get("program_tag") != (SHAPED_PROGRAM_TAG if record.get("config") == "QuadShapedCNPUConfig" else PROGRAM_TAG) or type(record.get("contract_tag")) is not int
                 or not 0 < record["contract_tag"] < 1 << 64):
             raise ValueError("incompatible CNPU target description; regenerate it with make target")
         target = cls(**{**record, "mxu_shape": tuple(record["mxu_shape"]),
                         "mxu_beats": tuple(record["mxu_beats"])})
         if target.contract_tag != target.fingerprint():
             raise ValueError("CNPU target description does not match its hardware fingerprint")
-        if (target.config != "VCU128QuadCNPUSharedSPMConfig" or target.cores != 4 or target.contexts != 2
-                or target.mxu_shape != (4, 8, 4) or target.dma_beat != 32
+        if (target.config not in ("VCU128QuadCNPUSharedSPMConfig", "QuadShapedCNPUConfig") or target.cores != 4 or target.contexts != 2
+                or target.mxu_shape != (SHAPES[0] if target.shaped else (4, 8, 4)) or target.dma_beat != 32
                 or target.vpu_read_beat != 32 or target.vpu_write_beat != 32
                 or target.mxu_beats != (32, 64, 16, 16)
                 or target.vpu_regs < 2 or target.vpu_reg_bytes < 32
@@ -66,7 +70,7 @@ class Target:
                             self.vpu_regs, self.vpu_reg_bytes, self.vpu_row_buffer_bytes, self.shared_spm_base,
                             self.shared_spm_bytes, self.shared_spm_beat, self.shared_spm_stripe,
                             self.shared_spm_slices, self.shared_spm_dmas, self.global_events,
-                            self.hbm_base, self.hbm_bytes), size=8)
+                            self.hbm_base, self.hbm_bytes), size=8, shaped=self.shaped)
 
     @classmethod
     def load(cls, path):

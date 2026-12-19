@@ -162,6 +162,105 @@ make -C tests/vcu128_cnpu_mxu_run check
 
 Quad smoke 通过 AXI 同时提交两个上下文，检查事件依赖、输出、填充值与两次 ACK。
 
+### 可形变四核的软件回放
+
+通过 `CNPU_CONFIG=QuadShapedCNPUConfig` 导出新版目标。默认产物写入
+`build/cnpu_software/QuadShapedCNPUConfig`，程序和资产保留独立的目标签名。
+
+```bash
+make -C software/cnpu_software compile CNPU_CONFIG=QuadShapedCNPUConfig MODEL=pointnet
+make -C tests/vcu128_cnpu_mxu_run shaped-attention CONFIG=QuadShapedCNPUConfig \
+  ATTENTION_PREFIX=255 ATTENTION_SHAPES=0
+```
+
+`ATTENTION_SHAPES=0/1/2/3` 分别选择固定 8×16、逐算子切形、固定 32×4
+和固定 4×32。`ATTENTION_PREFETCH=0` 串行搬入各面板，
+`ATTENTION_FUSE_DECODE=0` 分别处理同核的两个 KV 分组。
+回放会读回全部 FP16 输出与独立的注意力参考值比较，同时检查任务完成和 ACK。
+`ATTENTION_ROCKET=1` 使 Verilator 内的 Rocket 执行注意力程序生成器和提交逻辑，
+并通过 `rdcycle` 输出生成、绑定及提交耗时。其 `ATTENTION_WARM_CACHE=1`
+预装历史 K 面板，测量新 token 的 K 追加。该测试的边界是注意力子图，输入 Q/K/V 已备好。
+
+### 模型形状对照与算子评测
+
+新版目标上的 `MXU_SHAPES=fixed` 固定所有编译器生成的 MXU 指令为
+8×16×1，`MXU_SHAPES=adaptive` 为每条指令在三档间选择。该变量也为
+`serve-app` 同步选择 Rocket 注意力生成器的默认策略。两种策略共享 RTL，
+默认的自适应资产输出到 `QuadShapedCNPUConfig/adaptive`。两个模式都启用
+相同的算子优化。可用 `offline.compile --no-shaped-pipeline` 编译优化前的对照。
+
+```bash
+make -C software/cnpu_software compile CNPU_CONFIG=QuadShapedCNPUConfig \
+  MODEL=mobilenet_v2 MXU_SHAPES=adaptive SRAM_LIMITS=/path/to/resources.json
+make -C tests/vcu128_cnpu_mxu_run operator CONFIG=QuadShapedCNPUConfig \
+  OP_MODEL=pointnet OP_NAME=relu_16 OP_CORES=1 OP_PRIVATE_KIB=128 OP_SHAPES=adaptive
+```
+
+`operator` 使用导出的权重和可复现的输入激活回放单个算子。可用
+`OP_ROWS` 截取输出行，用 `OP_PIPELINE=0` 生成优化前对照。它验证输出
+和 ACK，并将从 START 到 DONE 的实测周期、描述符流量和 Scratchpad 峰值
+写入 trace 同目录下的 JSON。对标记了可预取权重的算子，`OP_SHARED_KIB=512`
+可测量经 Shared SPM 环形缓冲中转的路径；默认直接搬入私有 Scratchpad。
+`offline.analyze --all-segments` 可比对完整模型包。
+用 `--resources 1:0 2:0.5 3:0.5 4:1` 选择核数和 Shared SPM 配额，编译时通过
+资源配置文件改变每核私有 Scratchpad 上限。分析器按实际描述符统计流量。
+`critical_path` 和各引擎的重叠周期是依赖模型的估计值。分析器分开统计矩阵与
+向量计算、HBM 与 Shared SPM 路径、读入与写回。实测周期来自 Verilator。
+
+已有模型包可用 `segment` 逐段回放。`ALL_SEGMENTS=1` 在同一次仿真中执行
+整包，每段单独计 START 到 DONE 周期并校验 ACK，最终在同一块仿真内存中
+校验输出。`SEGMENT_CORES`、`SEGMENT_SHARED_KIB`、`SEGMENT_SAMPLE` 分别选择
+核数、共享配额和样本，`SEGMENT_INDEX` 默认从第 0 段开始。
+此入口回放离线模型包，预装数据和指令镜像须落在仿真 HBM 的前 2 GiB。
+`segment_trace.py --all-segments --separate` 可生成分别回放的模型段。
+这一模式先在解释器里执行前缀，再为每个模型段保存自己的初始内存和参考
+输出，便于并行定位问题。连续整包模式保留 RTL 生成的段间结果。
+两种回放入口都可以设 `HBM_RATE=8000`，把仿真内存端口的读写总速率限制为
+每个内存时钟 8 字节。设 `HBM_RATE=0` 时旁路限速器并保留计数。每段记录内存
+控制器快照，包含读写字节以及读写分别受限的周期。限速单位是千分之一字节
+每内存时钟。Scratchpad 容量由编译器预算和运行时租约控制。
+
+```bash
+make -C tests/vcu128_cnpu_mxu_run segment CONFIG=QuadShapedCNPUConfig \
+  SEGMENT_MODEL=pointnet BUNDLE=/path/to/pointnet ALL_SEGMENTS=1 \
+  SEGMENT_CORES=4 SEGMENT_SHARED_KIB=1024 SEGMENT_MAX_CYCLES=20000000
+```
+
+### MXU 形状离线筛选
+
+在本目录执行以下示例。`--bundle LABEL=PATH` 接受含完整权重文件的离线模型包，可重复指定。
+`--attention PREFIX:ROWS` 用主机 C 编译器调用实际 Rocket 注意力程序生成器，回放它生成的四核指令镜像。
+模型包和注意力窗口分别计分。`--cores` 和 `--lease-mib` 只控制模型包变体。报告中的模型包关键路径沿用 `offline.analyze` 的 DMA/VPU 估价和事件依赖。
+
+```sh
+b=../../build/cnpu_software
+python3 -B -m offline.mxu_sweep --jobs 4 --target "$b/target.json" \
+  --bundle pointnet="$b/models/pointnet" \
+  --bundle mobilenet="$b/models/mobilenet_v2" \
+  --bundle resnet="$b/models/resnet50" --bundle vit="$b/models/vit_b_16" \
+  --bundle llama-prefill="$b/llama/optimized/prefill" \
+  --bundle llama-decode="$b/llama/optimized/decode" \
+  --attention 31:1 --attention 127:1 --attention 1023:1 --attention 96:32 \
+  --output "$b/analysis/mxu-shape-sweep.json"
+```
+
+报告记录逐分段、按调用次数加权的 RUN 周期，以及每种步长和对齐组合的 A/B/初值/C 拍数、发射步数、
+周期下界和主要瓶颈。布局字段依次记录 A 的 M/K 步长、B 的 N/K 步长、C 行距、B 打包组距、
+初值模式、初值行距、复用模式以及 A/B/C/初值的读写拍对齐偏移。
+`fixed` 使用原程序和固定阵列，`tuned-base` 在同一阵列上为每条 RUN 搜索最佳遍历顺序，
+其余方案再为每条 RUN 选择形状。`retention-control` 保持 4×8，只放宽 A 的行数据保留条件，
+用于辨别阵列形变和供数改进各自的贡献。`-timing` 默认以全核时钟周期增加 3% 做统一敏感性分析。
+`equivalent_time` 以基线时钟周期为单位，`mean_reduction` 对命令列出的每个工作负载等权计算。
+
+算子实现可以把不同面板、分片、打包和步长方案生成的合法 RUN 交给
+`offline.mxu_cost.estimate(run, shape, reuse, tune=True)`，再用同一输入和内存预算重放程序。
+`tune=True` 只搜索 RUN 的 A/B 驻留和遍历顺序。改变面板导致的 DMA、部分和或重排开销由调用程序提供，
+并随指令依赖一起计入。
+
+绝对周期是以当前 RTL 微基准标定的静态估算。模型以请求宽度和响应开销估算供数，并以校准项近似 bank 争用。
+共享供数档需要跨 K 步预取，使两个端口读取不同 bank。其周期数使用可交错读的假设，布线筛选时同时看
+独立 B 口的宽档结果。FPGA 风险分按新增端口调度、数据选择和广播范围排序，以实际 Quad 布局布线作为时序与资源验收。
+
 ### MobileNetV2 长段回放
 
 ```sh

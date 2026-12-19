@@ -624,7 +624,7 @@ def start(args):
 
 def pack(args):
     target = Target.load(args.target)
-    pack_profiles(args.build, args.data, target, args.limits)
+    pack_profiles(args.build, args.data, target, args.limits, shape_policy=args.shape_policy)
 
 
 def encode_input(request, info):
@@ -694,10 +694,12 @@ def main():
     runtime = ops.add_parser("runtime")
     runtime.add_argument("--build", type=Path, required=True)
     runtime.add_argument("--target", type=Path, required=True)
+    runtime.add_argument("--shape-policy", choices=("fixed", "adaptive"))
     build = ops.choices["pack"]
     ops.choices["start"].add_argument("--config", type=Path, default=Path(__file__).resolve().parents[2] / "configs/serve-mixed.json")
     build.add_argument("--target", type=Path, required=True)
     build.add_argument("--limits", type=Path)
+    build.add_argument("--shape-policy", choices=("fixed", "adaptive"), default="fixed")
     build.add_argument("--models", type=Path, help=argparse.SUPPRESS)
     ops.choices["start"].add_argument("--checkpoint", type=Path,
                                       default=Path.home() / "proj/SimpleNNs/checkpoints/llama_3_2_1b")
@@ -751,7 +753,7 @@ def main():
     wait.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.op == "runtime":
-        write_runtime(args.build / "online", Target.load(args.target))
+        write_runtime(args.build / "online", Target.load(args.target), shape_policy=args.shape_policy)
     elif args.op == "pack":
         pack(args)
     elif args.op == "start":

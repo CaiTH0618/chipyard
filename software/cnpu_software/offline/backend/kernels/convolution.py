@@ -29,6 +29,12 @@ def spatial_run(program, halo, b, c, *, pixels, channels, input_channels, stride
 
 def emit(program, weights, src, dst, *, hw, stride, depthwise, weight, bias, postprocess, tile=None):
     target = program.target
+    if target.shaped:
+        from . import shaped_convolution
+        shaped_convolution.emit(program, weights, src, dst, hw=hw, kernel=3, stride=stride,
+                                padding=1, weight=weight, bias=bias, postprocess=postprocess,
+                                tile=tile, depthwise=depthwise)
+        return
     m, n, _ = target.mxu_shape
     beat = target.dma_beat
     channels = beat // 2

@@ -194,7 +194,7 @@ def pack(build, source, target, steps, *, diagnostics=False):
                "TARGET_MMIO_BASE": target.mmio_base, "SHARED_BASE": target.shared_spm_base}
     (build / "assets.h").write_text("".join(f"#define {key} {value}u\n" for key, value in defines.items())
                                     + f"#define TARGET_CONTRACT_TAG UINT64_C({target.contract_tag:#x})\n")
-    write_c_header(build / "cnpu_contract.h")
+    write_c_header(build / "cnpu_contract.h", shaped=target.shaped)
     write_header(build / "cnpu_wire.h")
     (build / "plan.json").write_text(json.dumps({
         "input_bytes": len(input_data), "output_bytes": output_size,

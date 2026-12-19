@@ -68,7 +68,7 @@ CONTEXT = 1024
 SESSIONS = 2
 
 
-def pack_llama(path, source, target):
+def pack_llama(path, source, target, *, shape_policy="fixed"):
     if target.vpu_regs < 7 or target.vpu_reg_bytes < 64:
         raise ValueError("resident Llama attention requires seven VPU registers of at least 64 bytes")
     manifest = llama.read_manifest(source)
@@ -77,7 +77,7 @@ def pack_llama(path, source, target):
     if file_digest(embedding_path) != embedding["sha256"]:
         raise ValueError("Llama embedding checksum mismatch")
     folder = path.parent / "llama"
-    windows = ResidentWindows(source, target, Limits(), folder)
+    windows = ResidentWindows(source, target, Limits(), folder, shape_policy=shape_policy)
     packets = WindowPackets(windows)
     # Every row count has one program, including an optional scoring segment.
     # Prefix positions do not affect these assets.

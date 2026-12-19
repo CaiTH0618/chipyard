@@ -4,12 +4,25 @@ CHIPYARD_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST)))/../..)
 PYTHON ?= python3
 CNPU_DATA_ROOT ?= $(HOME)/proj/SimpleNNs/for_npu
 BUILD_DIR ?= $(CHIPYARD_ROOT)/build/cnpu_software
-TARGET_JSON ?= $(BUILD_DIR)/target.json
+CNPU_CONFIG ?= VCU128QuadCNPUSharedSPMConfig
+ifneq ($(CNPU_CONFIG),VCU128QuadCNPUSharedSPMConfig)
+BUILD_DIR := $(BUILD_DIR)/$(CNPU_CONFIG)
+endif
+TARGET_JSON ?= $(HARDWARE_BUILD_DIR)/target.json
+HARDWARE_BUILD_DIR := $(BUILD_DIR)
 MODEL ?= pointnet
 SEGMENT_LAYOUT ?= resident
 SRAM_LIMITS ?=
 SRAM_ARGS := $(if $(SRAM_LIMITS),--limits "$(abspath $(SRAM_LIMITS))")
 SAMPLES ?= 0
+MXU_SHAPES ?= fixed
+ifeq ($(MXU_SHAPES),adaptive)
+BUILD_DIR := $(BUILD_DIR)/adaptive
+endif
+SHAPE_ARGS := --shape-policy "$(MXU_SHAPES)"
+ATTENTION_SHAPES ?= $(if $(filter adaptive,$(MXU_SHAPES)),1,0)
+ATTENTION_PREFETCH ?= 1
+ATTENTION_FUSE_DECODE ?= 1
 TARGET_INPUTS := $(shell find "$(CHIPYARD_ROOT)/generators/chipyard/src/main/scala" \
     "$(CHIPYARD_ROOT)/generators/cnpu/src/main" \( -type d -o -name '*.scala' -o -name '*.properties' \)) \
     $(CHIPYARD_ROOT)/build.sbt $(MAKEFILE_LIST)
@@ -58,12 +71,12 @@ check-data:
 target: $(TARGET_JSON)
 
 $(TARGET_JSON): $(TARGET_INPUTS)
-	CNPU_TARGET_OUTPUT="$(abspath $@)" $(MAKE) -C "$(CHIPYARD_ROOT)/sims/verilator" launch-sbt \
+	CNPU_CONFIG="$(CNPU_CONFIG)" CNPU_TARGET_OUTPUT="$(abspath $@)" $(MAKE) -C "$(CHIPYARD_ROOT)/sims/verilator" launch-sbt \
 	    SBT_COMMAND='chipyard/runMain chipyard.CNPUSoftwareTarget'
 
 compile: target
 	$(PYTHON) -B -m offline.compile --model "$(MODEL)" --data "$(CNPU_DATA_ROOT)/$(MODEL)" \
-	    $(SRAM_ARGS) --segment-layout "$(SEGMENT_LAYOUT)" --target "$(TARGET_JSON)" --output "$(BUILD_DIR)/models/$(MODEL)" $(if $(filter off,$(FUSION)),--no-neighbor-fusion)
+	    $(SRAM_ARGS) $(SHAPE_ARGS) --segment-layout "$(SEGMENT_LAYOUT)" --target "$(TARGET_JSON)" --output "$(BUILD_DIR)/models/$(MODEL)" $(if $(filter off,$(FUSION)),--no-neighbor-fusion)
 
 check-model: target
 	$(PYTHON) -B -m offline.check --model "$(MODEL)" --data "$(CNPU_DATA_ROOT)/$(MODEL)" \
@@ -78,14 +91,14 @@ check:
 
 .PHONY: llama-compile llama-validator llama-dialogue
 llama-compile: target
-	$(PYTHON) -B -m offline.compile $(LLAMA_FLAGS) --kv-window 0 32 \
+	$(PYTHON) -B -m offline.compile $(LLAMA_FLAGS) $(SHAPE_ARGS) --kv-window 0 32 \
 	    --output "$(BUILD_DIR)/models/$(LLAMA)"
 	$(PYTHON) -B -m offline.check $(LLAMA_FLAGS) --bundle "$(BUILD_DIR)/models/$(LLAMA)" \
 	    --core-counts $(or $(CORE_COUNTS),1 2 3 4) \
 	    --shared-spm-mib $(or $(SHARED_SPM_MIB),0 0.25 0.5 0.75 1) --audit-only
 
 llama-validator: target
-	$(PYTHON) -B -m offline.compile $(LLAMA_FLAGS) --full-resources-only --validation-layer \
+	$(PYTHON) -B -m offline.compile $(LLAMA_FLAGS) $(SHAPE_ARGS) --full-resources-only --validation-layer \
 	    --kv-window 0 32 --output "$(LLAMA_VALIDATOR)"
 	$(PYTHON) -B -m offline.check $(LLAMA_FLAGS) --bundle "$(LLAMA_VALIDATOR)" \
 	    --core-counts 4 --shared-spm-mib 1 --samples $(SAMPLES)
@@ -93,7 +106,7 @@ llama-validator: target
 llama-dialogue: target
 	HF_HUB_OFFLINE=1 "$(LLAMA_PYTHON)" -B -m offline.llama_sequence \
 	    --data "$(CNPU_DATA_ROOT)/$(LLAMA)" --checkpoint "$(LLAMA_CHECKPOINT)" \
-	    --target "$(TARGET_JSON)" --limits "$(if $(SRAM_LIMITS),$(abspath $(SRAM_LIMITS)),$(BUILD_DIR)/resources.json)" \
+	    --target "$(TARGET_JSON)" $(or $(SRAM_ARGS),$(if $(wildcard $(BUILD_DIR)/resources.json),--limits "$(BUILD_DIR)/resources.json")) $(SHAPE_ARGS) \
 	    --scenario "$(LLAMA_SCENARIO)" --build "$(BUILD_DIR)/llama/dialogue"
 
 .PHONY: serve-app serve-pack serve-elf
@@ -101,10 +114,10 @@ serve-app: serve-pack serve-elf
 
 serve-pack: target
 	$(PYTHON) -B -m online.host.serve pack --build "$(BUILD_DIR)/serve" \
-	    --target "$(TARGET_JSON)" --data "$(CNPU_DATA_ROOT)" $(SRAM_ARGS)
+	    --target "$(TARGET_JSON)" --data "$(CNPU_DATA_ROOT)" $(SRAM_ARGS) $(SHAPE_ARGS)
 
 serve-elf: target
-	$(PYTHON) -B -m online.host.serve runtime --build "$(BUILD_DIR)/serve" --target "$(TARGET_JSON)"
+	$(PYTHON) -B -m online.host.serve runtime --build "$(BUILD_DIR)/serve" --target "$(TARGET_JSON)" $(SHAPE_ARGS)
 	$(MAKE) -C "$(CFOS)" app BUILD="$(BUILD_DIR)/serve/sdk" APP_ELF="$(BUILD_DIR)/serve/online/app.elf" \
 	    APP_SRCS="$(ONLINE_ROCKET)/serve.c $(ONLINE_ROCKET)/serve_registry.c $(ONLINE_ROCKET)/serve_scheduler.c $(ONLINE_ROCKET)/serve_llama.c $(ONLINE_ROCKET)/serve_llama_attention.c $(ONLINE_ROCKET)/llama_bind.c $(ONLINE_ROCKET)/membw.c $(ONLINE_ROCKET)/membw_bench.c $(ONLINE_ROCKET)/experiment.c $(ONLINE_ROCKET)/runtime.c firmware/string.c $(addprefix $(FDT)/,fdt.c fdt_ro.c fdt_addresses.c)" \
-	    APP_FLAGS="-DCNPU_SERVE -DLEASE_BYTES=1048576 -DVOCAB=128256 -I$(BUILD_DIR)/serve/online -I$(CHIPYARD_ROOT)/generators/cnpu/software/include -Ifirmware -isystem $(FDT) -Wno-sign-compare"
+	    APP_FLAGS="-DCNPU_ATTENTION_SHAPES=$(ATTENTION_SHAPES) -DCNPU_ATTENTION_PREFETCH=$(ATTENTION_PREFETCH) -DCNPU_ATTENTION_FUSE_DECODE=$(ATTENTION_FUSE_DECODE) -DCNPU_SERVE -DLEASE_BYTES=1048576 -DVOCAB=128256 -I$(BUILD_DIR)/serve/online -I$(CHIPYARD_ROOT)/generators/cnpu/software/include -Ifirmware -isystem $(FDT) -Wno-sign-compare"

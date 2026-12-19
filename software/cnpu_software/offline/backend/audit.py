@@ -8,7 +8,7 @@ from .mxu_run import decode_run, write_config
 
 
 def private_end(image, target, *, shared=False):
-    count, directory = read_header(image)
+    count, directory = read_header(image, target.program_tag)
     if shared:
         return 0
     peak = 0
@@ -33,7 +33,7 @@ def private_end(image, target, *, shared=False):
                 if op == VALUES["MXU_CFG"]:
                     index = arg & 255
                     write_config(strides, index, arg >> 8)
-                elif op == VALUES["MXU_RUN"]:
+                elif op == VALUES["MXU_RUN_SHAPED" if target.shaped else "MXU_RUN"]:
                     end = decode_run(target, strides, arg).end
                 elif op not in (VALUES["WAIT"], VALUES["WAIT_SHARED"], VALUES["POST"], VALUES["POST_SHARED"]):
                     raise ValueError(f"invalid MXU opcode {op:#x}")

@@ -16,7 +16,8 @@ def zero_fill(program, spans, *, reg=5):
             program.vector(VALUES["VST"], reg, min(length - first, lanes), address + 2 * first)
 
 
-def emit(program, offset, rows, cols, postprocess, *, first, last, residual=None, count=None, coalesce=False):
+def emit(program, offset, rows, cols, postprocess, *, first, last, residual=None, count=None, coalesce=False,
+         maximum_reg=0):
     def vector(opcode, dst, payload):
         program.vector(opcode, dst, cols, payload)
 
@@ -43,13 +44,13 @@ def emit(program, offset, rows, cols, postprocess, *, first, last, residual=None
     elif postprocess == "relu_max":
         for row in range(rows):
             if first and row == 0:
-                vector(VALUES["VLD"], 0, offset)
+                vector(VALUES["VLD"], maximum_reg, offset)
             else:
                 vector(VALUES["VLD"], 1, offset + row * cols * 2)
-                vector(VALUES["VMAX"], 0, 1 << 6)
+                vector(VALUES["VMAX"], maximum_reg, maximum_reg | (1 << 6))
         if last:
-            vector(VALUES["VMAX"], 0, 2 << 14)
-            vector(VALUES["VST"], 0, offset)
+            vector(VALUES["VMAX"], maximum_reg, maximum_reg | (2 << 14))
+            vector(VALUES["VST"], maximum_reg, offset)
     else:
         raise ValueError(f"unknown post-processing operation {postprocess}")
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .backend.kernels import rotary
+from .backend.kernels.streamed_matmul import SHAPED_WEIGHT_PANEL
 from .backend.target import align
 from .bundle import file_digest
 from .compile import compile_bundle
@@ -16,9 +17,10 @@ from .models import llama_3_2_1b as llama
 class ResidentWindows:
     constant_capacity = 64 * 1024
 
-    def __init__(self, source, target, limits, build):
+    def __init__(self, source, target, limits, build, *, shape_policy="fixed"):
         self.contract = source, target, limits
         self.build = build
+        self.shape_policy = shape_policy
         self.manifest = llama.read_manifest(source)
         self.stages = llama.lower(source, self.manifest, window=llama.Window(0, llama.TOKENS))
         self.prefill_stages = next(i + 1 for i, stage in enumerate(self.stages)
@@ -42,7 +44,8 @@ class ResidentWindows:
 
                 for stage in self.stages:
                     if stage.kind == "linear":
-                        stage.params[0].address(store, target.mxu_shape[1])
+                        stage.params[0].address(store, target.mxu_shape[1], shaped=target.shaped,
+                                                blocked=target.shaped and stage.cols % SHAPED_WEIGHT_PANEL == 0)
                     elif stage.kind == "rms_norm":
                         gamma = stage.params[0]
                         store(gamma.ljust(align(len(gamma), target.dma_beat), b"\0"))
@@ -78,7 +81,8 @@ class ResidentWindows:
             output = self.build / f"{tag}_{window.rows}_{int(window.emit_logits)}"
             bundle = compile_bundle("llama_3_2_1b", source, target, output, limits=limits,
                                     configurations={target.cores: (limits.shared_spm_pool_bytes,)},
-                                    window=window, resident_weights=self, runtime_context=runtime_context)
+                                    window=window, resident_weights=self, runtime_context=runtime_context,
+                                    shape_policy=self.shape_policy)
             self.windows[key] = output, bundle
         return self.windows[key]
 

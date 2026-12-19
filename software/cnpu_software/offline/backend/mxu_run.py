@@ -38,7 +38,8 @@ class Run:
 
 
 def decode_run(target, cfg, payload):
-    if not 0 <= payload < 1 << 54:
+    shaped = target.shaped
+    if not 0 <= payload < (3 << 54 if shaped else 1 << 54):
         raise ValueError("invalid MXU_RUN opcode or reserved bits")
     _, am, ak, bn, bk, shape, k, cp, mode, initial, ip, gp = cfg[:12]
     geometry = mode >> 6
@@ -58,7 +59,14 @@ def decode_run(target, cfg, payload):
             or init == 1 and initial % 2
             or init == 2 and ((initial | ip) % 4 or ip < cols * 4)):
         raise ValueError("invalid MXU_RUN configuration")
-    if geometry:
+    if shaped:
+        a_bytes, b_bytes = align(rows * 2, 64), align(cols * 2, 64)
+        if (geometry or packed or am != 2 or bn != 2 or (a | b | ak | bk) % 64
+                or ak < a_bytes or bk < b_bytes):
+            raise ValueError("invalid shaped operand layout")
+        a_spans = [(a, a + (k - 1) * ak + a_bytes)]
+        b_end = b + (k - 1) * bk + b_bytes
+    elif geometry:
         pixel = cfg[14]
         halo = (a, a + offsets[0], a + offsets[1])
         dw = geometry == 2
@@ -79,7 +87,7 @@ def decode_run(target, cfg, payload):
                 align(initial + (rows - 1) * ip + cols * 4, ir) if init == 2 else 0)
 
     def overlaps(start, end, beat):
-        return start // beat * beat < c_end and c < end
+        return start // beat * beat < (align(c_end, cw) if shaped else c_end) and (c // cw * cw if shaped else c) < end
 
     inplace = init == 2 and width == 4 and initial == c and ip == cp
     end = max(*(end for _, end in a_spans), b_end, align(c_end, cw), init_end)

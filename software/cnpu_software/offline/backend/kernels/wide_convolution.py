@@ -8,6 +8,12 @@ from . import epilogue, matmul
 
 def emit(program, weights, src, dst, *, hw, kernel, stride, padding, weight, bias, relu, tile, rgb=False):
     target = program.target
+    if target.shaped:
+        from . import shaped_convolution
+        shaped_convolution.emit(program, weights, src, dst, hw=hw, kernel=kernel, stride=stride,
+                                padding=padding, weight=weight, bias=bias, postprocess="relu" if relu else None,
+                                tile=tile, rgb=rgb)
+        return
     height, width = hw
     out_width = (width + 2 * padding - kernel) // stride + 1
     loaded_width = min(width, (out_width - 1) * stride + kernel - padding)
@@ -111,6 +117,11 @@ def emit(program, weights, src, dst, *, hw, kernel, stride, padding, weight, bia
 
 def downsample(program, weights, src, dst, *, hw, stride, weight, bias, tile):
     """Gather sampled pixels into private SPM and reuse them across output panels."""
+    if program.target.shaped:
+        from . import shaped_convolution
+        shaped_convolution.emit(program, weights, src, dst, hw=hw, kernel=1, stride=stride,
+                                padding=0, weight=weight, bias=bias, postprocess=None, tile=tile)
+        return
     target = program.target
     _, width = hw
     out_width = (width - 1) // stride + 1

@@ -9,7 +9,7 @@ import struct
 
 from offline.analyze import COLUMNS, analyze
 from offline.backend.audit import private_end
-from offline.backend.contract import PROGRAM_TAG, VALUES, write_c_header
+from offline.backend.contract import VALUES, write_c_header
 from offline.backend.resources import Limits, MIB
 from offline.backend.binder import ImageBinder, Lease, RELOCATION, physical_cores
 from offline.backend.program import DMA_BASE, DMA_DIM, ENTRY, EVENT, SHARED_BUS, SHARED_LOCAL, WEIGHTS, read_header
@@ -436,11 +436,11 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         defines["REQUEST_WORK_BYTES"] = request_work_bytes
     (directory / "assets.h").write_text("".join(f"#define {key} {value}u\n" for key, value in defines.items())
                                          + f"#define TARGET_CONTRACT_TAG UINT64_C({target.contract_tag:#x})\n")
-    write_c_header(directory / "cnpu_contract.h")
+    write_c_header(directory / "cnpu_contract.h", shaped=target.shaped)
     write_header(directory / "cnpu_wire.h")
     (directory / "input.bin").write_bytes(input_data)
     metadata = {
-        "program_tag": PROGRAM_TAG, "target_tag": target.contract_tag, "report_magic": MAGIC,
+        "program_tag": target.program_tag, "target_tag": target.contract_tag, "report_magic": MAGIC,
         "experiment": {"name": "static_partition" if solo is None else "single_model", "core_ratio": core_ratio, "repeat": repeat},
         "input_sha256": hashlib.sha256(input_data).hexdigest(),
         "resources": limits.record(), "resources_sha256": limits.digest(),

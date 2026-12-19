@@ -1,6 +1,6 @@
 """Stream packed weights through two private buffers and reuse input panels."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from math import ceil
 
@@ -10,17 +10,29 @@ from ..program import LD, MXU, SHARED_BUS, ST, WEIGHTS
 from ..target import align
 
 
+SHAPED_WEIGHT_PANEL = 64
+
+
 @dataclass
 class PackedWeight:
     matrix: np.ndarray
-    offset: int | None = None
+    offsets: dict = field(default_factory=dict, init=False)
 
-    def address(self, weights, lanes):
-        if self.offset is None:
+    def address(self, weights, lanes, *, shaped=False, blocked=False):
+        key = (lanes, shaped, blocked)
+        if key not in self.offsets:
             cols, depth = self.matrix.shape
-            data = np.ascontiguousarray(self.matrix.reshape(cols // lanes, lanes, depth).transpose(0, 2, 1))
-            self.offset = weights(memoryview(data).cast("B"), packed=True)
-        return self.offset
+            if blocked:
+                panel = SHAPED_WEIGHT_PANEL
+                # [N panel][K][N lane] gives each streamed DMA a contiguous range.
+                data = np.ascontiguousarray(self.matrix.reshape(cols // panel, panel, depth).transpose(0, 2, 1))
+            elif shaped:
+                data = np.zeros((depth, align(cols, 32)), dtype=self.matrix.dtype)
+                data[:, :cols] = self.matrix.T
+            else:
+                data = np.ascontiguousarray(self.matrix.reshape(cols // lanes, lanes, depth).transpose(0, 2, 1))
+            self.offsets[key] = weights(memoryview(data).cast("B"), packed=True)
+        return self.offsets[key]
 
 
 @dataclass(frozen=True)
@@ -82,6 +94,10 @@ def layout(target, rows, cols, depth, hbm_rows):
 
 def emit(program, weights, src, dst, tile, packed):
     target = program.target
+    if target.shaped:
+        from . import shaped_matmul
+        shaped_matmul.emit(program, weights, src, dst, tile, packed=packed)
+        return
     _, lanes, _ = target.mxu_shape
     rows = tile.row_stop - tile.row_start
     cols = tile.col_stop - tile.col_start
