@@ -62,7 +62,7 @@ class VCU128DualRocketCNPUSharedSPMConfig extends Config(
   new WithCNPU(CNPUConfigParams.vcu128SharedSPM) ++
   new DualRocketConfig)
 
-/** Four CNPU cores, two independent contexts, and eight SharedSPM slices on a 256-bit memory path. */
+/** Four shaped CNPU cores, two contexts, and eight SharedSPM slices on a 256-bit memory path. */
 class VCU128QuadCNPUSharedSPMConfig extends Config(
   new chipyard.harness.WithSimAXIMem ++
   new WithMemBWController(0x10068000L) ++
@@ -77,6 +77,7 @@ class VCU128QuadCNPUSharedSPMConfig extends Config(
     nCores = 4,
     nContexts = 2,
     mmioBytes = 0x8000,
+    mxu = cnpu.MXUConfig.reshape,
     spad = cnpu.ScratchpadParams(capacityBytes = 512 * 1024, nBanks = 16, bankWordBytes = 16),
     vpu = cnpu.VPUConfig(readBeatBytes = Some(32), writeBeatBytes = Some(32), regBeatBytes = 32,
       fp16AddLanes = 16, fp32AddLanes = 8, wideningAddLanes = 8,
@@ -87,8 +88,5 @@ class VCU128QuadCNPUSharedSPMConfig extends Config(
       capacityBytes = 4 * 1024 * 1024, nSlices = 8, beatBytes = 32)))) ++
   new VCU128DualRocketCNPUSharedSPMConfig)
 
-/** Four-core Verilator target for the reshape instruction profile. */
-class QuadShapedCNPUConfig extends Config(
-  new Config((site, here, up) => {
-    case cnpu.CNPUKey => up(cnpu.CNPUKey, site).map(_.copy(mxu = cnpu.MXUConfig.reshape))
-  }) ++ new VCU128QuadCNPUSharedSPMConfig)
+/** Equivalent configuration name used by the Verilator experiments. */
+class QuadShapedCNPUConfig extends VCU128QuadCNPUSharedSPMConfig

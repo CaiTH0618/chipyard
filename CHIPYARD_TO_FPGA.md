@@ -47,7 +47,7 @@ make -C "$cfos" all examples
 
 ## 改了硬件时
 
-当前板级 wrapper 对应 `VCU128QuadCNPUSharedSPMConfig`，有两个 Rocket hart、四个 CNPU 核和 256-bit ChipTop 内存 AXI。新 Config 可以沿用同一板级工程，只要与板级 wrapper 的 `ChipTop` 接口兼容，并保留 FBus、CFOS 启动和内存布局约定。板级综合顶层固定为 `xdma_chipyard_hbm_top`。
+板级导入使用 `VCU128QuadCNPUSharedSPMConfig`，与 Verilator 的 `QuadShapedCNPUConfig` 共用四核可形变配置。该配置有两个 Rocket hart、四个 CNPU 核和 256-bit ChipTop 内存 AXI。导入时检查 `ChipTop` 接口以及 FBus、CFOS 启动和内存布局。板级综合顶层固定为 `xdma_chipyard_hbm_top`。
 
 ### 生成并导入 RTL
 
