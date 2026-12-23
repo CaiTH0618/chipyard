@@ -1,0 +1,13 @@
+{
+  "hbm_rate": 2560,
+  "sram_profile": "default",
+  "config_version": 8,
+  "policy": "fifo",
+  "vision_execution": "dual",
+  "granularity": "request",
+  "core_masks": [
+    5,
+    10
+  ],
+  "shared_split_kib": "equal"
+}

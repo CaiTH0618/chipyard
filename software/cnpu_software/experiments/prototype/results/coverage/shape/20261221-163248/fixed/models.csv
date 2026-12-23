@@ -1,0 +1,5 @@
+model,profile,repeat,latency_ms,cycles,mask,shared_bytes,top1,reference,max_error
+llama_3_2_1b,default,0,18129.275,621964500,,,49784,49784,
+llama_3_2_1b,default,1,18135.056,622247544,,,49784,49784,
+llama_3_2_1b,default,2,18108.299,620958560,,,49784,49784,
+llama_3_2_1b,default,3,18088.258,619941774,,,49784,49784,

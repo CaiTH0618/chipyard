@@ -1,0 +1,2 @@
+scenario,sram_profile,private_bytes_per_core,shared_pool_bytes,supported,scope,rate,bus_cycles,read_bytes,write_bytes,read_limited_cycles,write_limited_cycles,observed_bytes_per_kcycle,model_1,mask_1,lease_bytes_1,lease_offset_1,event_base_1,model_2,mask_2,lease_bytes_2,lease_offset_2,event_base_2
+pair,private-256k-pool-512k,262144,524288,True,full_scenario,512,22961337411,9578149440,1303016512,19287338259,3866138987,473.89077374853616,pointnet,1,524288,0,0,vit_b_16,14,0,0,16

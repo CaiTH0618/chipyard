@@ -1,0 +1,26 @@
+[
+  {
+    "at_ms": 0,
+    "op": "infer",
+    "model": "vit_b_16",
+    "sample": 0
+  },
+  {
+    "at_ms": 50,
+    "op": "infer",
+    "model": "vit_b_16",
+    "sample": 0
+  },
+  {
+    "at_ms": 400,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 2700,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  }
+]

@@ -1,0 +1,10 @@
+repeats,shape,profile,mode,policy,mean_s,pointnet_s,mobilenet_s,duration_s,requests_per_s,met,pointnet_met,mobilenet_met,pointnet_arrived_during_long,paused_requests,paused_s,max_send_lag_s,top1_matches
+1,adaptive,default,dual,sjf,4.159164,3.110659,6.256175,51.873667,0.462662,8,0,8,16,0,0.0,0.003448,24
+3,adaptive,default,serial,fifo,4.277061,3.748451,5.334282,51.585829,0.465244,8,0,8,16,0,0.0,0.003557,24
+3,adaptive,default,serial,sjf,3.215537,1.96741,5.711247,51.586781,0.465235,16,8,8,16,8,3.01815,0.002497,24
+3,adaptive,private-384k,serial,fifo,4.593101,4.081724,5.615857,51.937657,0.462092,8,0,8,16,0,0.0,0.003631,24
+3,adaptive,private-384k,serial,sjf,3.45154,2.164292,6.026037,51.936712,0.462101,16,8,8,16,8,3.291749,0.002162,24
+3,fixed,default,serial,fifo,11.315773,10.849083,12.249153,63.920748,0.375465,5,0,5,16,0,0.0,0.004016,24
+3,fixed,default,serial,sjf,5.893649,2.001737,13.677474,63.902567,0.375572,12,8,4,16,6,3.488561,0.003685,24
+3,fixed,private-384k,serial,fifo,13.368293,12.931794,14.241291,67.656022,0.354736,4,0,4,16,0,0.0,0.004189,24
+3,fixed,private-384k,serial,sjf,7.002307,2.523662,15.959947,67.616332,0.354944,8,5,3,16,6,3.92354,0.004043,24

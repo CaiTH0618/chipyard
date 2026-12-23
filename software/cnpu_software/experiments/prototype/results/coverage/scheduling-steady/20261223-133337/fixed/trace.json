@@ -1,0 +1,188 @@
+[
+  {
+    "op": "chat",
+    "at_ms": 0,
+    "tokens": [
+      32,
+      9282,
+      8216,
+      389,
+      279,
+      13962,
+      7576,
+      9499,
+      11,
+      10160,
+      4732,
+      11,
+      323,
+      53958,
+      1475,
+      6596,
+      13,
+      578,
+      12074,
+      1005,
+      279,
+      892,
+      4101,
+      311,
+      9616,
+      279,
+      4787,
+      1603,
+      323,
+      1306,
+      264
+    ],
+    "session": 0,
+    "max_tokens": 1
+  },
+  {
+    "at_ms": 1100,
+    "op": "infer",
+    "model": "vit_b_16",
+    "sample": 0
+  },
+  {
+    "at_ms": 2700,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 13000,
+    "op": "infer",
+    "model": "resnet50",
+    "sample": 0
+  },
+  {
+    "at_ms": 21000,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 22000,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 29000,
+    "op": "infer",
+    "model": "resnet50",
+    "sample": 0
+  },
+  {
+    "at_ms": 31000,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 38000,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 40000,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "op": "chat",
+    "at_ms": 56000,
+    "tokens": [
+      32,
+      9282,
+      8216,
+      389,
+      279,
+      13962,
+      7576,
+      9499,
+      11,
+      10160,
+      4732,
+      11,
+      323,
+      53958,
+      1475,
+      6596,
+      13,
+      578,
+      12074,
+      1005,
+      279,
+      892,
+      4101,
+      311,
+      9616,
+      279,
+      4787,
+      1603,
+      323,
+      1306,
+      264
+    ],
+    "session": 1,
+    "max_tokens": 1
+  },
+  {
+    "at_ms": 57100,
+    "op": "infer",
+    "model": "vit_b_16",
+    "sample": 0
+  },
+  {
+    "at_ms": 58700,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 69000,
+    "op": "infer",
+    "model": "resnet50",
+    "sample": 0
+  },
+  {
+    "at_ms": 77000,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 78000,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 85000,
+    "op": "infer",
+    "model": "resnet50",
+    "sample": 0
+  },
+  {
+    "at_ms": 87000,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 94000,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 96000,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  }
+]

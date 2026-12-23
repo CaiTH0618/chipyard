@@ -1,0 +1,4 @@
+profile,pointnet_kib,resnet_kib,seconds,pointnet_count,resnet_count,combined_per_s,pointnet_per_s,resnet_per_s,common_pct
+private-384k,0,0,92.276657,28,8,0.390131,0.32337,0.08674,85.54211
+default,256,768,101.897351,31,8,0.382738,0.320286,0.0785,86.897034
+default,512,512,99.550126,39,8,0.472124,0.4093,0.080364,87.256025

@@ -1,0 +1,98 @@
+[
+  {
+    "at_ms": 3405,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 4457,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 8101,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 11346,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 15289,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 20438,
+    "op": "infer",
+    "model": "vit_b_16",
+    "sample": 0
+  },
+  {
+    "at_ms": 20940,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 26373,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 28453,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 51568,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 58995,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 64361,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 65674,
+    "op": "infer",
+    "model": "vit_b_16",
+    "sample": 0
+  },
+  {
+    "at_ms": 66164,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 66397,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 74500,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  }
+]

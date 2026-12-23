@@ -1,0 +1,156 @@
+{
+  "id": 12,
+  "dispatch_order": 12,
+  "result": [
+    {
+      "magic": 2778029006694658271,
+      "run_id": 4,
+      "load_cycles": 0,
+      "total_cycles": 5252199962,
+      "load_writes": 0,
+      "done": 1,
+      "error": 0,
+      "failed_case": 4294967295,
+      "status": 0,
+      "cause": 0,
+      "member": 0,
+      "subprogram": 0,
+      "pc": 0,
+      "failed_phase": 0,
+      "sram": {
+        "profile": "private-384k",
+        "restored_profile": "default",
+        "private_spad_bytes_per_core": 393216,
+        "shared_spm_pool_bytes": 0,
+        "shared_spm_lease_sizes_bytes": [
+          0
+        ]
+      },
+      "hbm": {
+        "supported": true,
+        "rate": 2560,
+        "restored_rate": 0,
+        "scope": "sum_of_scenarios",
+        "bus_cycles": 5252196955,
+        "read_bytes": 5318008384,
+        "write_bytes": 1087644416,
+        "read_limited_cycles": 1686822567,
+        "write_limited_cycles": 432509726,
+        "observed_bytes_per_kcycle": 1219.6139739013272
+      },
+      "request": {
+        "kind": "vision",
+        "case": "pair",
+        "models": [
+          "resnet50",
+          "vit_b_16"
+        ],
+        "matrix": false,
+        "warmup": 1,
+        "iterations": 2,
+        "core_ratio": "2:2",
+        "quota_kib": [
+          0,
+          0
+        ],
+        "hbm_rate": 2560,
+        "sram_profile": "private-384k"
+      }
+    },
+    [
+      {
+        "name": "pair",
+        "window_cycles": 3427615083,
+        "device_cycles": 4094451001,
+        "bind_cycles": 2710555149,
+        "lease_cycles": 0,
+        "submit_cycles": 23917,
+        "ack_cycles": 8461,
+        "window_segments": 88,
+        "patch_writes": 562638,
+        "streams": {
+          "resnet50": {
+            "completed_iters": 6,
+            "completed_segs": 40,
+            "first_done_cycle": 661096036,
+            "last_done_cycle": 3149978951,
+            "hash_mismatches": 0,
+            "avg_iter_cycles": 497776583.0,
+            "solo_iter_cycles": null,
+            "relative_throughput": null
+          },
+          "vit_b_16": {
+            "completed_iters": 2,
+            "completed_segs": 48,
+            "first_done_cycle": 1613729797,
+            "last_done_cycle": 3427548131,
+            "hash_mismatches": 0,
+            "avg_iter_cycles": 1813818334.0,
+            "solo_iter_cycles": null,
+            "relative_throughput": null
+          }
+        },
+        "device_pct": 119.45480755138806,
+        "bind_pct": 79.07991659984185,
+        "lease_pct": 0.0,
+        "submit_pct": 0.0006977737995909035,
+        "ack_pct": 0.00024684802100341323,
+        "resources": [
+          {
+            "resnet50": {
+              "mask": 5,
+              "lease_offset": 0,
+              "lease_bytes": 0,
+              "lease_mib": 0.0,
+              "event_base": 0
+            },
+            "vit_b_16": {
+              "mask": 10,
+              "lease_offset": 0,
+              "lease_bytes": 0,
+              "lease_mib": 0.0,
+              "event_base": 16
+            }
+          }
+        ],
+        "phases": [],
+        "switch_costs": null,
+        "scores": {
+          "resnet50": {
+            "top1": 0,
+            "reference_top1": 0,
+            "mae": 0.00013853079080581665,
+            "max_error": 0.0009765625,
+            "finite": true,
+            "solo_bytes_match": null
+          },
+          "vit_b_16": {
+            "top1": 0,
+            "reference_top1": 0,
+            "mae": 0.00047726380825042727,
+            "max_error": 0.002685546875,
+            "finite": true,
+            "solo_bytes_match": null
+          }
+        },
+        "logits_sha256": {
+          "resnet50": "cf2e972d89fc765971392c8fef944c7cf1926e8707265244585b94d40c79cf60",
+          "vit_b_16": "ca5b936a8f100ed6251096b2c654335ddc5f1204505ffeaeb8517195215b3ce8"
+        },
+        "weighted_speedup": null,
+        "hbm": {
+          "supported": true,
+          "scope": "full_scenario",
+          "rate": 2560,
+          "bus_cycles": 5252196955,
+          "read_bytes": 5318008384,
+          "write_bytes": 1087644416,
+          "read_limited_cycles": 1686822567,
+          "write_limited_cycles": 432509726,
+          "observed_bytes_per_kcycle": 1219.6139739013272
+        }
+      }
+    ]
+  ],
+  "elapsed_seconds": 105.21903943014331
+}

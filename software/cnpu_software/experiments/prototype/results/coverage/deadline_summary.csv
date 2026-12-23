@@ -1,0 +1,9 @@
+rounds,shape,profile,policy,mean_s,met,previous_limits_met,elapsed_s,overlapping_arrivals,max_send_lag_s
+1,adaptive,private-256k-pool-512k,fifo,14.961044,6,3,113.213024,18,0.009717
+3,adaptive,private-256k-pool-512k,sjf,8.718257,21,12,113.19999,18,0.009981
+1,adaptive,private-384k,fifo,15.093164,6,3,113.405617,18,0.009446
+3,adaptive,private-384k,sjf,9.189614,18,12,113.404525,18,0.010084
+1,fixed,private-256k-pool-512k,fifo,24.903224,4,0,131.401481,20,0.009248
+1,fixed,private-256k-pool-512k,sjf,14.169303,11,8,131.317777,20,0.009675
+1,fixed,private-384k,fifo,27.278623,3,0,135.168708,20,0.009005
+1,fixed,private-384k,sjf,14.991353,13,8,135.081617,20,0.008954

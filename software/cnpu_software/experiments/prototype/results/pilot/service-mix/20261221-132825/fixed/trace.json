@@ -1,0 +1,146 @@
+[
+  {
+    "at_ms": 0,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 900,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 3400,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 6500,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 7400,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 9900,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 13000,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 13900,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 16400,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 19500,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 20400,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 22900,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 26000,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 26900,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 29400,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 32500,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 33400,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 35900,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 39000,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 39900,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 42400,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 45500,
+    "op": "infer",
+    "model": "mobilenet_v2",
+    "sample": 0
+  },
+  {
+    "at_ms": 46400,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  },
+  {
+    "at_ms": 48900,
+    "op": "infer",
+    "model": "pointnet",
+    "sample": 0
+  }
+]

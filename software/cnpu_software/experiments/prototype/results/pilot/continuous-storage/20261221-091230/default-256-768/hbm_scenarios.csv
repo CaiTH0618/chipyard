@@ -1,0 +1,2 @@
+scenario,sram_profile,private_bytes_per_core,shared_pool_bytes,supported,scope,rate,bus_cycles,read_bytes,write_bytes,read_limited_cycles,write_limited_cycles,observed_bytes_per_kcycle,model_1,mask_1,lease_bytes_1,lease_offset_1,event_base_1,model_2,mask_2,lease_bytes_2,lease_offset_2,event_base_2
+pair,default,131072,1048576,True,full_scenario,1280,5571665581,2514084480,761763520,1520897137,494609173,587.9477065477523,pointnet,1,262144,0,0,mobilenet_v2,14,786432,262144,16

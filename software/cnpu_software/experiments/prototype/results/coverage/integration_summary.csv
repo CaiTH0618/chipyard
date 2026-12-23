@@ -1,0 +1,5 @@
+scenario,count,off_s,single,single_s,pair,pair_s,full_s,met,overlap,vs_off_pct,vs_single_pct,vs_pair_pct
+vision-poisson,16,8.162007,schedule,5.900517,shape+schedule,4.416246,4.383749,14,7,46.2908,25.705681,0.735846
+compact-periodic,18,8.048134,shape,5.830227,shape+schedule,4.542306,4.79184,15,15,40.460234,17.810395,-5.493565
+mixed-chat,19,9.805141,schedule,5.254138,shape+schedule,3.942439,3.955282,19,13,59.661138,24.720622,-0.325772
+mixed-capped,19,31.799713,schedule,12.852583,shape+schedule,10.42622,10.128224,15,17,68.149952,21.196976,2.858148

@@ -1,0 +1,160 @@
+{
+  "id": 14,
+  "dispatch_order": 14,
+  "result": [
+    {
+      "magic": 2778029006694658271,
+      "run_id": 4,
+      "load_cycles": 0,
+      "total_cycles": 5117398135,
+      "load_writes": 0,
+      "done": 1,
+      "error": 0,
+      "failed_case": 4294967295,
+      "status": 0,
+      "cause": 0,
+      "member": 0,
+      "subprogram": 0,
+      "pc": 0,
+      "failed_phase": 0,
+      "sram": {
+        "profile": "default",
+        "restored_profile": "default",
+        "private_spad_bytes_per_core": 131072,
+        "shared_spm_pool_bytes": 1048576,
+        "shared_spm_lease_sizes_bytes": [
+          0,
+          262144,
+          524288,
+          786432,
+          1048576
+        ]
+      },
+      "hbm": {
+        "supported": true,
+        "rate": 2560,
+        "restored_rate": 0,
+        "scope": "sum_of_scenarios",
+        "bus_cycles": 5117395637,
+        "read_bytes": 5580121536,
+        "write_bytes": 970933248,
+        "read_limited_cycles": 1766211486,
+        "write_limited_cycles": 404635991,
+        "observed_bytes_per_kcycle": 1280.154056613153
+      },
+      "request": {
+        "kind": "vision",
+        "case": "pair",
+        "models": [
+          "resnet50",
+          "vit_b_16"
+        ],
+        "matrix": false,
+        "warmup": 1,
+        "iterations": 2,
+        "core_ratio": "2:2",
+        "quota_kib": [
+          0,
+          1024
+        ],
+        "hbm_rate": 2560,
+        "sram_profile": "default"
+      }
+    },
+    [
+      {
+        "name": "pair",
+        "window_cycles": 3253431180,
+        "device_cycles": 3675114850,
+        "bind_cycles": 2570413192,
+        "lease_cycles": 0,
+        "submit_cycles": 29189,
+        "ack_cycles": 7905,
+        "window_segments": 83,
+        "patch_writes": 631122,
+        "streams": {
+          "resnet50": {
+            "completed_iters": 5,
+            "completed_segs": 35,
+            "first_done_cycle": 887398242,
+            "last_done_cycle": 3053902344,
+            "hash_mismatches": 0,
+            "avg_iter_cycles": 541626025.5,
+            "solo_iter_cycles": null,
+            "relative_throughput": null
+          },
+          "vit_b_16": {
+            "completed_iters": 2,
+            "completed_segs": 48,
+            "first_done_cycle": 1626083190,
+            "last_done_cycle": 3253380115,
+            "hash_mismatches": 0,
+            "avg_iter_cycles": 1627296925.0,
+            "solo_iter_cycles": null,
+            "relative_throughput": null
+          }
+        },
+        "device_pct": 112.96119839854734,
+        "bind_pct": 79.00622603610752,
+        "lease_pct": 0.0,
+        "submit_pct": 0.000897175885552311,
+        "ack_pct": 0.00024297424972732941,
+        "resources": [
+          {
+            "resnet50": {
+              "mask": 5,
+              "lease_offset": 0,
+              "lease_bytes": 0,
+              "lease_mib": 0.0,
+              "event_base": 0
+            },
+            "vit_b_16": {
+              "mask": 10,
+              "lease_offset": 0,
+              "lease_bytes": 1048576,
+              "lease_mib": 1.0,
+              "event_base": 16
+            }
+          }
+        ],
+        "phases": [],
+        "switch_costs": null,
+        "scores": {
+          "resnet50": {
+            "top1": 0,
+            "reference_top1": 0,
+            "mae": 0.00013853079080581665,
+            "max_error": 0.0009765625,
+            "finite": true,
+            "solo_bytes_match": null
+          },
+          "vit_b_16": {
+            "top1": 0,
+            "reference_top1": 0,
+            "mae": 0.00047726380825042727,
+            "max_error": 0.002685546875,
+            "finite": true,
+            "solo_bytes_match": null
+          }
+        },
+        "logits_sha256": {
+          "resnet50": "cf2e972d89fc765971392c8fef944c7cf1926e8707265244585b94d40c79cf60",
+          "vit_b_16": "ca5b936a8f100ed6251096b2c654335ddc5f1204505ffeaeb8517195215b3ce8"
+        },
+        "weighted_speedup": null,
+        "hbm": {
+          "supported": true,
+          "scope": "full_scenario",
+          "rate": 2560,
+          "bus_cycles": 5117395637,
+          "read_bytes": 5580121536,
+          "write_bytes": 970933248,
+          "read_limited_cycles": 1766211486,
+          "write_limited_cycles": 404635991,
+          "observed_bytes_per_kcycle": 1280.154056613153
+        }
+      }
+    ]
+  ],
+  "elapsed_seconds": 102.51952591910958
+}

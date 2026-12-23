@@ -1,0 +1,6 @@
+{
+  "pointnet": 4,
+  "mobilenet_v2": 9,
+  "resnet50": 30,
+  "vit_b_16": 25
+}

@@ -1,0 +1,13 @@
+{
+  "hbm_rate": 1280,
+  "sram_profile": "private-384k",
+  "config_version": 2,
+  "policy": "sjf",
+  "vision_execution": "serial",
+  "granularity": "subgraph",
+  "core_masks": [
+    11,
+    4
+  ],
+  "shared_split_kib": "equal"
+}
