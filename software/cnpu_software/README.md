@@ -164,8 +164,10 @@ Quad smoke 通过 AXI 同时提交两个上下文，检查事件依赖、输出�
 
 ### 可形变四核的软件回放
 
-通过 `CNPU_CONFIG=QuadShapedCNPUConfig` 导出新版目标。默认产物写入
-`build/cnpu_software/QuadShapedCNPUConfig`，程序和资产保留独立的目标签名。
+默认的板级配置 `VCU128QuadCNPUSharedSPMConfig` 与 Verilator 的
+`QuadShapedCNPUConfig` 使用相同的可形变硬件和目标签名。默认构建产物写入
+`build/cnpu_software`，显式选择 Verilator 配置名时写入其同名子目录。
+旧版 4×8×4 硬件的程序包需重新编译后再用于新版 bitstream。
 
 ```bash
 make -C software/cnpu_software compile CNPU_CONFIG=QuadShapedCNPUConfig MODEL=pointnet
@@ -186,8 +188,9 @@ make -C tests/vcu128_cnpu_mxu_run shaped-attention CONFIG=QuadShapedCNPUConfig \
 新版目标上的 `MXU_SHAPES=fixed` 固定所有编译器生成的 MXU 指令为
 8×16×1，`MXU_SHAPES=adaptive` 为每条指令在三档间选择。该变量也为
 `serve-app` 同步选择 Rocket 注意力生成器的默认策略。两种策略共享 RTL，
-默认的自适应资产输出到 `QuadShapedCNPUConfig/adaptive`。两个模式都启用
-相同的算子优化。可用 `offline.compile --no-shaped-pipeline` 编译优化前的对照。
+板级配置的自适应资产输出到 `build/cnpu_software/adaptive`。自适应编译还会为
+适合的算子调整分块和数据复用。可用 `offline.compile --no-shaped-pipeline` 关闭
+可形变阵列的流水优化。
 
 ```bash
 make -C software/cnpu_software compile CNPU_CONFIG=QuadShapedCNPUConfig \

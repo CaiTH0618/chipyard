@@ -1,5 +1,5 @@
 """Geometry exported by the Quad Scala configuration."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 
 from .contract import PROGRAM_TAG, SHAPED_PROGRAM_TAG, SHAPES, fingerprint
@@ -11,7 +11,7 @@ def align(size, alignment):
 
 @dataclass(frozen=True)
 class Target:
-    config: str
+    config: str = field(compare=False)
     cores: int
     spad_bytes: int
     dma_beat: int
@@ -39,11 +39,14 @@ class Target:
 
     @property
     def shaped(self):
-        return self.config == "QuadShapedCNPUConfig"
+        return self.program_tag == SHAPED_PROGRAM_TAG
 
     @classmethod
     def from_record(cls, record):
-        if (record.get("program_tag") != (SHAPED_PROGRAM_TAG if record.get("config") == "QuadShapedCNPUConfig" else PROGRAM_TAG) or type(record.get("contract_tag")) is not int
+        program_tag = record.get("program_tag")
+        if (program_tag not in (PROGRAM_TAG, SHAPED_PROGRAM_TAG)
+                or (record.get("config") == "QuadShapedCNPUConfig" and program_tag != SHAPED_PROGRAM_TAG)
+                or type(record.get("contract_tag")) is not int
                 or not 0 < record["contract_tag"] < 1 << 64):
             raise ValueError("incompatible CNPU target description; regenerate it with make target")
         target = cls(**{**record, "mxu_shape": tuple(record["mxu_shape"]),

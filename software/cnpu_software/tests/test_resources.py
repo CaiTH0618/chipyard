@@ -8,6 +8,7 @@ import unittest
 from cnpu_fixtures import quad
 from offline.backend.audit import private_end
 from offline.backend.binder import Lease
+from offline.backend.contract import SHAPED_PROGRAM_TAG, SHAPES
 from offline.backend.program import LD, WORK, Program
 from offline.backend.resources import KIB, MIB, Limits, mib_bytes
 from offline.backend.target import Target
@@ -17,6 +18,16 @@ from online.host.runner import default_cases
 
 
 class SoftwareSRAM(unittest.TestCase):
+    def test_board_and_verilator_use_the_same_shaped_target(self):
+        legacy = quad()
+        board = replace(legacy, mxu_shape=SHAPES[0], program_tag=SHAPED_PROGRAM_TAG)
+        board = replace(board, contract_tag=board.fingerprint())
+        verilator = replace(board, config="QuadShapedCNPUConfig")
+        self.assertTrue(Target.from_record(asdict(board)).shaped)
+        self.assertEqual(Target.from_record(asdict(board)), Target.from_record(asdict(verilator)))
+        self.assertFalse(Target.from_record(asdict(legacy)).shaped)
+        self.assertNotEqual(board, legacy)
+
     def test_package_requires_current_target_and_resource_profile(self):
         target = quad()
         other = replace(target, hbm_bytes=target.hbm_bytes // 2)
