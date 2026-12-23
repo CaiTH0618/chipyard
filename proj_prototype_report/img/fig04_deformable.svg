@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160mm" height="104.0mm" viewBox="0 0 1600 1040" font-family="Source Han Serif SC,serif" fill="#202d38">
+<rect x="0" y="0" width="1600" height="1040" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="105" y="62.52" text-anchor="start" font-size="28" font-weight="400" fill="#202d38">算子执行加速比</text>
+<path d="M105 407.0 L1540 407.0" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="91" y="415.5" text-anchor="end" font-size="25" font-weight="400" fill="#4e5b66">0.0</text>
+<path d="M105 353.6666666666667 L1540 353.6666666666667" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="91" y="362.1666666666667" text-anchor="end" font-size="25" font-weight="400" fill="#4e5b66">0.5</text>
+<path d="M105 300.3333333333333 L1540 300.3333333333333" fill="none" stroke="#4e5b66" stroke-width="1.8" stroke-dasharray="7 5"/>
+<text x="91" y="308.8333333333333" text-anchor="end" font-size="25" font-weight="400" fill="#4e5b66">1.0</text>
+<path d="M105 247.0 L1540 247.0" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="91" y="255.5" text-anchor="end" font-size="25" font-weight="400" fill="#4e5b66">1.5</text>
+<path d="M105 193.66666666666666 L1540 193.66666666666666" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="91" y="202.16666666666666" text-anchor="end" font-size="25" font-weight="400" fill="#4e5b66">2.0</text>
+<path d="M105 140.33333333333331 L1540 140.33333333333331" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="91" y="148.83333333333331" text-anchor="end" font-size="25" font-weight="400" fill="#4e5b66">2.5</text>
+<path d="M105 87.0 L1540 87.0" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="91" y="95.5" text-anchor="end" font-size="25" font-weight="400" fill="#4e5b66">3.0</text>
+<path d="M105 87 L105 407" fill="none" stroke="#202d38" stroke-width="1.5" stroke-dasharray="none"/>
+<path d="M105 407 L1540 407" fill="none" stroke="#202d38" stroke-width="1.5" stroke-dasharray="none"/>
+<rect x="142.72222222222223" y="113.98439586781575" width="84" height="293.01560413218425" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="134.72222222222223" y="79.98439586781575" width="100" height="30" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="184.72222222222223" y="103.82439586781575" text-anchor="middle" font-size="26" font-weight="400" fill="#202d38">2.747×</text>
+<text x="184.72222222222223" y="448.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">PointNet</text>
+<text x="184.72222222222223" y="476.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">卷积-激活-池化</text>
+<rect x="302.1666666666667" y="254.24438866591282" width="84" height="152.75561133408718" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="294.1666666666667" y="220.24438866591282" width="100" height="30" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="344.1666666666667" y="244.08438866591283" text-anchor="middle" font-size="26" font-weight="400" fill="#202d38">1.432×</text>
+<text x="344.1666666666667" y="448.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">ResNet50</text>
+<text x="344.1666666666667" y="476.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">3×3 卷积</text>
+<rect x="461.61111111111114" y="263.73224620010876" width="84" height="143.26775379989127" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="453.61111111111114" y="229.73224620010876" width="100" height="30" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="503.61111111111114" y="253.57224620010876" text-anchor="middle" font-size="26" font-weight="400" fill="#202d38">1.343×</text>
+<text x="503.61111111111114" y="448.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">MobileNetV2</text>
+<text x="503.61111111111114" y="476.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">1×1 卷积</text>
+<rect x="621.0555555555557" y="291.47364413601065" width="84" height="115.52635586398938" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="613.0555555555557" y="257.47364413601065" width="100" height="30" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="663.0555555555557" y="281.3136441360106" text-anchor="middle" font-size="26" font-weight="400" fill="#202d38">1.083×</text>
+<text x="663.0555555555557" y="448.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">PointNet</text>
+<text x="663.0555555555557" y="476.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">批量矩阵乘</text>
+<rect x="780.5" y="292.52740050003376" width="84" height="114.47259949996621" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="772.5" y="258.52740050003376" width="100" height="30" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="822.5" y="282.36740050003374" text-anchor="middle" font-size="26" font-weight="400" fill="#202d38">1.073×</text>
+<text x="822.5" y="448.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">PointNet</text>
+<text x="822.5" y="476.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">全连接</text>
+<rect x="939.9444444444446" y="292.6556198326046" width="84" height="114.3443801673954" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="931.9444444444446" y="258.6556198326046" width="100" height="30" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="981.9444444444446" y="282.4956198326046" text-anchor="middle" font-size="26" font-weight="400" fill="#202d38">1.072×</text>
+<text x="981.9444444444446" y="448.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">MobileNetV2</text>
+<text x="981.9444444444446" y="476.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">深度可分离卷积</text>
+<rect x="1099.388888888889" y="293.2336361006324" width="84" height="113.76636389936762" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="1091.388888888889" y="259.2336361006324" width="100" height="30" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="1141.388888888889" y="283.07363610063237" text-anchor="middle" font-size="26" font-weight="400" fill="#202d38">1.067×</text>
+<text x="1141.388888888889" y="448.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">ViT-B/16</text>
+<text x="1141.388888888889" y="476.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">全连接</text>
+<rect x="1258.8333333333335" y="294.17081191447187" width="84" height="112.82918808552814" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="1250.8333333333335" y="260.17081191447187" width="100" height="30" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="1300.8333333333335" y="284.01081191447184" text-anchor="middle" font-size="26" font-weight="400" fill="#202d38">1.058×</text>
+<text x="1300.8333333333335" y="448.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">Llama 3.2 1B</text>
+<text x="1300.8333333333335" y="476.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">线性投影</text>
+<rect x="1418.2777777777778" y="298.7771102113106" width="84" height="108.22288978868939" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="1410.2777777777778" y="264.7771102113106" width="100" height="30" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="1460.2777777777778" y="288.6171102113106" text-anchor="middle" font-size="26" font-weight="400" fill="#202d38">1.015×</text>
+<text x="1460.2777777777778" y="448.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">ViT-B/16</text>
+<text x="1460.2777777777778" y="476.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">自注意力</text>
+<text x="800" y="522.9" text-anchor="middle" font-size="35" font-weight="700" fill="#202d38">（1）可形变计算阵列相对固定阵列的算子执行加速比</text>
+<path d="M52 550 L1548 550" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="105" y="583.52" text-anchor="start" font-size="28" font-weight="400" fill="#202d38">模型请求加速比</text>
+<path d="M105 928.0 L1540 928.0" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="91" y="936.5" text-anchor="end" font-size="25" font-weight="400" fill="#4e5b66">0.0</text>
+<path d="M105 831.030303030303 L1540 831.030303030303" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="91" y="839.530303030303" text-anchor="end" font-size="25" font-weight="400" fill="#4e5b66">0.5</text>
+<path d="M105 734.060606060606 L1540 734.060606060606" fill="none" stroke="#4e5b66" stroke-width="1.8" stroke-dasharray="7 5"/>
+<text x="91" y="742.560606060606" text-anchor="end" font-size="25" font-weight="400" fill="#4e5b66">1.0</text>
+<path d="M105 637.0909090909091 L1540 637.0909090909091" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="91" y="645.5909090909091" text-anchor="end" font-size="25" font-weight="400" fill="#4e5b66">1.5</text>
+<path d="M105 608 L105 928" fill="none" stroke="#202d38" stroke-width="1.5" stroke-dasharray="none"/>
+<path d="M105 928 L1540 928" fill="none" stroke="#202d38" stroke-width="1.5" stroke-dasharray="none"/>
+<rect x="184.5" y="644.8175902394238" width="128" height="283.1824097605762" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="193.5" y="606.8175902394238" width="110" height="32" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="248.5" y="632.6775902394238" text-anchor="middle" font-size="29" font-weight="400" fill="#202d38">1.460×</text>
+<text x="248.5" y="971.52" text-anchor="middle" font-size="28" font-weight="400" fill="#202d38">PointNet</text>
+<rect x="471.5" y="665.3067102052478" width="128" height="262.6932897947522" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="480.5" y="627.3067102052478" width="110" height="32" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="535.5" y="653.1667102052478" text-anchor="middle" font-size="29" font-weight="400" fill="#202d38">1.355×</text>
+<text x="535.5" y="971.52" text-anchor="middle" font-size="28" font-weight="400" fill="#202d38">MobileNetV2</text>
+<rect x="758.5" y="711.0999867794588" width="128" height="216.90001322054118" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="767.5" y="673.0999867794588" width="110" height="32" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="822.5" y="698.9599867794589" text-anchor="middle" font-size="29" font-weight="400" fill="#202d38">1.118×</text>
+<text x="822.5" y="971.52" text-anchor="middle" font-size="28" font-weight="400" fill="#202d38">ResNet50</text>
+<rect x="1045.5" y="729.4009495891197" width="128" height="198.59905041088032" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="1054.5" y="691.4009495891197" width="110" height="32" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="1109.5" y="717.2609495891197" text-anchor="middle" font-size="29" font-weight="400" fill="#202d38">1.024×</text>
+<text x="1109.5" y="971.52" text-anchor="middle" font-size="28" font-weight="400" fill="#202d38">ViT-B/16</text>
+<rect x="1332.5" y="729.2945971869963" width="128" height="198.7054028130038" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="1341.5" y="691.2945971869963" width="110" height="32" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="1396.5" y="717.1545971869963" text-anchor="middle" font-size="29" font-weight="400" fill="#202d38">1.025×</text>
+<text x="1396.5" y="971.52" text-anchor="middle" font-size="28" font-weight="400" fill="#202d38">Llama 3.2 1B</text>
+<text x="800" y="1015.9" text-anchor="middle" font-size="35" font-weight="700" fill="#202d38">（2）可形变计算阵列相对固定阵列的模型请求加速比</text>
+</svg>

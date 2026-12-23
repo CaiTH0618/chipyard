@@ -1,0 +1,198 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160mm" height="153.06666666666666mm" viewBox="0 0 1500 1435" font-family="Source Han Serif SC,serif" fill="#202d38">
+<rect x="0" y="0" width="1500" height="1435" fill="white" stroke="#202d38" stroke-width="0"/>
+<rect x="10" y="10" width="1480" height="452" fill="white" stroke="#202d38" stroke-width="3.4"/>
+<text x="750" y="59.22" text-anchor="middle" font-size="33" font-weight="700" fill="black">离线模型编排程序</text>
+<text x="1455" y="56.16" text-anchor="end" font-size="24" font-weight="400" fill="#202d38">主机</text>
+<rect x="35" y="85" width="455" height="140" fill="#fff1d2" stroke="#202d38" stroke-width="2"/>
+<text x="262" y="122.52" text-anchor="middle" font-size="28" font-weight="700" fill="#234c71">调度子图划分</text>
+<rect x="47" y="140" width="130" height="75" fill="#e0edf9" stroke="#202d38" stroke-width="0"/>
+<rect x="189" y="140" width="146" height="75" fill="#e4f1e6" stroke="#202d38" stroke-width="0"/>
+<rect x="347" y="140" width="131" height="75" fill="#e0edf9" stroke="#202d38" stroke-width="0"/>
+<path d="M183 136 L183 219" fill="none" stroke="#234c71" stroke-width="2" stroke-dasharray="6 5"/>
+<path d="M341 136 L341 219" fill="none" stroke="#234c71" stroke-width="2" stroke-dasharray="6 5"/>
+<path d="M65.0 178.0 L90.56696421034839 165.5005952749408" fill="none" stroke="#202d38" stroke-width="2" stroke-dasharray="none"/>
+<polygon points="100.0,160.88888888888889 92.96824578660087,171.55071484330887 87.26729827317672,159.88968583857763" fill="#202d38"/>
+<path d="M65.0 178.0 L90.56696421034839 190.4994047250592" fill="none" stroke="#202d38" stroke-width="2" stroke-dasharray="none"/>
+<polygon points="100.0,195.11111111111111 87.26729827317672,196.11031416142237 92.96824578660087,184.44928515669113" fill="#202d38"/>
+<path d="M110.0 156.0 L135.5669642103484 168.4994047250592" fill="none" stroke="#202d38" stroke-width="2" stroke-dasharray="none"/>
+<polygon points="145.0,173.11111111111111 132.2672982731767,174.11031416142237 137.96824578660087,162.44928515669113" fill="#202d38"/>
+<path d="M110.0 200.0 L135.5669642103484 187.5005952749408" fill="none" stroke="#202d38" stroke-width="2" stroke-dasharray="none"/>
+<polygon points="145.0,182.88888888888889 137.96824578660087,193.55071484330887 132.2672982731767,181.88968583857763" fill="#202d38"/>
+<path d="M155.0 178.0 L192.5 178.0" fill="none" stroke="#202d38" stroke-width="2" stroke-dasharray="none"/>
+<polygon points="203.0,178.0 192.0,184.49 192.0,171.51" fill="#202d38"/>
+<path d="M213.0 178.0 L242.42116989736314 164.79049514812266" fill="none" stroke="#202d38" stroke-width="2" stroke-dasharray="none"/>
+<polygon points="252.0,160.48979591836735 244.62327684496256,170.91591962250277 239.3067934161793,159.07466107657643" fill="#202d38"/>
+<path d="M213.0 178.0 L242.42116989736314 191.20950485187734" fill="none" stroke="#202d38" stroke-width="2" stroke-dasharray="none"/>
+<polygon points="252.0,195.51020408163265 239.3067934161793,196.92533892342357 244.62327684496256,185.08408037749723" fill="#202d38"/>
+<path d="M262.0 156.0 L291.42116989736314 169.20950485187734" fill="none" stroke="#202d38" stroke-width="2" stroke-dasharray="none"/>
+<polygon points="301.0,173.51020408163265 288.3067934161793,174.92533892342357 293.62327684496256,163.08408037749723" fill="#202d38"/>
+<path d="M262.0 200.0 L291.42116989736314 186.79049514812266" fill="none" stroke="#202d38" stroke-width="2" stroke-dasharray="none"/>
+<polygon points="301.0,182.48979591836735 293.62327684496256,192.91591962250277 288.3067934161793,181.07466107657643" fill="#202d38"/>
+<path d="M311.0 178.0 L348.5 178.0" fill="none" stroke="#202d38" stroke-width="2" stroke-dasharray="none"/>
+<polygon points="359.0,178.0 348.0,184.49 348.0,171.51" fill="#202d38"/>
+<path d="M369.0 178.0 L393.5 178.0" fill="none" stroke="#202d38" stroke-width="2" stroke-dasharray="none"/>
+<polygon points="404.0,178.0 393.0,184.49 393.0,171.51" fill="#202d38"/>
+<path d="M414.0 178.0 L438.5 178.0" fill="none" stroke="#202d38" stroke-width="2" stroke-dasharray="none"/>
+<polygon points="449.0,178.0 438.0,184.49 438.0,171.51" fill="#202d38"/>
+<circle cx="65" cy="178" r="9" fill="white" stroke="#234c71" stroke-width="2.5"/>
+<circle cx="110" cy="156" r="9" fill="white" stroke="#234c71" stroke-width="2.5"/>
+<circle cx="110" cy="200" r="9" fill="white" stroke="#234c71" stroke-width="2.5"/>
+<circle cx="155" cy="178" r="9" fill="white" stroke="#234c71" stroke-width="2.5"/>
+<circle cx="213" cy="178" r="9" fill="white" stroke="#234c71" stroke-width="2.5"/>
+<circle cx="262" cy="156" r="9" fill="white" stroke="#234c71" stroke-width="2.5"/>
+<circle cx="262" cy="200" r="9" fill="white" stroke="#234c71" stroke-width="2.5"/>
+<circle cx="311" cy="178" r="9" fill="white" stroke="#234c71" stroke-width="2.5"/>
+<circle cx="369" cy="178" r="9" fill="white" stroke="#234c71" stroke-width="2.5"/>
+<circle cx="414" cy="178" r="9" fill="white" stroke="#234c71" stroke-width="2.5"/>
+<circle cx="459" cy="178" r="9" fill="white" stroke="#234c71" stroke-width="2.5"/>
+<path d="M262.0 225.0 L262.0 253.5" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="262.0,267.0 253.74,253.0 270.26,253.0" fill="#202d38"/>
+<rect x="35" y="267" width="455" height="167" fill="#fff1d2" stroke="#202d38" stroke-width="2"/>
+<text x="262" y="304.52" text-anchor="middle" font-size="28" font-weight="700" fill="#234c71">算子融合</text>
+<rect x="51" y="321" width="423" height="44" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="262.5" y="350.82" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">卷积-激活-池化</text>
+<rect x="51" y="376" width="423" height="44" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="262.5" y="405.82" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">卷积-深度可分离卷积</text>
+<path d="M490.0 349.0 L526.5 349.0" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="540.0,349.0 526.0,357.26 526.0,340.74" fill="#202d38"/>
+<rect x="540" y="85" width="340" height="349" fill="#fff1d2" stroke="#202d38" stroke-width="2"/>
+<text x="710" y="127.52" text-anchor="middle" font-size="28" font-weight="700" fill="#234c71">算子编排</text>
+<rect x="555" y="151" width="310" height="44" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="710.0" y="181.16" text-anchor="middle" font-size="24" font-weight="400" fill="#202d38">计算阵列形状选择</text>
+<rect x="555" y="204" width="310" height="44" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="710.0" y="234.16" text-anchor="middle" font-size="24" font-weight="400" fill="#202d38">计算核心并行分块</text>
+<rect x="555" y="257" width="310" height="44" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="710.0" y="287.16" text-anchor="middle" font-size="24" font-weight="400" fill="#202d38">输入与权重数据复用</text>
+<rect x="555" y="310" width="310" height="44" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="710.0" y="340.16" text-anchor="middle" font-size="24" font-weight="400" fill="#202d38">输入与输出双缓冲</text>
+<rect x="555" y="363" width="310" height="44" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="710.0" y="393.16" text-anchor="middle" font-size="24" font-weight="400" fill="#202d38">共享存储数据管理</text>
+<path d="M880.0 259.0 L916.5 259.0" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="930.0,259.0 916.0,267.26 916.0,250.74" fill="#202d38"/>
+<rect x="930" y="85" width="535" height="349" fill="#fff1d2" stroke="#202d38" stroke-width="2"/>
+<text x="1198" y="127.52" text-anchor="middle" font-size="28" font-weight="700" fill="#234c71">算子的多版本程序实现</text>
+<rect x="970" y="165" width="168" height="177" fill="#e0edf9" stroke="#202d38" stroke-width="1.8"/>
+<rect x="1227" y="165" width="226" height="177" fill="#e4f1e6" stroke="#202d38" stroke-width="1.8"/>
+<path d="M1138.0 189.0 L1213.5 189.0" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="1227.0,189.0 1213.0,197.26 1213.0,180.74" fill="#202d38"/>
+<rect x="958" y="198" width="168" height="177" fill="#e0edf9" stroke="#202d38" stroke-width="1.8"/>
+<rect x="1215" y="198" width="226" height="177" fill="#e4f1e6" stroke="#202d38" stroke-width="1.8"/>
+<path d="M1126.0 222.0 L1201.5 222.0" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="1215.0,222.0 1201.0,230.26 1201.0,213.74" fill="#202d38"/>
+<rect x="946" y="231" width="168" height="177" fill="#e0edf9" stroke="#202d38" stroke-width="1.8"/>
+<rect x="1203" y="231" width="226" height="177" fill="#e4f1e6" stroke="#202d38" stroke-width="1.8"/>
+<path d="M1114.0 255.0 L1189.5 255.0" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="1203.0,255.0 1189.0,263.26 1189.0,246.74" fill="#202d38"/>
+<text x="1030" y="271.5" text-anchor="middle" font-size="25" font-weight="700" fill="#202d38">资源配置</text>
+<rect x="955" y="290" width="150" height="43" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="1030.0" y="319.32" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">核心数量</text>
+<rect x="955" y="343" width="150" height="43" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="1030.0" y="371.98" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">共享存储容量</text>
+<text x="1316" y="271.16" text-anchor="middle" font-size="24" font-weight="700" fill="#202d38">算子程序</text>
+<rect x="1213" y="285" width="206" height="33" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="1316.0" y="308.64" text-anchor="middle" font-size="21" font-weight="400" fill="#202d38">计算核心指令</text>
+<rect x="1213" y="324" width="206" height="33" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="1316.0" y="347.64" text-anchor="middle" font-size="21" font-weight="400" fill="#202d38">共享 DMA 指令</text>
+<rect x="1213" y="363" width="206" height="33" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="1316.0" y="386.64" text-anchor="middle" font-size="21" font-weight="400" fill="#202d38">重定位表</text>
+<path d="M1316 408 L1316 434" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<rect x="10" y="544" width="1480" height="446" fill="white" stroke="#202d38" stroke-width="3.4"/>
+<text x="750" y="593.22" text-anchor="middle" font-size="33" font-weight="700" fill="black">在线调度系统程序</text>
+<text x="1455" y="590.16" text-anchor="end" font-size="24" font-weight="400" fill="#202d38">控制处理器</text>
+<path d="M1316.0 434.0 L1316.0 613.5" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="1316.0,627.0 1307.74,613.0 1324.26,613.0" fill="#202d38"/>
+<text x="1302" y="510.5" text-anchor="end" font-size="25" font-weight="700" fill="#202d38">预装载模型程序与权重数据</text>
+<path d="M107.0 544.0 L107.0 613.5" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="107.0,627.0 98.74,613.0 115.26,613.0" fill="#202d38"/>
+<path d="M381.0 627.0 L381.0 557.5" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="381.0,544.0 389.26,558.0 372.74,558.0" fill="#202d38"/>
+<text x="107" y="510.5" text-anchor="middle" font-size="25" font-weight="700" fill="#202d38">请求与输入</text>
+<text x="381" y="510.5" text-anchor="middle" font-size="25" font-weight="700" fill="#202d38">返回结果</text>
+<rect x="35" y="627" width="396" height="164" fill="#e0edf9" stroke="#202d38" stroke-width="2"/>
+<text x="233.0" y="666.52" text-anchor="middle" font-size="28" font-weight="700" fill="#234c71">请求级调度</text>
+<rect x="49" y="685" width="368" height="42" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="233.0" y="714.16" text-anchor="middle" font-size="24" font-weight="400" fill="#202d38">检查输入状态</text>
+<rect x="49" y="734" width="368" height="42" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="233.0" y="763.16" text-anchor="middle" font-size="24" font-weight="400" fill="#202d38">选择就绪请求</text>
+<rect x="508" y="627" width="467" height="164" fill="#e0edf9" stroke="#202d38" stroke-width="2"/>
+<text x="741.5" y="666.52" text-anchor="middle" font-size="28" font-weight="700" fill="#234c71">计算与存储资源分配</text>
+<rect x="522" y="685" width="439" height="42" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="741.5" y="714.16" text-anchor="middle" font-size="24" font-weight="400" fill="#202d38">选择空闲上下文与计算核心</text>
+<rect x="522" y="734" width="439" height="42" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="741.5" y="763.16" text-anchor="middle" font-size="24" font-weight="400" fill="#202d38">分配共享存储容量与同步事件资源</text>
+<rect x="1052" y="627" width="413" height="164" fill="#e0edf9" stroke="#202d38" stroke-width="2"/>
+<text x="1258.5" y="666.52" text-anchor="middle" font-size="28" font-weight="700" fill="#234c71">选择程序版本</text>
+<rect x="1066" y="685" width="385" height="42" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="1258.5" y="714.16" text-anchor="middle" font-size="24" font-weight="400" fill="#202d38">按核心数与存储容量匹配</text>
+<rect x="1066" y="734" width="385" height="42" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="1258.5" y="763.16" text-anchor="middle" font-size="24" font-weight="400" fill="#202d38">重定位地址与同步事件编号</text>
+<path d="M431.0 712.0 L494.5 712.0" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="508.0,712.0 494.0,720.26 494.0,703.74" fill="#202d38"/>
+<path d="M975.0 712.0 L1038.5 712.0" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="1052.0,712.0 1038.0,720.26 1038.0,703.74" fill="#202d38"/>
+<rect x="35" y="839" width="940" height="128" fill="#f1f4f7" stroke="#202d38" stroke-width="2"/>
+<text x="505" y="873.52" text-anchor="middle" font-size="28" font-weight="700" fill="#234c71">子图级调度</text>
+<rect x="49" y="888" width="296" height="65" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="197.0" y="914.5200000000001" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">高优先级任务</text>
+<text x="197.0" y="942.12" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">在当前子图结束后抢占</text>
+<rect x="357" y="888" width="296" height="65" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="505.0" y="914.5200000000001" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">多任务资源互补时</text>
+<text x="505.0" y="942.12" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">并行执行</text>
+<rect x="665" y="888" width="296" height="65" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="813.0" y="914.5200000000001" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">同一模型的连续调度子图</text>
+<text x="813.0" y="942.12" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">保留并复用中间数据</text>
+<path d="M233.0 839.0 L233.0 804.5" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="233.0,791.0 241.26,805.0 224.74,805.0" fill="#202d38"/>
+<text x="260" y="821.48" text-anchor="start" font-size="22" font-weight="400" fill="#202d38">重新调度</text>
+<rect x="1052" y="839" width="413" height="128" fill="#f1f4f7" stroke="#202d38" stroke-width="2"/>
+<text x="1258" y="888.52" text-anchor="middle" font-size="28" font-weight="700" fill="#234c71">上下文执行控制</text>
+<text x="1258" y="933.82" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">提交程序、确认完成、释放资源</text>
+<path d="M1258.0 791.0 L1258.0 825.5" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="1258.0,839.0 1249.74,825.0 1266.26,825.0" fill="#202d38"/>
+<path d="M1052.0 921.0 L988.5 921.0" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="975.0,921.0 989.0,912.74 989.0,929.26" fill="#202d38"/>
+<rect x="10" y="1076" width="1480" height="349" fill="white" stroke="#202d38" stroke-width="3.4"/>
+<text x="750" y="1125.22" text-anchor="middle" font-size="33" font-weight="700" fill="black">智能计算处理器程序</text>
+<text x="1455" y="1122.16" text-anchor="end" font-size="24" font-weight="400" fill="#202d38">智能计算处理器</text>
+<path d="M1382.0 967.0 L1382.0 1062.5" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="1382.0,1076.0 1373.74,1062.0 1390.26,1062.0" fill="#202d38"/>
+<text x="1357" y="1039.5" text-anchor="end" font-size="25" font-weight="700" fill="#202d38">管理命令</text>
+<path d="M1117.0 1076.0 L1117.0 980.5" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="1117.0,967.0 1125.26,981.0 1108.74,981.0" fill="#202d38"/>
+<text x="1092" y="1039.5" text-anchor="end" font-size="25" font-weight="700" fill="#202d38">执行状态</text>
+<rect x="35" y="1153" width="641" height="246" fill="#e0edf9" stroke="#202d38" stroke-width="2"/>
+<text x="355" y="1196.52" text-anchor="middle" font-size="28" font-weight="700" fill="#234c71">计算核心程序</text>
+<rect x="48" y="1227" width="150" height="101" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="123.0" y="1271.78" text-anchor="middle" font-size="22" font-weight="700" fill="#202d38">读引擎</text>
+<text x="123.0" y="1298.18" text-anchor="middle" font-size="22" font-weight="700" fill="#202d38">指令序列</text>
+<rect x="203" y="1227" width="150" height="101" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="278.0" y="1271.78" text-anchor="middle" font-size="22" font-weight="700" fill="#202d38">矩阵计算单元</text>
+<text x="278.0" y="1298.18" text-anchor="middle" font-size="22" font-weight="700" fill="#202d38">指令序列</text>
+<rect x="358" y="1227" width="150" height="101" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="433.0" y="1271.78" text-anchor="middle" font-size="22" font-weight="700" fill="#202d38">向量处理单元</text>
+<text x="433.0" y="1298.18" text-anchor="middle" font-size="22" font-weight="700" fill="#202d38">指令序列</text>
+<rect x="513" y="1227" width="150" height="101" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="588.0" y="1271.78" text-anchor="middle" font-size="22" font-weight="700" fill="#202d38">写引擎</text>
+<text x="588.0" y="1298.18" text-anchor="middle" font-size="22" font-weight="700" fill="#202d38">指令序列</text>
+<text x="355" y="1364.16" text-anchor="middle" font-size="24" font-weight="400" fill="#202d38">在线选择可形变计算阵列形状</text>
+<text x="355" y="1391.16" text-anchor="middle" font-size="24" font-weight="400" fill="#202d38">8×16、32×4、4×32 等</text>
+<rect x="733" y="1153" width="331" height="246" fill="#fff1d2" stroke="#202d38" stroke-width="2"/>
+<text x="898" y="1196.52" text-anchor="middle" font-size="28" font-weight="700" fill="#234c71">事件同步</text>
+<rect x="747" y="1227" width="303" height="62" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="898.5" y="1265.48" text-anchor="middle" font-size="22" font-weight="400" fill="#202d38">计算核心内部的同步</text>
+<rect x="747" y="1313" width="303" height="62" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="898.5" y="1338.5400000000002" text-anchor="middle" font-size="21" font-weight="400" fill="#202d38">计算核心之间、</text>
+<text x="898.5" y="1363.74" text-anchor="middle" font-size="21" font-weight="400" fill="#202d38">共享 DMA 之间的同步</text>
+<rect x="1121" y="1153" width="344" height="246" fill="#e4f1e6" stroke="#202d38" stroke-width="2"/>
+<text x="1293" y="1196.52" text-anchor="middle" font-size="28" font-weight="700" fill="#234c71">共享 DMA 程序</text>
+<rect x="1135" y="1227" width="316" height="62" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="1293.0" y="1265.82" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">读引擎指令序列</text>
+<rect x="1135" y="1313" width="316" height="62" fill="white" stroke="#202d38" stroke-width="1.6"/>
+<text x="1293.0" y="1351.82" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">写引擎指令序列</text>
+<path d="M689.5 1256.0 L719.5 1256.0" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="733.0,1256.0 719.0,1264.26 719.0,1247.74" fill="#202d38"/>
+<polygon points="676.0,1256.0 690.0,1264.26 690.0,1247.74" fill="#202d38"/>
+<path d="M1077.5 1256.0 L1107.5 1256.0" fill="none" stroke="#202d38" stroke-width="3.4" stroke-dasharray="none"/>
+<polygon points="1121.0,1256.0 1107.0,1264.26 1107.0,1247.74" fill="#202d38"/>
+<polygon points="1064.0,1256.0 1078.0,1264.26 1078.0,1247.74" fill="#202d38"/>
+</svg>

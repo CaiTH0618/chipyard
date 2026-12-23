@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160mm" height="110.06060606060606mm" viewBox="0 0 1320 908" font-family="Source Han Serif SC,serif" fill="#202d38">
+<rect x="0" y="0" width="1320" height="908" fill="white" stroke="#202d38" stroke-width="0"/>
+<rect x="554" y="40" width="29" height="22" fill="#426fa9" stroke="#202d38" stroke-width="1"/>
+<text x="595" y="59.16" text-anchor="start" font-size="24" font-weight="400" fill="#202d38">基准调度策略</text>
+<rect x="847" y="40" width="29" height="22" fill="#c66a29" stroke="#202d38" stroke-width="1"/>
+<text x="888" y="59.16" text-anchor="start" font-size="24" font-weight="400" fill="#202d38">本项目调度策略</text>
+<text x="110" y="59.5" text-anchor="start" font-size="25" font-weight="400" fill="#202d38">平均响应延迟（秒）</text>
+<path d="M110 379.0 L1270 379.0" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="98" y="386.82" text-anchor="end" font-size="23" font-weight="400" fill="#4e5b66">1</text>
+<path d="M110 336.7233784207242 L1270 336.7233784207242" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="98" y="344.5433784207242" text-anchor="end" font-size="23" font-weight="400" fill="#4e5b66">2</text>
+<path d="M110 280.83672459815824 L1270 280.83672459815824" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="98" y="288.65672459815823" text-anchor="end" font-size="23" font-weight="400" fill="#4e5b66">5</text>
+<path d="M110 238.56010301888247 L1270 238.56010301888247" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="98" y="246.38010301888247" text-anchor="end" font-size="23" font-weight="400" fill="#4e5b66">10</text>
+<path d="M110 196.28348143960667 L1270 196.28348143960667" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="98" y="204.10348143960667" text-anchor="end" font-size="23" font-weight="400" fill="#4e5b66">20</text>
+<path d="M110 140.3968276170407 L1270 140.3968276170407" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="98" y="148.2168276170407" text-anchor="end" font-size="23" font-weight="400" fill="#4e5b66">50</text>
+<path d="M110 98.12020603776494 L1270 98.12020603776494" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="98" y="105.94020603776494" text-anchor="end" font-size="23" font-weight="400" fill="#4e5b66">100</text>
+<path d="M1076.6666666666667 87 L1076.6666666666667 379" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="5 5"/>
+<path d="M110 87 L110 379" fill="none" stroke="#202d38" stroke-width="1.6" stroke-dasharray="none"/>
+<path d="M110 379 L1270 379" fill="none" stroke="#202d38" stroke-width="1.6" stroke-dasharray="none"/>
+<text x="110" y="522.5" text-anchor="start" font-size="25" font-weight="400" fill="#202d38">服务截止时间满足率（%）</text>
+<path d="M110 797.0 L1270 797.0" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="98" y="804.82" text-anchor="end" font-size="23" font-weight="400" fill="#4e5b66">0</text>
+<path d="M110 741.8660714285714 L1270 741.8660714285714" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="98" y="749.6860714285715" text-anchor="end" font-size="23" font-weight="400" fill="#4e5b66">25</text>
+<path d="M110 686.7321428571429 L1270 686.7321428571429" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="98" y="694.5521428571429" text-anchor="end" font-size="23" font-weight="400" fill="#4e5b66">50</text>
+<path d="M110 631.5982142857143 L1270 631.5982142857143" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="98" y="639.4182142857144" text-anchor="end" font-size="23" font-weight="400" fill="#4e5b66">75</text>
+<path d="M110 576.4642857142858 L1270 576.4642857142858" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="98" y="584.2842857142858" text-anchor="end" font-size="23" font-weight="400" fill="#4e5b66">100</text>
+<path d="M1076.6666666666667 550 L1076.6666666666667 797" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="5 5"/>
+<path d="M110 550 L110 797" fill="none" stroke="#202d38" stroke-width="1.6" stroke-dasharray="none"/>
+<path d="M110 797 L1270 797" fill="none" stroke="#202d38" stroke-width="1.6" stroke-dasharray="none"/>
+<rect x="136.66666666666669" y="195.47754710934464" width="62" height="183.52245289065536" fill="#426fa9" stroke="#202d38" stroke-width="1.2"/>
+<rect x="133.66666666666669" y="166.47754710934464" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="167.66666666666669" y="186.29754710934463" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">20.27</text>
+<rect x="133.66666666666669" y="768.0" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="167.66666666666669" y="787.82" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">0%</text>
+<rect x="214.66666666666669" y="363.1655435815897" width="62" height="15.834456418410298" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="211.66666666666669" y="334.1655435815897" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="245.66666666666669" y="353.9855435815897" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">1.30</text>
+<rect x="214.66666666666669" y="576.4642857142858" width="62" height="220.53571428571422" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="211.66666666666669" y="547.4642857142858" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="245.66666666666669" y="567.2842857142858" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">100%</text>
+<text x="206.66666666666669" y="421.5" text-anchor="middle" font-size="25" font-weight="400" fill="#202d38">PointNet</text>
+<text x="206.66666666666669" y="839.5" text-anchor="middle" font-size="25" font-weight="400" fill="#202d38">PointNet</text>
+<rect x="330.0" y="199.01735437609196" width="62" height="179.98264562390804" fill="#426fa9" stroke="#202d38" stroke-width="1.2"/>
+<rect x="327.0" y="170.01735437609196" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="361.0" y="189.83735437609195" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">19.12</text>
+<rect x="327.0" y="768.0" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="361.0" y="787.82" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">0%</text>
+<rect x="408.0" y="265.5277531646847" width="62" height="113.47224683531527" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="405.0" y="236.52775316468473" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="439.0" y="256.3477531646847" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">6.43</text>
+<rect x="408.0" y="576.4642857142858" width="62" height="220.53571428571422" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="405.0" y="547.4642857142858" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="439.0" y="567.2842857142858" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">100%</text>
+<text x="400.0" y="421.5" text-anchor="middle" font-size="25" font-weight="400" fill="#202d38">MobileNetV2</text>
+<text x="400.0" y="839.5" text-anchor="middle" font-size="25" font-weight="400" fill="#202d38">MobileNetV2</text>
+<rect x="523.3333333333334" y="191.39662668306573" width="62" height="187.60337331693427" fill="#426fa9" stroke="#202d38" stroke-width="1.2"/>
+<rect x="520.3333333333334" y="162.39662668306573" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="554.3333333333334" y="182.21662668306573" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">21.67</text>
+<rect x="520.3333333333334" y="768.0" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="554.3333333333334" y="787.82" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">0%</text>
+<rect x="601.3333333333334" y="258.6183951477287" width="62" height="120.38160485227132" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="598.3333333333334" y="229.61839514772868" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="632.3333333333334" y="249.43839514772867" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">7.20</text>
+<rect x="601.3333333333334" y="576.4642857142858" width="62" height="220.53571428571422" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="598.3333333333334" y="547.4642857142858" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="632.3333333333334" y="567.2842857142858" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">100%</text>
+<text x="593.3333333333334" y="421.5" text-anchor="middle" font-size="25" font-weight="400" fill="#202d38">ResNet50</text>
+<text x="593.3333333333334" y="839.5" text-anchor="middle" font-size="25" font-weight="400" fill="#202d38">ResNet50</text>
+<rect x="716.6666666666667" y="176.3404360251329" width="62" height="202.6595639748671" fill="#426fa9" stroke="#202d38" stroke-width="1.2"/>
+<rect x="713.6666666666667" y="147.3404360251329" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="747.6666666666667" y="167.1604360251329" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">27.74</text>
+<rect x="713.6666666666667" y="768.0" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="747.6666666666667" y="787.82" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">0%</text>
+<rect x="794.6666666666667" y="230.7497453771073" width="62" height="148.2502546228927" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="791.6666666666667" y="201.7497453771073" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="825.6666666666667" y="221.5697453771073" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">11.37</text>
+<rect x="794.6666666666667" y="576.4642857142858" width="62" height="220.53571428571422" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="791.6666666666667" y="547.4642857142858" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="825.6666666666667" y="567.2842857142858" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">100%</text>
+<text x="786.6666666666667" y="421.5" text-anchor="middle" font-size="25" font-weight="400" fill="#202d38">ViT-B/16</text>
+<text x="786.6666666666667" y="839.5" text-anchor="middle" font-size="25" font-weight="400" fill="#202d38">ViT-B/16</text>
+<rect x="910.0" y="202.34201246642297" width="62" height="176.65798753357703" fill="#426fa9" stroke="#202d38" stroke-width="1.2"/>
+<rect x="907.0" y="173.34201246642297" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="941.0" y="193.16201246642296" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">18.11</text>
+<rect x="910.0" y="576.4642857142858" width="62" height="220.53571428571422" fill="#426fa9" stroke="#202d38" stroke-width="1.2"/>
+<rect x="907.0" y="547.4642857142858" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="941.0" y="567.2842857142858" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">100%</text>
+<rect x="988.0" y="133.80117851732217" width="62" height="245.19882148267783" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="985.0" y="104.80117851732217" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="1019.0" y="124.62117851732216" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">55.71</text>
+<rect x="988.0" y="576.4642857142858" width="62" height="220.53571428571422" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="985.0" y="547.4642857142858" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="1019.0" y="567.2842857142858" text-anchor="middle" font-size="23" font-weight="400" fill="#202d38">100%</text>
+<text x="980.0" y="421.5" text-anchor="middle" font-size="25" font-weight="400" fill="#202d38">Llama 3.2 1B</text>
+<text x="980.0" y="839.5" text-anchor="middle" font-size="25" font-weight="400" fill="#202d38">Llama 3.2 1B</text>
+<rect x="1103.3333333333335" y="193.7472885716644" width="62" height="185.2527114283356" fill="#426fa9" stroke="#202d38" stroke-width="1.2"/>
+<rect x="1100.3333333333335" y="164.7472885716644" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="1134.3333333333335" y="184.5672885716644" text-anchor="middle" font-size="23" font-weight="700" fill="#202d38">20.85</text>
+<rect x="1103.3333333333335" y="774.9464285714286" width="62" height="22.053571428571445" fill="#426fa9" stroke="#202d38" stroke-width="1.2"/>
+<rect x="1100.3333333333335" y="745.9464285714286" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="1134.3333333333335" y="765.7664285714286" text-anchor="middle" font-size="23" font-weight="700" fill="#202d38">10%</text>
+<rect x="1181.3333333333335" y="238.85977463369872" width="62" height="140.14022536630128" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="1178.3333333333335" y="209.85977463369872" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="1212.3333333333335" y="229.6797746336987" text-anchor="middle" font-size="23" font-weight="700" fill="#202d38">9.95</text>
+<rect x="1181.3333333333335" y="576.4642857142858" width="62" height="220.53571428571422" fill="#c66a29" stroke="#202d38" stroke-width="1.2"/>
+<rect x="1178.3333333333335" y="547.4642857142858" width="68" height="24" fill="white" stroke="#202d38" stroke-width="0"/>
+<text x="1212.3333333333335" y="567.2842857142858" text-anchor="middle" font-size="23" font-weight="700" fill="#202d38">100%</text>
+<text x="1173.3333333333335" y="421.5" text-anchor="middle" font-size="25" font-weight="700" fill="#202d38">全部请求</text>
+<text x="1173.3333333333335" y="839.5" text-anchor="middle" font-size="25" font-weight="700" fill="#202d38">全部请求</text>
+<text x="660" y="471.2" text-anchor="middle" font-size="30" font-weight="700" fill="#202d38">（1）五模型混合请求的平均响应延迟</text>
+<path d="M52 491 L1268 491" fill="none" stroke="#d4dce2" stroke-width="1.2" stroke-dasharray="none"/>
+<text x="660" y="889.2" text-anchor="middle" font-size="30" font-weight="700" fill="#202d38">（2）五模型混合请求的服务截止时间满足率</text>
+</svg>
