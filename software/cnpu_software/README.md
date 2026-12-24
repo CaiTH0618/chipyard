@@ -1,6 +1,14 @@
-# CNPU 软件
+# CNPU 推理软件
 
-本目录用于开发面向 `VCU128QuadCNPUSharedSPMConfig` 的 CNPU 推理软件。
+本目录包含模型编译、算子实现、程序打包和运行时。开发 CNPU 硬件模块时，请从 [CNPU 生成器](../../generators/cnpu/README.md) 和 [ISA](../../generators/cnpu/ISA.md) 入手。模块级测试可以独立运行，无需准备模型数据、启动常驻服务或连接 FPGA。
+
+## 适用范围
+
+- **硬件接口**由 CNPU 的 ISA 和[上下文寄存器](../../generators/cnpu/software/context-mmio.md)定义。核数、上下文数量和存储容量取决于具体的硬件实例。
+- **离线编译**包含可复用的模型导入、算子和打包逻辑。当前[目标导出](../../generators/chipyard/src/main/scala/config/CNPUSoftwareTarget.scala)和[目标校验](offline/backend/target.py)只支持四核、双上下文配置。板级默认目标为 `VCU128QuadCNPUSharedSPMConfig`，Verilator 使用等价的 `QuadShapedCNPUConfig`。在四核实例上选用部分核心执行模型，仍使用同一个编译目标。
+- **在线服务**使用 Host、Rocket 和 CFOS 协同执行推理。四核租约、双路调度及 HBM 带宽控制的适用范围见[在线推理服务设计](docs/serve-system-design.md)。
+
+## 目录结构
 
 | 目录 | 职责 |
 | --- | --- |
