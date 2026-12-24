@@ -72,7 +72,9 @@ def bind_variant(machine, bindings, variant, selected, lease, event_base=0):
 
 def check_bundle(model_name, source, package, samples, *, expected_target, counts=None, masks=None,
                  capacities=None, shared_base=None, resources=None, seed=0, spatial_reduction=False, limits=None,
-                 audit_only=False):
+                 audit_only=False, resource_defaults=None):
+    if counts and any(not 1 <= n <= expected_target.cores for n in counts):
+        raise ValueError(f"core counts must be between 1 and {expected_target.cores}")
     adapter = MODELS[model_name]
     checkpoint_limits = getattr(adapter, "CHECKPOINT_MAX_ERRORS", {})
     manifest = adapter.read_manifest(source)
@@ -94,6 +96,11 @@ def check_bundle(model_name, source, package, samples, *, expected_target, count
     machine = Interpreter(target, (weights, input_buffer, work, output))
     bindings = load_bindings(machine, programs, relocations, bundle["images"], bundle["bindings"])
     base = target.shared_spm_base if shared_base is None else shared_base
+    if resource_defaults and not (masks or resources):
+        full = resource_defaults == "full"
+        counts = counts or ([target.cores] if full else range(1, target.cores + 1))
+        capacities = capacities or ([compiled_limits.shared_spm_pool_bytes] if full
+                                    else compiled_limits.shared_spm_lease_sizes_bytes)
     mask_sets = [masks] if masks else [[(1 << count) - 1] for count in counts or [1]]
     schedules = [[(mask, mib, base, 0) for mask in mask_set]
                  for mask_set in mask_sets for mib in capacities or [0]]
@@ -232,7 +239,7 @@ def main():
     parser.add_argument("--target", type=Path, required=True)
     parser.add_argument("--samples", type=int, nargs="+", default=[0])
     resources = parser.add_mutually_exclusive_group()
-    resources.add_argument("--core-counts", type=int, choices=(1, 2, 3, 4), nargs="+")
+    resources.add_argument("--core-counts", type=int, nargs="+")
     resources.add_argument("--core-masks", type=lambda value: int(value, 0), nargs="+")
     resources.add_argument("--resources", type=parse_resources, nargs="+")
     parser.add_argument("--shared-spm-mib", type=mib_bytes, nargs="+")
@@ -240,6 +247,8 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--spatial-reduction", action="store_true")
     parser.add_argument("--limits", type=Path)
+    parser.add_argument("--resource-defaults", choices=("all", "full"),
+                        help="default to all core counts and leases, or the full core count and SRAM pool")
     parser.add_argument("--audit-only", action="store_true")
     args = parser.parse_args()
     profile = args.bundle.parent.parent / "resources.json"
@@ -248,7 +257,8 @@ def main():
                  counts=args.core_counts, masks=args.core_masks, capacities=args.shared_spm_mib,
                  shared_base=args.shared_spm_base, resources=args.resources, seed=args.seed,
                  spatial_reduction=args.spatial_reduction, limits=Limits.load(limits) if limits else None,
-                 expected_target=Target.load(args.target), audit_only=args.audit_only)
+                 expected_target=Target.load(args.target), audit_only=args.audit_only,
+                 resource_defaults=args.resource_defaults)
 
 
 if __name__ == "__main__":

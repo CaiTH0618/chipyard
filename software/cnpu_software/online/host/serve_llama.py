@@ -12,7 +12,7 @@ from offline.backend.target import align
 from offline.bundle import file_digest
 from offline.models import llama_3_2_1b as llama
 from .llama import append_segments
-from .wire import WIRE
+from .wire import WIRE, require_quad_runtime
 from offline.llama_windows import ResidentWindows
 
 CACHE_BYTES = 2 * llama.LAYERS * llama.CACHE_TOKENS * llama.CACHE_PITCH
@@ -69,6 +69,7 @@ SESSIONS = 2
 
 
 def pack_llama(path, source, target, *, shape_policy="fixed", limits=Limits()):
+    require_quad_runtime(target)
     if target.vpu_regs < 7 or target.vpu_reg_bytes < 64:
         raise ValueError("resident Llama attention requires seven VPU registers of at least 64 bytes")
     manifest = llama.read_manifest(source)

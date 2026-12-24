@@ -5,8 +5,9 @@
 ## 适用范围
 
 - **硬件接口**由 CNPU 的 ISA 和[上下文寄存器](../../generators/cnpu/software/context-mmio.md)定义。核数、上下文数量和存储容量取决于具体的硬件实例。
-- **离线编译**包含可复用的模型导入、算子和打包逻辑。当前[目标导出](../../generators/chipyard/src/main/scala/config/CNPUSoftwareTarget.scala)和[目标校验](offline/backend/target.py)只支持四核、双上下文配置。板级默认目标为 `VCU128QuadCNPUSharedSPMConfig`，Verilator 使用等价的 `QuadShapedCNPUConfig`。在四核实例上选用部分核心执行模型，仍使用同一个编译目标。
-- **在线服务**使用 Host、Rocket 和 CFOS 协同执行推理。四核租约、双路调度及 HBM 带宽控制的适用范围见[在线推理服务设计](docs/serve-system-design.md)。
+- **目标导出**由 [Scala 入口](../../generators/chipyard/src/main/scala/config/CNPUSoftwareTarget.scala)选择实例。目前支持默认的 `VCU128QuadCNPUSharedSPMConfig` 和等价的 `QuadShapedCNPUConfig`。两者都是四核、双上下文。在其中分配部分核心时，物理目标保持不变。
+- **离线编译**按参数判断适用性。[Target.from_record](offline/backend/target.py) 校验硬件描述、程序格式和指纹。编译及加载模型包时，`require_backend()` 检查传输宽度和 VPU 寄存器等要求。当前后端要求 DMA、VPU 和 SharedSPM 每拍 32 字节。读取目标成功只说明描述通过校验。
+- **在线服务和板级回放**使用[四核运行时检查](online/host/wire.py)，在准备资产或回放前确认四核、双上下文及配套的 SharedSPM 参数。固定掩码和双路资源分配见[在线推理服务设计](docs/serve-system-design.md)。
 
 ## 目录结构
 
@@ -50,11 +51,11 @@ make -C software/cnpu_software compile MODEL=pointnet
 make -C software/cnpu_software check-model MODEL=pointnet SAMPLES="0 1234 2467"
 ```
 
-`target` 从 Scala Quad Config 导出 `target.json`。缺少该文件或依赖的源码更新时，`compile`、`check-model` 和 `serve-app` 都会自动重新导出。
+`target` 按 `CNPU_CONFIG` 从 Scala 导出 `target.json`。缺少该文件或依赖的源码更新时，`compile`、`check-model` 和 `serve-app` 都会自动重新导出。
 
 `compile` 读取现有两 T-Net FP16 导出，将 22 个内部 stage 编成四个执行段，每段覆盖 1–4 核与 0–4 MiB SharedSPM。
 
-`check-model` 从磁盘读取产物，按 Quad 几何验证程序并执行指定样本。它用独立的 FP16 阶段参考比较两次 T-Net 变换和三次全局池化，并与导出的参考 logits 比较。验收要求有限结果、逐张量 MAE 不超过 0.01、最大绝对误差不超过 0.05，且 logits 的 Top-1 一致。解释器用于功能验证。
+`check-model` 从磁盘读取产物，按模型包匹配的硬件目标与 SRAM 预算验证程序并执行指定样本。它用独立的 FP16 阶段参考比较两次 T-Net 变换和三次全局池化，并与导出的参考 logits 比较。验收要求有限结果、逐张量 MAE 不超过 0.01、最大绝对误差不超过 0.05，且 logits 的 Top-1 一致。解释器用于功能验证。
 
 ## MobileNetV2 离线编译
 
@@ -292,6 +293,10 @@ make -C tests/vcu128_cnpu_mxu_run segment BUILD="$run" SEED=42 \
 `llama-compile` 编译并审核完整预填充模型，`llama-validator` 校验真实权重单层，
 `llama-dialogue` 在解释器中复现固定对话并保存逐轮 KV 进度。Quad 板上对话和
 验收统一走 [常驻服务](#cnpu-常驻服务)。
+
+`llama-compile` 的审计默认覆盖从一核到目标总核数以及预算内的各个租约档位，可用
+`CORE_COUNTS` 和 `SHARED_SPM_MIB` 分别指定子集。`llama-validator` 使用全部核心和软件共享池的完整配额。
+普通 `check-model` 仍默认使用一核、零共享租约。
 
 编译窗口用 `--kv-window PREFIX TOKENS` 指定绝对前缀长度和本次追加长度。
 用 `--kv-only` 生成只追加 KV 的窗口，省去末端 RMSNorm 和词表投影。

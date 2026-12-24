@@ -15,6 +15,7 @@ from offline.backend.target import Target
 from offline.bundle import BUNDLE_KIND, PAYLOADS, load_bundle
 from offline.check import choose_variant, parse_resources
 from online.host.runner import default_cases
+from online.host.serve_profiles import write_runtime
 
 
 class SoftwareSRAM(unittest.TestCase):
@@ -27,6 +28,17 @@ class SoftwareSRAM(unittest.TestCase):
         self.assertEqual(Target.from_record(asdict(board)), Target.from_record(asdict(verilator)))
         self.assertFalse(Target.from_record(asdict(legacy)).shaped)
         self.assertNotEqual(board, legacy)
+
+    def test_backend_and_runtime_have_distinct_requirements(self):
+        physical = replace(quad(), config="test", cores=2, contexts=1)
+        target = Target.from_record({**asdict(physical), "contract_tag": physical.fingerprint()})
+        target.require_backend()
+        with TemporaryDirectory() as path, self.assertRaisesRegex(ValueError, "4 cores and 2 contexts"):
+            write_runtime(Path(path), target)
+        narrow = replace(target, dma_beat=16)
+        loaded = Target.from_record({**asdict(narrow), "contract_tag": narrow.fingerprint()})
+        with self.assertRaisesRegex(ValueError, "32-byte DMA"):
+            loaded.require_backend()
 
     def test_package_requires_current_target_and_resource_profile(self):
         target = quad()

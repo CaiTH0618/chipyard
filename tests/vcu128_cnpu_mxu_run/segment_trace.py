@@ -15,6 +15,7 @@ from offline.bundle import load_bundle
 from offline.check import bind_variant, choose_variant, load_bindings
 from offline.models import MODELS, export
 from offline.sim.interpreter import Interpreter
+from online.host.wire import require_quad_runtime
 
 
 ACCESS = struct.Struct(">BQQ")
@@ -40,6 +41,7 @@ def merge_spans(spans):
 
 def make_trace(package, data, destination, physical, model="mobilenet_v2", segment_index=0,
                cores=CORES, capacity=CAPACITY, *, segment_count=1, sample_index=0, separate=False):
+    require_quad_runtime(physical)
     adapter = MODELS[model]
     manifest = adapter.read_manifest(data)
     bundle, binaries, _, limits, _ = load_bundle(

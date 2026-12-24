@@ -159,17 +159,6 @@ static int lease(unsigned i, unsigned mask, unsigned offset, unsigned size,
     return !read_reg(ctx + CNPU_CTX_RESULT);
 }
 
-static int commit(unsigned i, const struct stream *stream)
-{
-    const struct configuration *config = stream ? &configurations[stream->config] : NULL;
-    if (stream && (stream->lease_offset > asset_shared_bytes
-                   || config->lease_bytes > asset_shared_bytes - stream->lease_offset))
-        return 0;
-    return lease(i, stream ? stream->mask : 0, stream ? stream->lease_offset : 0,
-                 config ? config->lease_bytes : 0, stream ? stream->event_base : 0,
-                 config ? config->event_count : 0);
-}
-
 struct flight {
     struct segment_timing timing;
     uint64_t submitted;
@@ -222,9 +211,43 @@ static int finish(unsigned i, struct flight *job, struct report *report, uint64_
     return status == CNPU_JOB_DONE ? 0 : CONTEXT_FAULT;
 }
 
+/* On timeout, send ABORT once and keep polling until the context can be acknowledged. */
+static int check_timeout(unsigned i, struct flight *job)
+{
+    uint64_t elapsed = cycle() - job->submitted;
+    if (job->aborting)
+        return elapsed > cleanup_timeout ? CFOS_EXIT_DIRTY : 0;
+    if (elapsed <= segment_timeout)
+        return 0;
+    write_reg(context(i) + CNPU_CTX_COMMAND, CNPU_CTX_ABORT);
+    fence();
+    job->aborting = 1;
+    job->submitted = cycle();
+    return CONTEXT_TIMEOUT;
+}
+
+static int commit(unsigned i, const struct stream *stream)
+{
+    const struct configuration *config = stream ? &configurations[stream->config] : NULL;
+    if (stream && (stream->lease_offset > asset_shared_bytes
+                   || config->lease_bytes > asset_shared_bytes - stream->lease_offset))
+        return 0;
+    return lease(i, stream ? stream->mask : 0, stream ? stream->lease_offset : 0,
+                 config ? config->lease_bytes : 0, stream ? stream->event_base : 0,
+                 config ? config->event_count : 0);
+}
+
 static int overlap(uint32_t a, uint32_t n, uint32_t b, uint32_t m)
 {
     return n && m && a < b + m && b < a + n;
+}
+
+static unsigned count_cores(unsigned mask)
+{
+    unsigned count = 0;
+    for (; mask; mask &= mask - 1)
+        ++count;
+    return count;
 }
 
 static int valid_phase(const struct stream streams[2])
@@ -243,10 +266,7 @@ static int valid_phase(const struct stream streams[2])
             return 0;
         used |= stream->mask;
         const struct configuration *config = &configurations[stream->config];
-        unsigned cores = 0;
-        for (unsigned mask = stream->mask; mask; mask &= mask - 1)
-            ++cores;
-        if (cores != config->core_count || !config->count
+        if (count_cores(stream->mask) != config->core_count || !config->count
                 || config->start > asset_segment_count || config->count > asset_segment_count - config->start
                 || stream->lease_offset > asset_shared_bytes || (stream->lease_offset & 31)
                 || config->lease_bytes > asset_shared_bytes - stream->lease_offset
@@ -288,7 +308,7 @@ static int update(unsigned id, unsigned model, const uint64_t values[SYMBOLS], u
 
 static int prepare_bound(unsigned i, unsigned model, const struct stream *stream,
                          const struct cursor *cursor, uintptr_t input, uintptr_t arena, struct segment_timing *timing,
-                   struct image core[4], struct image *shared)
+                         struct image core[4], struct image *shared)
 {
     uint64_t start = cycle();
     const struct configuration *config = &configurations[stream->config];
@@ -346,33 +366,70 @@ static void accumulate(struct window_report *out, const struct segment_timing *t
     ++out->window_segments;
 }
 
+static int valid_scenario(const struct scenario *scenario, const unsigned model_ids[2], unsigned output_bytes)
+{
+    const struct stream *streams = scenario->phase[0];
+    if (!valid_phase(streams) || !scenario->min_iters || scenario->switch_after >= scenario->min_iters)
+        return 0;
+    if (scenario->switch_after && !valid_phase(scenario->phase[1]))
+        return 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (streams[i].config == NONE) {
+            if (scenario->switch_after && scenario->phase[1][i].config != NONE)
+                return 0;
+            continue;
+        }
+        if (configurations[streams[i].config].model != model_ids[i])
+            return 0;
+        uint32_t offset = scenario->output[i];
+        if (offset > output_bytes || models[model_ids[i]].logits_bytes > output_bytes - offset
+                || models[model_ids[i]].logits_bytes > models[model_ids[i]].output_bytes
+                || models[model_ids[i]].output_bytes > LOGITS_STRIDE)
+            return 0;
+        if (scenario->switch_after && (scenario->phase[1][i].config == NONE
+                || configurations[scenario->phase[1][i].config].model != model_ids[i]
+                || configurations[streams[i].config].count != configurations[scenario->phase[1][i].config].count))
+            return 0;
+    }
+    return 1;
+}
+
+static void record_segment(struct scenario_report *out, unsigned i, const struct flight *job)
+{
+    accumulate(&out->window, &job->timing);
+    accumulate(&out->phase[job->phase], &job->timing);
+    ++out->window.stream[i].completed_segs;
+    ++out->phase[job->phase].stream[i].completed_segs;
+    if (job->switched) {
+        out->switch_bind_cycles += job->timing.bind_cycles;
+        out->switch_lease_cycles += job->timing.lease_cycles;
+        out->switch_submit_cycles += job->timing.submit_cycles;
+        out->switch_ack_cycles += job->timing.ack_cycles;
+        out->switch_patch_writes += job->timing.patch_writes;
+    }
+}
+
+static int save_logits(unsigned i, unsigned model, uint8_t *saved, struct cursor *cursor)
+{
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    for (unsigned j = 0; j < models[model].logits_bytes; ++j) {
+        uint8_t byte = ((volatile const uint8_t *)current_logits[i])[j];
+        saved[j] = byte;
+        hash = (hash ^ byte) * UINT64_C(0x100000001b3);
+    }
+    int mismatch = cursor->has_hash && hash != cursor->hash;
+    cursor->hash = hash;
+    cursor->has_hash = 1;
+    return mismatch;
+}
+
 static int run_scenario(struct report *report, struct scenario_report *out, const struct scenario *scenario,
                         const struct cfos_args *args, const unsigned model_ids[2],
                         const uintptr_t inputs[2], unsigned output_bytes)
 {
+    if (!valid_scenario(scenario, model_ids, output_bytes))
+        return BAD_PLAN;
     const struct stream *streams = scenario->phase[0];
-    if (!valid_phase(streams) || !scenario->min_iters || scenario->switch_after >= scenario->min_iters)
-        return BAD_PLAN;
-    if (scenario->switch_after && !valid_phase(scenario->phase[1]))
-        return BAD_PLAN;
-    for (unsigned i = 0; i < 2; ++i) {
-        if (streams[i].config == NONE) {
-            if (scenario->switch_after && scenario->phase[1][i].config != NONE)
-                return BAD_PLAN;
-            continue;
-        }
-        if (configurations[streams[i].config].model != model_ids[i])
-            return BAD_PLAN;
-        uint32_t offset = scenario->output[i];
-        if (offset > output_bytes || models[model_ids[i]].logits_bytes > output_bytes - offset
-                || models[model_ids[i]].logits_bytes > models[model_ids[i]].output_bytes || models[model_ids[i]].output_bytes > LOGITS_STRIDE)
-            return BAD_PLAN;
-        if (scenario->switch_after && (scenario->phase[1][i].config == NONE
-                || configurations[scenario->phase[1][i].config].model != model_ids[i]
-                || configurations[streams[i].config].count != configurations[scenario->phase[1][i].config].count))
-            return BAD_PLAN;
-    }
-
     struct cursor cursors[2] = {0};
     struct flight jobs[2] = {0};
     struct stream_report warm[2] = {0};
@@ -410,31 +467,12 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
             struct stream_report *whole = &out->window.stream[i];
             struct stream_report *part = &out->phase[job->phase].stream[i];
             struct cursor *cursor = &cursors[i];
-            if (job->timed) {
-                accumulate(&out->window, &job->timing);
-                accumulate(&out->phase[job->phase], &job->timing);
-                ++whole->completed_segs;
-                ++part->completed_segs;
-                if (job->switched) {
-                    out->switch_bind_cycles += job->timing.bind_cycles;
-                    out->switch_lease_cycles += job->timing.lease_cycles;
-                    out->switch_submit_cycles += job->timing.submit_cycles;
-                    out->switch_ack_cycles += job->timing.ack_cycles;
-                    out->switch_patch_writes += job->timing.patch_writes;
-                }
-            }
+            if (job->timed)
+                record_segment(out, i, job);
             if (!advance(cursor, configurations[streams[i].config].count))
                 continue;
             uint8_t *saved = (uint8_t *)args->output + scenario->output[i];
-            uint64_t hash = UINT64_C(0xcbf29ce484222325);
-            for (unsigned j = 0; j < models[model_ids[i]].logits_bytes; ++j) {
-                uint8_t byte = ((volatile const uint8_t *)current_logits[i])[j];
-                saved[j] = byte;
-                hash = (hash ^ byte) * UINT64_C(0x100000001b3);
-            }
-            int mismatch = cursor->has_hash && hash != cursor->hash;
-            cursor->hash = hash;
-            cursor->has_hash = 1;
+            int mismatch = save_logits(i, model_ids[i], saved, cursor);
             whole->hash_mismatches += mismatch;
             if (!job->timed) {
                 ++warm[i].completed_iters;
@@ -473,17 +511,11 @@ static int run_scenario(struct report *report, struct scenario_report *out, cons
             struct flight *job = &jobs[i];
             if (!job->active)
                 continue;
-            uint64_t elapsed = cycle() - job->submitted;
-            if (job->aborting && elapsed > cleanup_timeout)
-                return CFOS_EXIT_DIRTY;
-            if (!job->aborting && elapsed > segment_timeout) {
-                if (!error)
-                    error = CONTEXT_TIMEOUT;
-                write_reg(context(i) + CNPU_CTX_COMMAND, CNPU_CTX_ABORT);
-                fence();
-                job->aborting = 1;
-                job->submitted = cycle();
-            }
+            int timeout = check_timeout(i, job);
+            if (timeout == CFOS_EXIT_DIRTY)
+                return timeout;
+            if (!error)
+                error = timeout;
         }
         if (stop || error) {
             if (!jobs[0].active && !jobs[1].active) {
@@ -679,9 +711,7 @@ static struct online_job {
 int experiment_placement(unsigned model, unsigned mask, unsigned bytes, unsigned offset,
                          unsigned event, unsigned event_budget, struct stream *stream)
 {
-    unsigned cores = 0;
-    for (unsigned bits = mask; bits; bits &= bits - 1)
-        ++cores;
+    unsigned cores = count_cores(mask);
     for (unsigned i = 0; i < asset_config_count; ++i) {
         const struct configuration *c = &configurations[i];
         if (c->model == model && c->core_count == cores && c->lease_bytes == bytes
@@ -748,15 +778,8 @@ int experiment_step(unsigned i, uint8_t *output, struct online_result *result, u
                 return 2;
             }
         } else {
-            uint64_t elapsed = cycle() - flight->submitted;
-            if (flight->aborting && elapsed > cleanup_timeout)
+            if (check_timeout(i, flight) == CFOS_EXIT_DIRTY)
                 return CFOS_EXIT_DIRTY;
-            if (!flight->aborting && elapsed > segment_timeout) {
-                write_reg(context(i) + CNPU_CTX_COMMAND, CNPU_CTX_ABORT);
-                fence();
-                flight->aborting = 1;
-                flight->submitted = cycle();
-            }
             return 0;
         }
     }
@@ -793,9 +816,7 @@ done:
     }
     return 1;
 }
-#endif
 
-#ifdef CNPU_SERVE
 unsigned experiment_private_limit(void)
 {
     return asset_private_bytes;
@@ -810,15 +831,8 @@ int experiment_llama_segment(const struct image core[4], unsigned events, unsign
     int error = launch(0, &job, core, (struct image){0});
     if (!error) {
         while (!(read_reg(CNPU_CTX_TERMINAL_MASK_OFFSET) & 1)) {
-            uint64_t elapsed = cycle() - job.submitted;
-            if (job.aborting && elapsed > cleanup_timeout)
+            if (check_timeout(0, &job) == CFOS_EXIT_DIRTY)
                 return CFOS_EXIT_DIRTY;
-            if (!job.aborting && elapsed > segment_timeout) {
-                write_reg(context(0) + CNPU_CTX_COMMAND, CNPU_CTX_ABORT);
-                fence();
-                job.aborting = 1;
-                job.submitted = cycle();
-            }
         }
         error = finish(0, &job, &report, cycle());
         if (!error && job.aborting)

@@ -3,6 +3,17 @@ import hashlib
 from math import prod
 import struct
 
+
+def require_quad_runtime(target):
+    """Check the fixed Rocket runtime and replay layout before building assets."""
+    target.require_backend()
+    if target.cores != 4 or target.contexts != 2:
+        raise ValueError(f"Quad runtime requires 4 cores and 2 contexts, got {target.cores} and {target.contexts}")
+    if (target.shared_spm_bytes != 4 << 20 or target.shared_spm_slices != 8
+            or target.shared_spm_stripe != 64 or target.shared_spm_dmas != 2):
+        raise ValueError("Quad runtime requires 4 MiB SharedSPM with 8 slices, 64-byte stripes and 2 DMAs")
+
+
 # Fields are (type, name, optional array dimensions), in wire order.
 LAYOUTS = {
     "patch_group": [("I", name) for name in ("offset", "count", "symbol", "reserved")] + [("Q", "max_addend")],

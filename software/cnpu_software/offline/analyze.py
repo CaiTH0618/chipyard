@@ -206,9 +206,9 @@ def main():
     parser.add_argument("--spatial-reduction", action="store_true")
     args = parser.parse_args()
     loaded = load_bundle(args.package, expected_target=Target.load(args.target))
-    limits = loaded[3]
+    cores, limits = loaded[2].cores, loaded[3]
     configs = ([(int(core), mib_bytes(size)) for core, size in (case.split(":") for case in args.resources)]
-               if args.resources else [(1, 0), (4, 0), (4, max(limits.shared_spm_lease_sizes_bytes))])
+               if args.resources else [(1, 0), (cores, 0), (cores, max(limits.shared_spm_lease_sizes_bytes))])
     print("cores\tMiB\tsegment\t" + "\t".join(COLUMNS), flush=True)
     names = {segment["name"] for segment in loaded[0]["segments"]} if args.all_segments else set(args.segments)
     for cores, mib, segment, counts in analyze(loaded, configs, names, args.spatial_reduction,

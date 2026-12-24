@@ -19,6 +19,7 @@ from offline.backend.tiling import Tile
 from offline.models import llama_3_2_1b as llama
 from offline.models.llama_3_2_1b import CACHE_PITCH, CACHE_TOKENS, HEAD_DIM, HEADS, KV_HEADS
 from offline.sim.interpreter import Interpreter
+from online.host.wire import require_quad_runtime
 from segment_trace import ACCESS
 
 
@@ -53,6 +54,7 @@ def first_layer_projection(source):
 
 
 def replay(destination, scenario, target, limits, tokenizer, *, last_query_only=False, source=None, responses=None):
+    require_quad_runtime(target)
     target = limits.effective_target(target)
     lease = Lease(target.shared_spm_base, limits.shared_spm_pool_bytes)
     tokens = []

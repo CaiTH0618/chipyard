@@ -17,7 +17,7 @@ from offline.backend.target import align
 from offline.bundle import file_digest, load_bundle
 from offline.check import choose_variant
 from offline.models import MODELS, export
-from .wire import LAYOUTS, MAGIC, WIRE, write_header
+from .wire import LAYOUTS, MAGIC, WIRE, write_header, require_quad_runtime
 
 ROOT = Path(__file__).resolve().parents[4]
 CFOS = ROOT / "software/cfos"
@@ -170,21 +170,7 @@ def dynamic_limits(image, binder, beat, *, shared=False, weight_spans=None, hbm_
     return shared_end, max(events.values(), default=-1) + 1
 
 
-def pack_assets(build, model_root, data_root, samples, target, case_names=None, warmup_iters=1, min_iters=10, limits=None,
-                core_ratio=None, repeat=0, *, pair=DEFAULT_PAIR, solo=None, serve=False):
-    names = (solo,) if solo is not None else resolve_pair(pair)
-    slots = names if solo is None else (*names, None)
-    if solo is not None and (solo not in MODELS or core_ratio is not None or repeat):
-        raise ValueError("invalid single-model experiment")
-    samples = dict(zip(names if solo is not None else pair, samples, strict=True))
-    if serve:
-        names = (*names, *(name for name in SERVE_MODELS if name not in names))
-    if not 0 <= warmup_iters <= NONE or not 1 <= min_iters <= NONE:
-        raise ValueError("invalid warmup or minimum iteration count")
-    directory = build / "online"
-    directory.mkdir(parents=True, exist_ok=True)
-    profile = build / "resources.json"
-    limits = Limits.load(limits or (profile if profile.is_file() else None))
+def _select_cases(slots, limits, target, *, serve, solo, core_ratio, repeat, case_names):
     if serve:
         half = limits.shared_spm_pool_bytes // 2
         masks = RATIOS["2:2"]
@@ -193,7 +179,7 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         cases = {f"solo_2_2_{name}": [{name: item}] for name, item in resources.items()}
         cases[f"pair_2_2_{half / MIB:g}_{half / MIB:g}"] = [resources]
     else:
-        cases = (default_cases(limits, core_ratio, repeat, pair=names) if solo is None else
+        cases = (default_cases(limits, core_ratio, repeat, pair=slots) if solo is None else
                  {f"solo_{solo}": [{solo: ((1 << target.cores) - 1, 0, limits.shared_spm_pool_bytes, 0)}]})
     if case_names:
         selected = {name: cases[name] for name in case_names}
@@ -202,67 +188,57 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         baselines = {label: phases for label, phases in cases.items()
                      if len(phases[0]) == 1 and next(iter(phases[0].items())) in required}
         cases = baselines | selected
+    return cases
 
-    model_data, loaded_models, model_rows, model_info = {}, {}, [], []
-    weights_path = directory / "weights.bin"
-    with weights_path.open("wb"):
-        pass
-    input_data, programs, relocs = bytearray(), bytearray(), bytearray()
-    bindings, patch_groups, scenario_rows, scenarios = [], [], [], []
-    segment_rows, config_rows, configs = [], [], {}
-    work_bytes = 0
-    request_work_bytes = 0
-    input_sizes = []
-    effective = limits.effective_target(target)
-    for name in names:
-        sample = samples.get(name, 0)
-        source = data_root / name
-        loaded = load_bundle(model_root / name, model=name, source=source, expected_target=target)
-        bundle, payloads, _, compiled_limits, digest = loaded
-        if serve and not bundle.get("service_subgraphs"):
-            raise ValueError(f"{name}: expected a model package compiled for service subgraphs")
-        cache = bundle.get("kv_cache")
-        if bundle.get("validation_layers") or cache and (cache["prefix"] or cache["append"] != 32
-                                                         or not cache.get("emit_logits", True)):
-            raise ValueError("online inference requires a full model with a complete initial prefill")
-        if compiled_limits != limits and not (
-                serve and compiled_limits.private_spad_bytes_per_core == limits.private_spad_bytes_per_core
-                and limits.shared_spm_pool_bytes <= compiled_limits.shared_spm_pool_bytes
-                and set(limits.shared_spm_lease_sizes_bytes) <= set(compiled_limits.shared_spm_lease_sizes_bytes)):
-            raise ValueError(f"{name}: bundle SRAM limits differ from the selected profile")
-        adapter = MODELS[name]
-        manifest = adapter.read_manifest(source)
-        raw = export.read_sample(source, manifest, "inputs", sample)
-        packed = export.pack_input(adapter, raw, bundle["tensors"][bundle["input"]])
-        reference = export.read_sample(source, manifest, "reference", sample)
-        dst = bundle["tensors"][bundle["output"]]
-        work = align(work_bytes, 64)
-        with weights_path.open("ab") as destination, (model_root / name / "weights.bin").open("rb") as weights:
-            offset = destination.tell()
-            weight = align(offset, 64)
-            if weight > NONE:
-                raise ValueError("model weight offset exceeds the application wire format")
-            destination.write(bytes(weight - offset))
-            shutil.copyfileobj(weights, destination, length=8 * 1024 * 1024)
-        input_sizes.append(len(packed))
-        input_offset = append_aligned(input_data, packed)
-        work_bytes = work + bundle["work_bytes"]
-        request_work_bytes = max(request_work_bytes, align(bundle["work_bytes"], 64))
-        model_rows.append((weight, work, input_offset, dst["pitch"] * dst["rows"], 2 * dst["cols"]))
-        model_info.append({"name": name, "sample": sample, "bundle_sha256": digest,
-                           "reference_hex": reference.hex(), "output_cols": dst["cols"]})
-        if serve:
-            model_info[-1]["subgraphs"] = [segment["name"] for segment in bundle["segments"]]
-        model_data[name] = bundle, payloads
-        loaded_models[name] = loaded
 
-    cached, templates = {}, {}
+def _check_model(name, bundle, compiled_limits, limits, serve):
+    if serve and not bundle.get("service_subgraphs"):
+        raise ValueError(f"{name}: expected a model package compiled for service subgraphs")
+    cache = bundle.get("kv_cache")
+    if bundle.get("validation_layers") or cache and (cache["prefix"] or cache["append"] != 32
+                                                     or not cache.get("emit_logits", True)):
+        raise ValueError("online inference requires a full model with a complete initial prefill")
+    if compiled_limits != limits and not (
+            serve and compiled_limits.private_spad_bytes_per_core == limits.private_spad_bytes_per_core
+            and limits.shared_spm_pool_bytes <= compiled_limits.shared_spm_pool_bytes
+            and set(limits.shared_spm_lease_sizes_bytes) <= set(compiled_limits.shared_spm_lease_sizes_bytes)):
+        raise ValueError(f"{name}: bundle SRAM limits differ from the selected profile")
 
-    def register(name, index, *, shared=False):
+
+def _append_weights(weights_path, source):
+    with weights_path.open("ab") as destination, source.open("rb") as weights:
+        offset = destination.tell()
+        weight = align(offset, 64)
+        if weight > NONE:
+            raise ValueError("model weight offset exceeds the application wire format")
+        destination.write(bytes(weight - offset))
+        shutil.copyfileobj(weights, destination, length=8 * 1024 * 1024)
+    return weight
+
+
+class _ProgramTables:
+    """Assign Rocket binding and configuration IDs in first-use order."""
+
+    def __init__(self, models, target, serve):
+        self.models = models
+        self.model_ids = {name: i for i, name in enumerate(models)}
+        self.target = target
+        self.serve = serve
+        self.programs = bytearray()
+        self.relocs = bytearray()
+        self.patch_groups = []
+        self.bindings = []
+        self.segment_rows = []
+        self.config_rows = []
+        self.binding_ids = {}
+        self.templates = {}
+        self.config_ids = {}
+
+    def register(self, name, index, *, shared=False):
         key = name, index, shared
-        if key in cached:
-            return cached[key]
-        bundle, payloads = model_data[name]
+        if key in self.binding_ids:
+            return self.binding_ids[key]
+        bundle, payloads = self.models[name][:2]
         if not 0 <= index < len(bundle["bindings"]):
             raise ValueError("invalid binding index")
         binding = bundle["bindings"][index]
@@ -271,35 +247,35 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         relocation = payloads["relocations.bin"]
         # Keep the checked Python ABI as the materializer's input contract.
         binder = ImageBinder(bytearray(source_image), relocation, binding["relocations"])
-        shared_end, event_need = dynamic_limits(source_image, binder, target.shared_spm_beat, shared=shared)
-        private = private_end(source_image, effective, shared=shared)
+        shared_end, event_need = dynamic_limits(source_image, binder, self.target.shared_spm_beat, shared=shared)
+        private = private_end(source_image, self.target, shared=shared)
         if binding["private_spad_end"] != private:
             raise ValueError("private Scratchpad footprint mismatch")
-        start = len(patch_groups)
+        start = len(self.patch_groups)
         for group in binding["relocations"]:
             offset = group["offset"]
             raw = relocation[offset:offset + group["count"] * RELOCATION.size]
             max_addend = max(record[3] for record in RELOCATION.iter_unpack(raw))
-            patch_groups.append((len(relocs), group["count"], group["kind"], 0, max_addend))
-            relocs.extend(raw)
-        cached[key] = len(bindings)
+            self.patch_groups.append((len(self.relocs), group["count"], group["kind"], 0, max_addend))
+            self.relocs.extend(raw)
+        self.binding_ids[key] = len(self.bindings)
         template = (name, binding["image"])
-        if not serve or template not in templates:
-            templates[template] = append_aligned(programs, source_image)
-        bindings.append((templates[template], len(source_image), start,
-                         len(patch_groups) - start, names.index(name), shared_end, event_need, private))
-        return cached[key]
+        if not self.serve or template not in self.templates:
+            self.templates[template] = append_aligned(self.programs, source_image)
+        self.bindings.append((self.templates[template], len(source_image), start,
+                              len(self.patch_groups) - start, self.model_ids[name], shared_end, event_need, private))
+        return self.binding_ids[key]
 
-    def configuration(name, count, lease_bytes):
+    def configuration(self, name, count, lease_bytes):
         key = name, count, lease_bytes
-        if key in configs:
-            return configs[key]
-        bundle, _ = model_data[name]
-        start = len(segment_rows)
+        if key in self.config_ids:
+            return self.config_ids[key]
+        bundle = self.models[name][0]
+        start = len(self.segment_rows)
         reserved_events = 0
         for segment in bundle["segments"]:
             variant = choose_variant(segment, count, lease_bytes)
-            roles = [register(name, role["binding"]) for role in variant["roles"]]
+            roles = [self.register(name, role["binding"]) for role in variant["roles"]]
             if not 0 < len(roles) <= count:
                 raise ValueError("invalid core roles")
             event_count = variant.get("event_count", 0)
@@ -307,20 +283,25 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
             if variant["dma_required"]:
                 if variant["dma_required"] != 1 or not lease_bytes or variant["shared_spm_bytes"] > lease_bytes:
                     raise ValueError("unsupported SharedSPM variant")
-                shared = register(name, variant["shared_binding"], shared=True)
+                shared = self.register(name, variant["shared_binding"], shared=True)
             elif variant["shared_spm_bytes"] > lease_bytes or "shared_binding" in variant:
                 raise ValueError("invalid Core-only variant")
             for identifier in roles + ([shared] if shared != NONE else []):
-                end, need = bindings[identifier][5:7]
+                end, need = self.bindings[identifier][5:7]
                 if end > variant["shared_spm_bytes"] or need > event_count:
                     raise ValueError(f"{segment['name']}: bound image exceeds its allocation")
             reserved_events = max(reserved_events, event_count)
-            segment_rows.append((shared, *roles, *([NONE] * (4 - len(roles)))))
-        config = len(config_rows)
-        config_rows.append((names.index(name), start, len(segment_rows) - start, count, lease_bytes, reserved_events))
-        configs[key] = config
+            self.segment_rows.append((shared, *roles, *([NONE] * (4 - len(roles)))))
+        config = len(self.config_rows)
+        self.config_rows.append((self.model_ids[name], start, len(self.segment_rows) - start,
+                                 count, lease_bytes, reserved_events))
+        self.config_ids[key] = config
         return config
 
+
+def _pack_scenarios(cases, slots, tables, model_rows, warmup_iters, min_iters):
+    effective = tables.target
+    scenarios, scenario_rows = [], []
     for label, phases in cases.items():
         switch_after = max(1, min_iters // 2) if len(phases) == 2 else 0
         if switch_after >= min_iters:
@@ -334,21 +315,21 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
                     row.extend((NONE, 0, 0, 0))
                     continue
                 mask, offset, size, event = requested[name]
-                count = len(physical_cores(mask, target.cores))
+                count = len(physical_cores(mask, effective.cores))
                 if mask & cores_in_use:
                     raise ValueError("overlapping physical core masks")
                 cores_in_use |= mask
-                config = configuration(name, count, size)
-                _, _, segments, _, lease_bytes, event_count = config_rows[config]
+                config = tables.configuration(name, count, size)
+                _, _, segments, _, lease_bytes, event_count = tables.config_rows[config]
                 if lease_bytes:
-                    Lease(target.shared_spm_base + offset, lease_bytes).values(effective, event, event_count)
+                    Lease(effective.shared_spm_base + offset, lease_bytes).values(effective, event, event_count)
                     leases.append((offset, offset + lease_bytes))
                 elif offset:
                     raise ValueError("empty SharedSPM lease has a base")
                 if event_count:
                     if slot == 1 and not event:
-                        event = target.global_events // 2
-                    if not 0 <= event <= event + event_count <= target.global_events:
+                        event = effective.global_events // 2
+                    if not 0 <= event <= event + event_count <= effective.global_events:
                         raise ValueError("invalid event allocation")
                     events.append((event, event + event_count))
                 row.extend((config, mask, offset, event))
@@ -368,50 +349,56 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
                           "switch_after": switch_after, "phases": phase_meta})
         scenario_rows.append((*phase_rows, warmup_iters, min_iters, switch_after))
 
-    if serve:
-        for info in model_info:
-            bundle, _ = model_data[info["name"]]
-            info["serve_input"] = bundle["tensors"][bundle["input"]]
-        online_configs = [configuration(name, target.cores, limits.shared_spm_pool_bytes) for name in names]
-
-        online_variants = {name: {f"{target.cores}:{limits.shared_spm_pool_bytes}":
-                            [index, config_rows[index][-1]]}
-                           for name, index in zip(names, online_configs, strict=True)}
-        for name in names:
-            for cores in range(1, target.cores):
-                for quota in limits.shared_spm_lease_sizes_bytes:
-                    index = configuration(name, cores, quota)
-                    online_variants[name][f"{cores}:{quota}"] = [index, config_rows[index][-1]]
-
-    requested_traffic = {name: set() for name in names}
-    for model, _, _, count, lease_bytes, _ in config_rows:
-        requested_traffic[names[model]].add((count, lease_bytes))
-    for name in slots if serve else names:
-        traffic = []
-        configs = sorted(requested_traffic[name])
-        for cores, mib, segment, stats in analyze(loaded_models[name], configs, (), False):
-            if segment != "model":
-                continue
-            traffic.append({"core_count": cores, "lease_bytes": round(mib * MIB),
-                            **{key: stats[key] for key in COLUMNS}})
-        model_info[names.index(name)]["traffic"] = traffic
-
     output_bytes = REPORT.size + CASE_BYTES * len(scenarios)
     for i, scenario in enumerate(scenarios):
         outputs = {}
         for name in scenario["phases"][0]:
             output_bytes = align(output_bytes, 64)
             outputs[name] = output_bytes
-            output_bytes += model_rows[names.index(name)][-1]
+            output_bytes += model_rows[tables.model_ids[name]][-1]
         scenario["outputs"] = outputs
         scenario_rows[i] += tuple(outputs.get(name, NONE) for name in slots)
+    return scenarios, scenario_rows, output_bytes
 
+
+def _service_configs(names, limits, tables):
+    target = tables.target
+    online_configs = [tables.configuration(name, target.cores, limits.shared_spm_pool_bytes) for name in names]
+
+    online_variants = {name: {f"{target.cores}:{limits.shared_spm_pool_bytes}":
+                        [index, tables.config_rows[index][-1]]}
+                       for name, index in zip(names, online_configs, strict=True)}
+    for name in names:
+        for cores in range(1, target.cores):
+            for quota in limits.shared_spm_lease_sizes_bytes:
+                index = tables.configuration(name, cores, quota)
+                online_variants[name][f"{cores}:{quota}"] = [index, tables.config_rows[index][-1]]
+    return online_configs, online_variants
+
+
+def _record_traffic(names, selected, tables, model_info):
+    requested_traffic = {name: set() for name in names}
+    for model, _, _, count, lease_bytes, _ in tables.config_rows:
+        requested_traffic[names[model]].add((count, lease_bytes))
+    for name in selected:
+        traffic = []
+        configs = sorted(requested_traffic[name])
+        for cores, mib, segment, stats in analyze(tables.models[name], configs, (), False):
+            if segment != "model":
+                continue
+            traffic.append({"core_count": cores, "lease_bytes": round(mib * MIB),
+                            **{key: stats[key] for key in COLUMNS}})
+        model_info[tables.model_ids[name]]["traffic"] = traffic
+
+
+def _write_payloads(directory, weights_path, solo, tables, model_rows, scenario_rows):
     payloads = {
-        "programs": (programs, True),
-        "relocations": (relocs, False),
+        "programs": (tables.programs, True),
+        "relocations": (tables.relocs, False),
     }
-    for name, rows in (("patch_group", patch_groups), ("binding", bindings), ("model", model_rows),
-                       ("segment", segment_rows), ("configuration", config_rows), ("scenario", scenario_rows)):
+    for name, rows in (("patch_group", tables.patch_groups), ("binding", tables.bindings),
+                       ("model", model_rows), ("segment", tables.segment_rows),
+                       ("configuration", tables.config_rows), ("scenario", scenario_rows)):
         payloads[name + "s"] = (b"".join(WIRE[name].pack(*row) for row in rows), False)
     weight_section = '.cnpu.weights,"a"' if solo is not None else '.rodata.cnpu,"a"'
     lines = [f".section {weight_section},@progbits\n.balign 64\n.global weights\nweights:\n"
@@ -422,13 +409,78 @@ def pack_assets(build, model_root, data_root, samples, target, case_names=None, 
         section = '.data.cnpu,"aw"' if mutable else '.rodata.cnpu,"a"'
         lines.append(f".section {section},@progbits\n.balign 64\n.global {symbol}\n{symbol}:\n"
                      f".incbin {json.dumps(str(filename.resolve()))}\n")
+    return payloads, lines
+
+
+def pack_assets(build, model_root, data_root, samples, target, case_names=None, warmup_iters=1, min_iters=10, limits=None,
+                core_ratio=None, repeat=0, *, pair=DEFAULT_PAIR, solo=None, serve=False):
+    require_quad_runtime(target)
+    names = (solo,) if solo is not None else resolve_pair(pair)
+    slots = names if solo is None else (*names, None)
+    if solo is not None and (solo not in MODELS or core_ratio is not None or repeat):
+        raise ValueError("invalid single-model experiment")
+    samples = dict(zip(names if solo is not None else pair, samples, strict=True))
+    if serve:
+        names = (*names, *(name for name in SERVE_MODELS if name not in names))
+    if not 0 <= warmup_iters <= NONE or not 1 <= min_iters <= NONE:
+        raise ValueError("invalid warmup or minimum iteration count")
+    directory = build / "online"
+    directory.mkdir(parents=True, exist_ok=True)
+    profile = build / "resources.json"
+    limits = Limits.load(limits or (profile if profile.is_file() else None))
+    cases = _select_cases(slots, limits, target, serve=serve, solo=solo, core_ratio=core_ratio,
+                          repeat=repeat, case_names=case_names)
+
+    loaded_models, model_rows, model_info = {}, [], []
+    weights_path = directory / "weights.bin"
+    with weights_path.open("wb"):
+        pass
+    input_data = bytearray()
+    work_bytes = 0
+    request_work_bytes = 0
+    input_sizes = []
+    effective = limits.effective_target(target)
+    for name in names:
+        sample = samples.get(name, 0)
+        source = data_root / name
+        loaded = load_bundle(model_root / name, model=name, source=source, expected_target=target)
+        bundle, _, _, compiled_limits, digest = loaded
+        _check_model(name, bundle, compiled_limits, limits, serve)
+        adapter = MODELS[name]
+        manifest = adapter.read_manifest(source)
+        raw = export.read_sample(source, manifest, "inputs", sample)
+        packed = export.pack_input(adapter, raw, bundle["tensors"][bundle["input"]])
+        reference = export.read_sample(source, manifest, "reference", sample)
+        dst = bundle["tensors"][bundle["output"]]
+        work = align(work_bytes, 64)
+        weight = _append_weights(weights_path, model_root / name / "weights.bin")
+        input_sizes.append(len(packed))
+        input_offset = append_aligned(input_data, packed)
+        work_bytes = work + bundle["work_bytes"]
+        request_work_bytes = max(request_work_bytes, align(bundle["work_bytes"], 64))
+        model_rows.append((weight, work, input_offset, dst["pitch"] * dst["rows"], 2 * dst["cols"]))
+        model_info.append({"name": name, "sample": sample, "bundle_sha256": digest,
+                           "reference_hex": reference.hex(), "output_cols": dst["cols"]})
+        if serve:
+            model_info[-1]["subgraphs"] = [segment["name"] for segment in bundle["segments"]]
+            model_info[-1]["serve_input"] = bundle["tensors"][bundle["input"]]
+        loaded_models[name] = loaded
+
+    tables = _ProgramTables(loaded_models, effective, serve)
+    scenarios, scenario_rows, output_bytes = _pack_scenarios(
+        cases, slots, tables, model_rows, warmup_iters, min_iters)
+    if serve:
+        online_configs, online_variants = _service_configs(names, limits, tables)
+    _record_traffic(names, slots if serve else names, tables, model_info)
+
+    payloads, lines = _write_payloads(directory, weights_path, solo, tables, model_rows, scenario_rows)
     defines = {"WORK_BYTES": work_bytes,
-               "PROGRAM_BYTES": len(programs),
-               "MAX_IMAGE_BYTES": max(align(row[1], 64) for row in bindings),
+               "PROGRAM_BYTES": len(tables.programs),
+               "MAX_IMAGE_BYTES": max(align(row[1], 64) for row in tables.bindings),
                "LOGITS_STRIDE": align(max(row[3] for row in model_rows), 64),
-               "CONFIG_COUNT": len(config_rows), "SEGMENT_COUNT": len(segment_rows),
-               "BINDING_COUNT": len(bindings), "MODEL_COUNT": len(names), "SCENARIO_COUNT": len(scenarios),
-               "INPUT_BYTES": len(input_data), "OUTPUT_BYTES": output_bytes, "RELOCATION_BYTES": len(relocs),
+               "CONFIG_COUNT": len(tables.config_rows), "SEGMENT_COUNT": len(tables.segment_rows),
+               "BINDING_COUNT": len(tables.bindings), "MODEL_COUNT": len(names), "SCENARIO_COUNT": len(scenarios),
+               "INPUT_BYTES": len(input_data), "OUTPUT_BYTES": output_bytes, "RELOCATION_BYTES": len(tables.relocs),
                "SHARED_POOL_BYTES": limits.shared_spm_pool_bytes,
                "PRIVATE_SPM_BYTES": limits.private_spad_bytes_per_core, "GLOBAL_EVENTS": target.global_events,
                "SHARED_BASE": target.shared_spm_base, "TARGET_MMIO_BASE": target.mmio_base}

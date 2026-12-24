@@ -25,7 +25,9 @@ from .sim.interpreter import Interpreter
 
 def attention_segments(physical, windows):
     """Compile the actual Rocket generator for host-side instruction extraction."""
-    from online.host.wire import write_header
+    from online.host.wire import write_header, require_quad_runtime
+
+    require_quad_runtime(physical)
 
     class Image(ctypes.Structure):
         _fields_ = [("data", ctypes.c_void_p), ("bytes", ctypes.c_uint32)]
@@ -162,12 +164,14 @@ def main():
     parser.add_argument("--bundle", action="append", default=[], metavar="LABEL=PATH")
     parser.add_argument("--attention", action="append", default=[], metavar="PREFIX:ROWS")
     parser.add_argument("--jobs", type=int, default=1, help="parallel model package replays")
-    parser.add_argument("--cores", type=int, default=4)
+    parser.add_argument("--cores", type=int)
     parser.add_argument("--lease-mib", default="1")
     parser.add_argument("--clock-period-increase", type=float, default=.03)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     target = Target.load(args.target)
+    if args.cores is None:
+        args.cores = target.cores
     if (not (args.bundle or args.attention) or args.jobs < 1 or not 1 <= args.cores <= target.cores
             or not 0 <= args.clock_period_increase < 1):
         parser.error("supply a workload, a supported core count and a clock-period increase in [0, 1)")

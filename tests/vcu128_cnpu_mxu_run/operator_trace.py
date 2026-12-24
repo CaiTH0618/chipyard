@@ -20,11 +20,13 @@ from offline.backend.schedule import stage_inputs
 from offline.backend.target import Target, align
 from offline.models import MODELS
 from offline.sim.interpreter import Interpreter
+from online.host.wire import require_quad_runtime
 from segment_trace import ACCESS, write_trace
 
 
 def make_operator(args):
     physical = Target.load(args.target)
+    require_quad_runtime(physical)
     capacity = args.shared_kib * KIB
     target = Limits(args.private_kib * KIB, capacity, (0, capacity) if capacity else (0,)).effective_target(physical)
     if not target.shaped:

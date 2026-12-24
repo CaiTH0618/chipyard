@@ -44,10 +44,10 @@ help:
 	@printf '%s\n' \
 	    'make prepare     Check model export paths and create local build directories' \
 	    'make check-data  Check source manifests for supported models' \
-	    'make target      Export the Quad compiler target from Scala' \
+	    'make target      Export CNPU_CONFIG from Scala (default: VCU128QuadCNPUSharedSPMConfig)' \
 	    'make compile     Compile MODEL (default: pointnet)' \
 	    'make check-model Audit MODEL and interpret SAMPLES (default: 0)' \
-	    'make serve-app  Build the resident CNPU service' \
+	    'make serve-app  Build the four-core, two-context resident service' \
 	    'make llama-compile Compile the full Llama prefill across the SRAM resource matrix' \
 	    'make llama-validator Compile and check a real-weight single-layer Llama' \
 	    'make llama-dialogue Run the configured dialogue in the single-layer Validator' \
@@ -94,14 +94,14 @@ llama-compile: target
 	$(PYTHON) -B -m offline.compile $(LLAMA_FLAGS) $(SHAPE_ARGS) --kv-window 0 32 \
 	    --output "$(BUILD_DIR)/models/$(LLAMA)"
 	$(PYTHON) -B -m offline.check $(LLAMA_FLAGS) --bundle "$(BUILD_DIR)/models/$(LLAMA)" \
-	    --core-counts $(or $(CORE_COUNTS),1 2 3 4) \
-	    --shared-spm-mib $(or $(SHARED_SPM_MIB),0 0.25 0.5 0.75 1) --audit-only
+	    --resource-defaults all --audit-only $(if $(CORE_COUNTS),--core-counts $(CORE_COUNTS)) \
+	    $(if $(SHARED_SPM_MIB),--shared-spm-mib $(SHARED_SPM_MIB))
 
 llama-validator: target
 	$(PYTHON) -B -m offline.compile $(LLAMA_FLAGS) $(SHAPE_ARGS) --full-resources-only --validation-layer \
 	    --kv-window 0 32 --output "$(LLAMA_VALIDATOR)"
 	$(PYTHON) -B -m offline.check $(LLAMA_FLAGS) --bundle "$(LLAMA_VALIDATOR)" \
-	    --core-counts 4 --shared-spm-mib 1 --samples $(SAMPLES)
+	    --resource-defaults full --samples $(SAMPLES)
 
 llama-dialogue: target
 	HF_HUB_OFFLINE=1 "$(LLAMA_PYTHON)" -B -m offline.llama_sequence \

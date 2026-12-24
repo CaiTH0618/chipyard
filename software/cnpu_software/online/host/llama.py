@@ -17,7 +17,7 @@ from offline.bundle import file_digest, load_bundle
 from offline.check import choose_variant
 from offline.models import llama_3_2_1b as llama
 from .runner import dynamic_limits
-from .wire import WIRE, write_header
+from .wire import WIRE, write_header, require_quad_runtime
 
 
 NO_TOKEN = (1 << 32) - 1
@@ -72,8 +72,7 @@ def append_segments(bundle, payloads, target, lease, segments, groups, bindings,
 
 
 def pack(build, source, target, steps, *, diagnostics=False):
-    if target.cores != 4:
-        raise ValueError("scripted Llama requires the four-core CNPU target")
+    require_quad_runtime(target)
     manifest = llama.read_manifest(source)
     record = manifest["input_preprocessing"]["embedding_weight"]
     embedding = np.memmap(source / record["file"], "<f2", "r", shape=tuple(record["shape"]))

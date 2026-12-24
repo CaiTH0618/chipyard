@@ -15,7 +15,7 @@ from offline.backend.kernels.attention import function_table
 from offline.backend.program import DMA_COPY_1D, DMA_COPY_2D, ENTRY, HEADER
 from offline.backend.target import Target, align
 from offline.sim.interpreter import Interpreter
-from online.host.wire import write_header
+from online.host.wire import write_header, require_quad_runtime
 from segment_trace import ACCESS
 
 
@@ -24,6 +24,7 @@ class Image(C.Structure):
 
 
 def make_trace(directory, target, prefix, rows, shapes, prefetch, fuse, rocket, warm_cache):
+    require_quad_runtime(target)
     if not target.shaped:
         raise ValueError("the trace requires the QuadShapedCNPUConfig software target")
     directory.mkdir(parents=True, exist_ok=True)

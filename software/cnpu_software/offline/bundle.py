@@ -46,6 +46,7 @@ def load_bundle(path, *, expected_target, model=None, source=None):
                                hashlib.sha256((source / "manifest.json").read_bytes()).hexdigest()):
         raise ValueError("model package and source export do not match")
     physical = Target.from_record(bundle["target"])
+    physical.require_backend()
     if physical != expected_target:
         raise ValueError("model package targets different CNPU hardware; recompile for the current target")
     limits = Limits.from_bundle(bundle)

@@ -6,7 +6,7 @@ from offline.backend.resources import KIB, Limits
 from offline.compile import compile_bundle
 from .runner import DEFAULT_PAIR, SERVE_MODELS, pack_assets
 from benchmarks.mem_bw.assets import pack_cases
-from .wire import write_header, write_serve_header
+from .wire import write_header, write_serve_header, require_quad_runtime
 
 PROFILES = ("default", "shared-512k", "private-256k", "private-384k")
 PRIVATE_ONLY = Limits(384 * KIB, 0, (0,))
@@ -18,6 +18,7 @@ SHAPED_BUFFER_FIELDS = ("WORK_BYTES", "REQUEST_WORK_BYTES", "MAX_IMAGE_BYTES")
 
 
 def write_runtime(directory, target, *, shape_policy=None):
+    require_quad_runtime(target)
     directory.mkdir(parents=True, exist_ok=True)
     limits = SERVICE_CAPACITY | {
         "SHARED_BASE": target.shared_spm_base, "GLOBAL_EVENTS": target.global_events,
@@ -42,6 +43,7 @@ def write_runtime(directory, target, *, shape_policy=None):
 
 
 def pack_profiles(build, data, target, limits=None, *, shape_policy="fixed"):
+    require_quad_runtime(target)
     base = Limits.load(limits)
     half = base.shared_spm_pool_bytes // 2
     if base.private_spad_bytes_per_core != 128 * KIB or half != 512 * KIB:
@@ -52,8 +54,7 @@ def pack_profiles(build, data, target, limits=None, *, shape_policy="fixed"):
     private_only_models = build / "private-only-models"
     for root, profile in ((default_models, base), (private_models, expanded), (private_only_models, PRIVATE_ONLY)):
         for name in SERVE_MODELS:
-            compile_bundle(name, data / name, target, root / name, limits=profile, serve=True, shape_policy=shape_policy,
-                           configurations={n: profile.shared_spm_lease_sizes_bytes for n in range(1, 5)})
+            compile_bundle(name, data / name, target, root / name, limits=profile, serve=True, shape_policy=shape_policy)
     plans, assets = [], []
     roots = (default_models, default_models, private_models, private_only_models)
     for name, root, profile in zip(PROFILES, roots, (base, reduced, expanded, PRIVATE_ONLY), strict=True):

@@ -159,6 +159,45 @@ static int choose(void)
                         chat_slot >= 0 || active[0] >= 0 || active[1] >= 0);
 }
 
+/* The service packs one four-bit core mask per context. */
+static int valid_masks(unsigned masks)
+{
+    unsigned first = masks & 15u, second = masks >> 4;
+    return first && second && second <= 15u && !(first & second);
+}
+
+static int dual_placement(unsigned model, unsigned context, unsigned masks, unsigned split,
+                          struct stream *stream)
+{
+    unsigned pool = profiles[state.profile].shared_bytes;
+    unsigned first = split == SERVE_INHERIT ? pool / 2 : split;
+    unsigned mask = (masks >> (4 * context)) & 15u;
+    return experiment_placement(model, mask, context ? pool - first : first, context ? first : 0,
+                                context * (GLOBAL_EVENTS / 2), GLOBAL_EVENTS / 2, stream);
+}
+
+/* Wait for a compatible busy context before considering exclusive execution. */
+static int select_vision_context(unsigned model, struct stream *stream, int *exclusive)
+{
+    if (state.dual) {
+        int compatible = 0;
+        for (unsigned i = 0; i < 2; ++i) {
+            if (!dual_placement(model, i, state.masks, state.split, stream))
+                continue;
+            compatible = 1;
+            if (active[i] < 0)
+                return i;
+        }
+        if (compatible)
+            return -1;
+    }
+    if (active[0] >= 0 || active[1] >= 0)
+        return -1;
+    *stream = (struct stream){profiles[state.profile].configs[model], 15, 0, 0};
+    *exclusive = 1;
+    return 0;
+}
+
 static int dispatch_vision(unsigned slot, struct online_command cmd, struct online_result *result)
 {
     if (!registry_vision(cmd.model, state.profile) || cmd.bytes != registry.entries[cmd.model].input_bytes) {
@@ -168,69 +207,37 @@ static int dispatch_vision(unsigned slot, struct online_command cmd, struct onli
     if (exclusive_vision)
         return 0;
     struct stream stream;
-    unsigned pool = profiles[state.profile].shared_bytes;
-    unsigned first = state.split == SERVE_INHERIT ? pool / 2 : state.split;
-    if (state.dual) {
-        int compatible = 0;
-        for (unsigned i = 0; i < 2; ++i) {
-            unsigned mask = (state.masks >> (4 * i)) & 15u;
-            if (!experiment_placement(cmd.model, mask, i ? pool - first : first,
-                                      i ? first : 0, i * (GLOBAL_EVENTS / 2), GLOBAL_EVENTS / 2, &stream))
-                continue;
-            compatible = 1;
-            if (active[i] >= 0)
-                continue;
-            dispatch_started(slot);
-            result->status = experiment_start(i, stream, slots[slot].input, slot, &progress[slot]);
-            if (result->status)
-                return 1;
-            active[i] = slot;
-            state.active[i] = cmd.id;
-            if (!vision_order[slot])
-                vision_order[slot] = ++order;
-            orders[i] = vision_order[slot];
-            return 0;
-        }
-        if (compatible)
-            return 0;
-    }
-    if (active[0] >= 0 || active[1] >= 0)
+    int exclusive = 0;
+    int context = select_vision_context(cmd.model, &stream, &exclusive);
+    if (context < 0)
         return 0;
-    stream = (struct stream){profiles[state.profile].configs[cmd.model], 15, 0, 0};
     dispatch_started(slot);
-    result->status = experiment_start(0, stream, slots[slot].input, slot, &progress[slot]);
+    result->status = experiment_start(context, stream, slots[slot].input, slot, &progress[slot]);
     if (result->status)
         return 1;
-    exclusive_vision = 1;
-    active[0] = slot;
-    state.active[0] = cmd.id;
+    if (exclusive)
+        exclusive_vision = 1;
+    active[context] = slot;
+    state.active[context] = cmd.id;
     if (!vision_order[slot])
         vision_order[slot] = ++order;
-    orders[0] = vision_order[slot];
+    orders[context] = vision_order[slot];
     return 0;
 }
 
 static int can_share(unsigned slot, unsigned masks, unsigned split)
 {
-    unsigned pool = profiles[state.profile].shared_bytes;
-    unsigned first = split == SERVE_INHERIT ? pool / 2 : split;
     struct stream stream;
     for (unsigned i = 0; i < 2; ++i)
-        if (experiment_placement(slots[slot].command.model, (masks >> (4 * i)) & 15u,
-                                 i ? pool - first : first, i ? first : 0,
-                                 i * (GLOBAL_EVENTS / 2), GLOBAL_EVENTS / 2, &stream))
+        if (dual_placement(slots[slot].command.model, i, masks, split, &stream))
             return 1;
     return 0;
 }
 
 static int can_dispatch_vision(unsigned slot, unsigned context)
 {
-    unsigned pool = profiles[state.profile].shared_bytes;
-    unsigned first = state.split == SERVE_INHERIT ? pool / 2 : state.split;
-    unsigned mask = (state.masks >> (4 * context)) & 15u;
     struct stream stream;
-    return experiment_placement(slots[slot].command.model, mask, context ? pool - first : first,
-                                context ? first : 0, context * (GLOBAL_EVENTS / 2), GLOBAL_EVENTS / 2, &stream);
+    return dual_placement(slots[slot].command.model, context, state.masks, state.split, &stream);
 }
 
 static unsigned inherit(unsigned old, unsigned value)
@@ -258,7 +265,7 @@ static int configure(struct membw device, struct online_command cmd)
         split = SERVE_INHERIT;
     if (profile >= registry.profile_count || policy > 2 || dual > 1
             || (granularity != 0 && granularity != 1 && granularity != 4) || (!policy && granularity)
-            || masks > 255 || !(masks & 15) || !(masks >> 4) || (masks & (masks >> 4) & 15)
+            || !valid_masks(masks)
             || !valid_split(profile, split) || (cmd.rate != SERVE_INHERIT && (!device.base || rate > device.max)))
         return 9;
     if (registry_missing(profile))
@@ -284,8 +291,7 @@ static int rebalance(struct online_command cmd)
     unsigned masks = inherit(state.masks, cmd.masks), split = inherit(state.split, cmd.split);
     if (cmd.split == SERVE_INHERIT - 1)
         split = SERVE_INHERIT;
-    if (!state.dual || masks > 255 || !(masks & 15) || !(masks >> 4)
-            || (masks & (masks >> 4) & 15) || !valid_split(state.profile, split))
+    if (!state.dual || !valid_masks(masks) || !valid_split(state.profile, split))
         return 9;
     /* No previous lease is retained when this function is called. Validate
        resumption before publishing the split used by subsequent commits. */
